@@ -169,6 +169,7 @@ def _identity_result(
 ) -> IdentityResult:
     _verify_product_code(product_code, parsed)
     serial_number = str(parsed.serial_number)
+    reported_side = HandSide.LEFT if parsed.side_code == _LEFT_CODE else HandSide.RIGHT
     identity = replace(
         declared.identity,
         verified=True,
@@ -178,6 +179,10 @@ def _identity_result(
         sensor_variant=parsed.sensor_variant,
         serial_number=serial_number,
         product_code=product_code,
+        reported_side=reported_side,
+        supported_fields=tuple(
+            dict.fromkeys((*declared.identity.supported_fields, "reported_side"))
+        ),
     )
     verified = replace(declared, identity=identity)
     info = DeviceInfo(
@@ -189,6 +194,7 @@ def _identity_result(
         product_code=product_code,
         sensor_variant=parsed.sensor_variant,
         side=HandSide.NOT_APPLICABLE,
+        reported_side=reported_side,
         raw_identity=parsed.raw + product_raw,
         meta=SampleMeta.unavailable(),
     )
