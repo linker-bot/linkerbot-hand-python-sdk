@@ -104,6 +104,8 @@ report = discover_hands(
 
 安装厂商驱动和动态库后，SDK 自动识别适配器数量，无需填写设备编号或 `linux_channels`。Linux 使用 `libcanbus.so`，Windows 使用 `HCanbus.dll`；动态库需与 Python 位数一致，并能由系统找到。
 
+从源码或 Python wheel 安装 SDK 时，需自行安装厂商库及其依赖。`linkerbot-transport` 默认从系统查找动态库。若安装在自定义位置，可将 `LINKERBOT_CANFD_LIB` 设为动态库文件的完整路径。
+
 Linux 对每个适配器先检查通道 `0`；未获得身份候选且连接已成功关闭时，再检查同一适配器的通道 `1`。通道 `0` 不是 FD 通道时，直接检查 `1`；在 `0` 找到候选后不再检查 `1`。两路检查完成且均无候选时，报告中返回 `no_hand_found`。
 
 Windows 按厂商库枚举的可用 FD 通道扫描。只扫描 MiniCANFD 时使用：

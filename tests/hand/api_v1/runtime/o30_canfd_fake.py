@@ -80,6 +80,21 @@ def _tssp_jzg_finger(selected_sensor: int) -> SensorFinger:
     )
 
 
+def _tssp_hwk_finger(selected_sensor: int) -> SensorFinger:
+    """Observed HWK layout with synthetic nonzero values (not calibration)."""
+    resultants = (1000 + selected_sensor, 256 + selected_sensor, 65535)
+    return SensorFinger(
+        sensor_type="TSSP_HWK",
+        data_unit="N",
+        data_range=255,
+        maximum_rows=12,
+        maximum_columns=6,
+        descriptor_text="FnS_U16_1;FtS_U16_1;FdS_U16_1;Fn_U8_72",
+        data=b"".join(value.to_bytes(2, "little") for value in resultants)
+        + bytes((selected_sensor * 40 + i) % 256 for i in range(72)),
+    )
+
+
 def _no_sensor_finger(_selected_sensor: int) -> SensorFinger:
     return SensorFinger(
         sensor_type="NO_SENSOR",
@@ -118,6 +133,7 @@ def _tashan_gather_finger(selected_sensor: int) -> SensorFinger:
 
 
 _SENSOR_VARIANTS = {
+    "TSSP_HWK": _tssp_hwk_finger,
     "NO_SENSOR": _no_sensor_finger,
     "TSSP_JZG": _tssp_jzg_finger,
     "TASHAN_GATHER": _tashan_gather_finger,
@@ -224,10 +240,14 @@ class O30DeviceScript:
             return (self._error(sub_index, 0x02),)
         if main_index == codec.MI_PRODUCT_INFO and sub_index == 0:
             self.identity_queries += 1
-        return (
+        return tuple(
             self._response(
-                main_index, sub_index, source[sub_index : sub_index + length], rts=rts
-            ),
+                main_index,
+                sub_index + offset,
+                source[sub_index + offset : sub_index + min(offset + 61, length)],
+                rts=rts,
+            )
+            for offset in range(0, length, 61)
         )
 
     def _identity_object(self, main_index: int) -> bytes | None:

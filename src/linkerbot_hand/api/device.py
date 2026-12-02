@@ -6,10 +6,11 @@ from collections.abc import Iterable
 from dataclasses import replace
 from time import monotonic
 
+from ..capabilities.force import default_force_fields
 from ..capabilities.types import CommandSemantic, TelemetrySemantic
 from ._device_core import _coerce_timeout, _DeviceCore
 from ._force import age_force_fields, merge_force_samples
-from ._force_names import DEFAULT_FORCE_FIELDS, FORCE_FIELDS, validate_force_field
+from ._force_names import FORCE_FIELDS, validate_force_field
 from .can_configuration import CANConfiguration, bitrate_code, validate_can_id
 from .commands import CommandHandle
 from .device_info import DeviceInfo
@@ -305,18 +306,22 @@ class HandDevice(_DeviceCore):
         )
 
     def get_force(self, *fields: str, timeout: float = 1.0) -> ForceSample:
-        """Read lowercase tactile quantities, defaulting to ``fn`` + ``fns``.
+        """Read tactile quantities; descriptor streams default to all available fields.
 
-        Known absent default fields are skipped. Explicit absent fields raise.
+        Independent legacy streams retain the ``fn`` + ``fns`` default.
+        Known absent automatic fields are skipped. Explicit absent fields raise.
         Shared native streams (O30) are queried once and return all their fields.
+        Descriptor-based sensors also support xyz/xs/ys/zs/t when provided.
+        xyz retains triples per point; xs/ys/zs are axis resultants, and t is
+        sensor temperature in degrees C. No Fn/FnS values are synthesized.
         ``timeout`` covers queueing and all reads; a failed read raises without
         returning a partial aggregate. A complete round is not a hardware latch.
         """
         deadline = monotonic() + _coerce_timeout(timeout)
         for name in fields:
             validate_force_field(name)
-        requested = tuple(dict.fromkeys(fields or DEFAULT_FORCE_FIELDS))
         capabilities = self.get_capabilities()
+        requested = tuple(dict.fromkeys(fields or default_force_fields(capabilities)))
         queries: dict[TelemetrySemantic, None] = {}
         for name in requested:
             field = capabilities.force_field(name)
@@ -381,7 +386,7 @@ class HandDevice(_DeviceCore):
             result.field(name) is not None for name in requested
         ):
             raise UnsupportedOperationError(
-                "device sensors do not expose fn or fns",
+                "device sensors do not expose any default force fields",
                 operation="get_force",
                 model=capabilities.model,
             )
@@ -392,6 +397,8 @@ class HandDevice(_DeviceCore):
             if field.supported is False
         )
         unsupported.difference_update(field.name for field in result.fields)
+        if not fields and requested == FORCE_FIELDS:
+            requested = tuple(field.name for field in result.fields)
         return replace(
             result,
             requested_fields=requested,

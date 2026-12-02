@@ -29,11 +29,20 @@ class HOPBackend:
     """Model-independent HOP mechanics; subclasses define joint object layout."""
 
     def __init__(
-        self, side: HandSide, *, request_id: int, brs: bool = False, can_fd: bool = True
+        self,
+        side: HandSide,
+        *,
+        request_id: int,
+        brs: bool = False,
+        can_fd: bool = True,
+        tactile_batch_reads: bool = False,
     ) -> None:
         if side not in {HandSide.LEFT, HandSide.RIGHT}:
             raise ProtocolError("HOP protocol requires a left or right side")
         self._side = side
+        if type(tactile_batch_reads) is not bool:
+            raise ValidationError("tactile_batch_reads must be bool")
+        self._tactile_batch_reads = tactile_batch_reads
         if type(request_id) is not int:
             raise ValidationError("HOP request_id must be int")
         self._addressing = HOPAddressing(request_id, request_id | 0x400, brs, can_fd)
@@ -101,7 +110,10 @@ class HOPBackend:
     ) -> ProtocolTransaction:
         """Read descriptor-based force data with endpoint-scoped metadata."""
         return tactile_transaction(
-            capabilities, self._addressing, metadata_cache=self._sensor_metadata
+            capabilities,
+            self._addressing,
+            metadata_cache=self._sensor_metadata,
+            batch_reads=self._tactile_batch_reads,
         )
 
     def decode_report(

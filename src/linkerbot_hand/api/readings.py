@@ -760,13 +760,16 @@ class ForceFieldSample:
 
     Every finger has a tuple, including scalar fields (length one). ``None``
     means this sensor did not supply the field; it is never a synthetic zero.
+    For ``xyz``, each finger contains one (x, y, z) tuple per point and validity
+    is per point. Other fields retain scalar elements. ``t`` uses degrees C;
+    force fields retain the device-reported force unit without conversion.
     Matrix geometry and descriptor offsets remain in ``ForceSample.tactile``
     and ``ForceSample.sensors``. ``meta`` belongs to this physical query only.
     """
 
     name: str
     sensor_names: tuple[str, ...]
-    raw: tuple[tuple[RawNumber, ...] | None, ...]
+    raw: tuple[tuple[TactileValue, ...] | None, ...]
     units: tuple[str | None, ...]
     encodings: tuple[str | None, ...]
     valid_values: tuple[tuple[bool, ...] | None, ...]
@@ -798,7 +801,16 @@ class ForceFieldSample:
             if (
                 not isinstance(raw, tuple)
                 or not raw
-                or any(not _is_finite_number(value) for value in raw)
+                or any(
+                    not (
+                        isinstance(value, tuple)
+                        and len(value) == 3
+                        and all(_is_finite_number(component) for component in value)
+                    )
+                    if self.name == "xyz"
+                    else not _is_finite_number(value)
+                    for value in raw
+                )
             ):
                 raise ValidationError("force field raw must contain finite tuples")
             if (
@@ -913,6 +925,26 @@ class ForceSample:
     @property
     def px(self) -> ForceFieldSample | None:
         return self.field("px")
+
+    @property
+    def xyz(self) -> ForceFieldSample | None:
+        return self.field("xyz")
+
+    @property
+    def xs(self) -> ForceFieldSample | None:
+        return self.field("xs")
+
+    @property
+    def ys(self) -> ForceFieldSample | None:
+        return self.field("ys")
+
+    @property
+    def zs(self) -> ForceFieldSample | None:
+        return self.field("zs")
+
+    @property
+    def t(self) -> ForceFieldSample | None:
+        return self.field("t")
 
 
 @dataclass(frozen=True, slots=True)
