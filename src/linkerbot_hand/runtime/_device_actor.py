@@ -312,6 +312,14 @@ class DeviceActor:
         finally:
             self._stop.set()
 
+    def _advance_command_deadline(self, now: float) -> None:
+        period = 1.0 / self._config.command_rate_hz
+        # Carry small wake-up delays forward without banking missed intervals.
+        slack = min(period / 2, 0.00025)
+        previous = self._next_command_at
+        anchor = previous if 0 <= now - previous <= slack else now
+        self._next_command_at = anchor + period
+
     def _main_loop(self, runner: TransactionRunner) -> None:
         while not self._stop.is_set():
             if self._recovery_requested():
@@ -346,7 +354,7 @@ class DeviceActor:
                 if command is not None:
                     self._prefer_transaction = True
                     self._prefer_inbound = True
-                    self._next_command_at = now + 1.0 / self._config.command_rate_hz
+                    self._advance_command_deadline(now)
                     self._execute_command(runner, command)
                     continue
             due = self._polling.take_due(now=now)
@@ -371,7 +379,7 @@ class DeviceActor:
                 if command is not None:
                     self._prefer_transaction = True
                     self._prefer_inbound = True
-                    self._next_command_at = now + 1.0 / self._config.command_rate_hz
+                    self._advance_command_deadline(now)
                     self._execute_command(runner, command)
                     continue
             if self._process_inbound(runner):
@@ -798,7 +806,7 @@ class DeviceActor:
             if command is not None:
                 self._prefer_transaction = True
                 self._prefer_inbound = True
-                self._next_command_at = now + 1.0 / self._config.command_rate_hz
+                self._advance_command_deadline(now)
                 self._execute_command(runner, command)
                 return True
 
@@ -818,7 +826,7 @@ class DeviceActor:
             if command is not None:
                 self._prefer_transaction = True
                 self._prefer_inbound = True
-                self._next_command_at = now + 1.0 / self._config.command_rate_hz
+                self._advance_command_deadline(now)
                 self._execute_command(runner, command)
                 return True
         if transaction_ready:

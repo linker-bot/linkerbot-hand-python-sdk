@@ -361,6 +361,10 @@ def shared_capabilities(
             addressing_note=addressing_note,
         ),
         operations=OperationCapabilities(
+            read_can_configuration=True,
+            write_can_configuration=True,
+            save_parameters=True,
+            acknowledged_operations=("save_parameters",),
             read_stall_protection=True,
             write_stall_protection=True,
         ),

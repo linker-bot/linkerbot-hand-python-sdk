@@ -538,6 +538,7 @@ def _resolve_backend(
             o30_request_id=config.o30_request_id,
             hop_request_id=config.hop_request_id,
             hop_brs=config.hop_brs,
+            o30_tactile_batch_reads=config.o30_tactile_batch_reads,
         )
     for name in (
         "identity_transaction",

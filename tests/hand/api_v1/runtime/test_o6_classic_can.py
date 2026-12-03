@@ -128,7 +128,8 @@ def test_classic_discovery_preserves_mode_and_endpoint(side):
         _classic_channel(),
         {TransportKind.CAN: lambda: ClassicSixTransport(script)},
     )
-    report = discover_hands(replace(_FAST, hop_request_ids=(0x123,)), source=source)
+    config = replace(_FAST, response_timeout_s=0.12, hop_request_ids=(0x123,))
+    report = discover_hands(config, source=source)
     candidate = report.require_one()
     assert candidate.model == "O6" and candidate.side is side
     assert candidate.wire_protocol is TransportKind.CAN

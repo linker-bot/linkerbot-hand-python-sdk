@@ -23,6 +23,11 @@ def _positive_number(name: str, value: object) -> None:
 class PollingPlan:
     """Requested feedback rates; zero disables a channel completely.
 
+    ``force_hz`` polls all available descriptor-based tactile fields through
+    their shared query. Independent legacy streams retain the fn/fns default.
+    Explicit field rates still validate support; shared queries use the maximum
+    requested rate. Zero field rates do not exclude fields from ``force_hz``.
+
     ``angle_feedback`` controls whether the angle rate is fulfilled by active
     queries, verified angle-command feedback, or an adaptive combination. It
     never causes the SDK to repeat a motion target on the user's behalf.
@@ -44,6 +49,11 @@ class PollingPlan:
     force_fd_hz: float = 0.0
     force_fds_hz: float = 0.0
     force_px_hz: float = 0.0
+    force_xyz_hz: float = 0.0
+    force_xs_hz: float = 0.0
+    force_ys_hz: float = 0.0
+    force_zs_hz: float = 0.0
+    force_t_hz: float = 0.0
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -84,6 +94,11 @@ class DeviceConfig:
     (default); it does not switch device or adapter mode. ``o30_request_id`` is
     retained as a compatible O30-only alias.
 
+    ``o30_tactile_batch_reads`` enables one read per YuanChu (241-byte) or HWK
+    (78-byte) finger on O30 CAN FD. Set false before opening to use legacy
+    61-byte read requests. Responses still arrive in at most 61-byte fragments.
+    Other sensor layouts, models and classic CAN keep their original framing.
+
     ``identity_timeout_s`` bounds each identity response stage after its request
     batch has been sent, including every stage of L30/O30 identity chains.
     ``transaction_timeout_s=None`` keeps ordinary protocol response windows;
@@ -113,8 +128,11 @@ class DeviceConfig:
     hop_request_id: int | None = None
     hop_brs: bool = False
     hop_transport: TransportKind = TransportKind.CAN_FD
+    o30_tactile_batch_reads: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.o30_tactile_batch_reads) is not bool:
+            raise ValidationError("o30_tactile_batch_reads must be bool")
         if self.hop_transport not in (
             TransportKind.CAN,
             TransportKind.CAN_FD,

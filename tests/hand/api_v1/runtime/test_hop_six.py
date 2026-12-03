@@ -257,7 +257,8 @@ def test_configuration_single_dispatch_no_ack_and_closed(
         assert len(script.command_messages) == count + 1
         assert (
             script.command_messages[-1].data
-            == bytes([0xB5, si, len(payload)]) + payload
+            == bytes([0x35 if model == "O6" and si == 7 else 0xB5, si, len(payload)])
+            + payload
         )
         assert not hand.get_snapshot().angles.meta.valid
     finally:
@@ -279,12 +280,27 @@ def test_new_config_reconnect_and_save(model):
     with closing(new.open()):
         assert new.get_can_configuration().request_id == 0x123
         new.save_parameters().wait(1)
-        assert script.command_messages[-1].data == b"\xb5\x1e\x01\x01"
+        assert script.command_messages[-1].data == bytes(
+            (0xB5 if model == "L6" else 0x35, 0x1E, 1, 1)
+        )
         assert all(
             m.frame_type == 0x0C
             for m in script.sent_messages
             if m.arbitration_id == 0x123
         )
+
+
+def test_o6_mode_write_uses_control_register_and_requires_brs_off():
+    script, _, hand = make_hand("O6")
+    with closing(hand.open()):
+        script.configuration[7] = 1
+        with pytest.raises(ValidationError, match="disable BRS"):
+            hand.set_can_mode("can")
+        script.configuration[7] = 0
+        hand.set_can_mode("can")
+        assert [bytes(message.data) for message in script.command_messages] == [
+            b"\x35\x06\x01\x01"
+        ]
 
 
 @pytest.mark.parametrize("value", [-1, 0x3FF, True, 1.0])
@@ -497,7 +513,9 @@ def test_configuration_switch_rejects_reads_before_old_waiters_are_notified(
         ]
         assert len(messages) == 3
         assert len(script.command_messages) == 1
-        assert messages[-1].data[0] == 0xB5
+        assert messages[-1].data[0] == (
+            0x35 if model == "O6" and name == "set_can_brs" else 0xB5
+        )
         assert not hand.get_snapshot().angles.meta.valid
     finally:
         finish_notifications.set()
@@ -630,9 +648,7 @@ def test_installed_empty_polling_plan_also_blocks_configuration():
         hand.set_can_brs(True)
 
 
-@pytest.mark.parametrize(
-    "model,protocol", [("L6", None), ("O6", None), ("O30", None), ("L20", None)]
-)
+@pytest.mark.parametrize("model,protocol", [("L6", None), ("O6", None), ("L20", None)])
 def test_device_register_api_is_not_assumed_for_other_profiles(model, protocol):
     hand = HandDevice(model=model, side="right", protocol=protocol, transport=object())
     for fn in [

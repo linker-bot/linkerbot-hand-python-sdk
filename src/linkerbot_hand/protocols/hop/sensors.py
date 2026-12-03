@@ -56,12 +56,33 @@ _METADATA_PREFIX_LENGTH = _SI_DESCRIPTOR - _SI_SENSOR_TYPE
 _MAX_DESCRIPTOR_LENGTH = _SI_TOTAL_DATA_LENGTH - _SI_DESCRIPTOR
 _SENSOR_CONTROL_LENGTH = 5
 _MAX_SENSOR_DATA_LENGTH = 765
-_STAGE_ESTIMATE_S = 0.003
+_CLASSIC_STAGE_ESTIMATE_S = 0.003
+# SocketCAN measurements on O30 0062, BRS off: selector ACK 1.82 ms,
+# two-fragment read 2.75 ms. These scheduling hints do not set RX timeouts.
+_FD_SINGLE_FRAGMENT_ESTIMATE_S = 0.0018
+_FD_ADDITIONAL_FRAGMENT_ESTIMATE_S = 0.0009
 _RESPONSE_TIMEOUT_S = 0.1
 _LATE_RESPONSE_GUARD_S = 0.01
 
 _SEMANTICS = frozenset(
-    {"Fn", "Ft", "Fd", "Px", "FnS", "FtS", "FdS", "Rsv", "x", "y", "z", "xyz"}
+    {
+        "Fn",
+        "Ft",
+        "Fd",
+        "Px",
+        "FnS",
+        "FtS",
+        "FdS",
+        "Rsv",
+        "x",
+        "y",
+        "z",
+        "xyz",
+        "xS",
+        "yS",
+        "zS",
+        "T",
+    }
 )
 _DATA_TYPES = {
     "U8": ("B", 1),
@@ -193,8 +214,14 @@ def decode_tactile_fields(
     return tuple(samples)
 
 
-def sensor_data_chunks(total_data_length: int) -> tuple[tuple[int, int, int], ...]:
-    """Return ``(main_index, sub_index, length)`` chunks for global sensor bytes."""
+def sensor_data_chunks(
+    total_data_length: int, *, max_request_length: int = MAX_FRAGMENT_LENGTH
+) -> tuple[tuple[int, int, int], ...]:
+    """Split read requests at 255-byte object pages, not response boundaries.
+
+    Keep the legacy 61-byte requests by default. A verified FD sensor can use
+    a larger request; its response still arrives in at most 61-byte fragments.
+    """
 
     if type(total_data_length) is not int or not (
         1 <= total_data_length <= _MAX_SENSOR_DATA_LENGTH
@@ -202,6 +229,8 @@ def sensor_data_chunks(total_data_length: int) -> tuple[tuple[int, int, int], ..
         raise ProtocolError(
             f"HOP tactile data length must be in 1..{_MAX_SENSOR_DATA_LENGTH}"
         )
+    if type(max_request_length) is not int or not 1 <= max_request_length <= 255:
+        raise ProtocolError("HOP sensor request length must be within 1..255")
     chunks: list[tuple[int, int, int]] = []
     global_offset = 0
     while global_offset < total_data_length:
@@ -212,7 +241,7 @@ def sensor_data_chunks(total_data_length: int) -> tuple[tuple[int, int, int], ..
         else:
             main_index, channel_start, channel_end = MI_SENSOR_DATA_3, 510, 765
         length = min(
-            MAX_FRAGMENT_LENGTH,
+            max_request_length,
             total_data_length - global_offset,
             channel_end - global_offset,
         )
@@ -226,6 +255,7 @@ def tactile_transaction(
     addressing: HOPAddressing,
     *,
     metadata_cache: dict[int, TactileSensorMetadata],
+    batch_reads: bool = False,
 ) -> ProtocolTransaction:
     """Read all five HOP fingertip sensors as one atomic force sample."""
 
@@ -234,7 +264,9 @@ def tactile_transaction(
         raise UnsupportedOperationError("HOP has no active tactile query")
     if set(metadata_cache) == set(range(1, len(SENSOR_NAMES) + 1)):
         return replace(
-            _data_transaction(metadata_cache, addressing=addressing),
+            _data_transaction(
+                metadata_cache, addressing=addressing, batch_reads=batch_reads
+            ),
             firmware_optional=True,
         )
 
@@ -249,7 +281,11 @@ def tactile_transaction(
 
         def select_metadata() -> ProtocolTransaction:
             transaction = _metadata_select_transaction(
-                1, {}, addressing=addressing, metadata_cache=metadata_cache
+                1,
+                {},
+                addressing=addressing,
+                metadata_cache=metadata_cache,
+                batch_reads=batch_reads,
             )
             if not no_sensor or capabilities.identity.firmware != "1.0.0":
                 return transaction
@@ -299,6 +335,7 @@ def tactile_transaction(
         metadata,
         addressing=addressing,
         metadata_cache=metadata_cache,
+        batch_reads=batch_reads,
     )
     return replace(first, firmware_optional=True)
 
@@ -309,6 +346,7 @@ def _metadata_select_transaction(
     *,
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
+    batch_reads: bool = False,
 ) -> ProtocolTransaction:
     payload = bytes((selected_sensor,))
 
@@ -318,6 +356,7 @@ def _metadata_select_transaction(
             metadata,
             addressing=addressing,
             metadata_cache=metadata_cache,
+            batch_reads=batch_reads,
         )
 
     return _write_stage(
@@ -335,6 +374,7 @@ def _metadata_prefix_transaction(
     *,
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
+    batch_reads: bool = False,
 ) -> ProtocolTransaction:
     values: dict[str, bytes] = {}
 
@@ -356,6 +396,7 @@ def _metadata_prefix_transaction(
                 values,
                 addressing=addressing,
                 metadata_cache=metadata_cache,
+                batch_reads=batch_reads,
             )
         return _metadata_descriptor_transaction(
             selected_sensor,
@@ -364,6 +405,7 @@ def _metadata_prefix_transaction(
             descriptor_length=descriptor_length,
             addressing=addressing,
             metadata_cache=metadata_cache,
+            batch_reads=batch_reads,
         )
 
     return _read_stage(
@@ -385,6 +427,7 @@ def _metadata_descriptor_transaction(
     descriptor_length: int,
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
+    batch_reads: bool = False,
 ) -> ProtocolTransaction:
     def consume_descriptor(data: bytes) -> None:
         values["descriptor"] = data
@@ -396,6 +439,7 @@ def _metadata_descriptor_transaction(
             values,
             addressing=addressing,
             metadata_cache=metadata_cache,
+            batch_reads=batch_reads,
         )
 
     return _read_stage(
@@ -416,6 +460,7 @@ def _metadata_total_length_transaction(
     *,
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
+    batch_reads: bool = False,
 ) -> ProtocolTransaction:
     def consume_total_length(data: bytes) -> None:
         values["total_data_length"] = data
@@ -427,6 +472,7 @@ def _metadata_total_length_transaction(
             values,
             addressing=addressing,
             metadata_cache=metadata_cache,
+            batch_reads=batch_reads,
         )
 
     return _read_stage(
@@ -447,6 +493,7 @@ def _metadata_controls_transaction(
     *,
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
+    batch_reads: bool = False,
 ) -> ProtocolTransaction:
     final_sensor = selected_sensor == len(SENSOR_NAMES)
 
@@ -464,8 +511,11 @@ def _metadata_controls_transaction(
                 metadata,
                 addressing=addressing,
                 metadata_cache=metadata_cache,
+                batch_reads=batch_reads,
             )
-        return _data_transaction(metadata, addressing=addressing)
+        return _data_transaction(
+            metadata, addressing=addressing, batch_reads=batch_reads
+        )
 
     return _read_stage(
         key=("read", TelemetrySemantic.FORCE, "controls", selected_sensor),
@@ -544,6 +594,7 @@ def _data_transaction(
     metadata: dict[int, TactileSensorMetadata],
     *,
     addressing: HOPAddressing,
+    batch_reads: bool = False,
 ) -> ProtocolTransaction:
     available = tuple(
         selected_sensor
@@ -565,6 +616,7 @@ def _data_transaction(
         metadata,
         samples,
         addressing=addressing,
+        batch_reads=batch_reads,
     )
 
 
@@ -575,9 +627,25 @@ def _data_select_transaction(
     samples: dict[int, TactileSensorSample],
     *,
     addressing: HOPAddressing,
+    batch_reads: bool = False,
 ) -> ProtocolTransaction:
     selected_sensor = available[sensor_position]
     payload = bytes((selected_sensor,))
+    sensor = metadata[selected_sensor]
+    # A CAN FD *response fragment* carries at most 61 object bytes. A read
+    # request may cover a larger range, assembled by HOPRangeAssembler. Limit
+    # batching to the supported YuanChu/HWK layouts; keep other sensor
+    # types and classic CAN on their existing request sequence.
+    request_limit = (
+        255
+        if (
+            batch_reads
+            and addressing.can_fd
+            and (sensor.sensor_type, sensor.total_data_length)
+            in {("TSSP_YC", 241), ("TSSP_HWK", 78), ("HUAWEIKE", 74)}
+        )
+        else MAX_FRAGMENT_LENGTH
+    )
 
     def next_stage() -> ProtocolTransaction:
         return _data_chunk_transaction(
@@ -585,11 +653,14 @@ def _data_select_transaction(
             sensor_position,
             metadata,
             samples,
-            chunks=sensor_data_chunks(metadata[selected_sensor].total_data_length),
+            chunks=sensor_data_chunks(
+                sensor.total_data_length, max_request_length=request_limit
+            ),
             chunk_position=0,
             raw_data=bytearray(metadata[selected_sensor].total_data_length),
             global_offset=0,
             addressing=addressing,
+            batch_reads=batch_reads,
         )
 
     return _write_stage(
@@ -612,6 +683,7 @@ def _data_chunk_transaction(
     raw_data: bytearray,
     global_offset: int,
     addressing: HOPAddressing,
+    batch_reads: bool = False,
 ) -> ProtocolTransaction:
     selected_sensor = available[sensor_position]
     main_index, sub_index, length = chunks[chunk_position]
@@ -652,6 +724,7 @@ def _data_chunk_transaction(
                 raw_data=raw_data,
                 global_offset=global_offset + length,
                 addressing=addressing,
+                batch_reads=batch_reads,
             )
         return _data_select_transaction(
             available,
@@ -659,6 +732,7 @@ def _data_chunk_transaction(
             metadata,
             samples,
             addressing=addressing,
+            batch_reads=batch_reads,
         )
 
     has_next = not (final_chunk and final_sensor)
@@ -723,7 +797,12 @@ def _read_stage(
             ),
         ),
         response_timeout_s=_RESPONSE_TIMEOUT_S,
-        estimated_duration_s=_STAGE_ESTIMATE_S,
+        estimated_duration_s=(
+            _FD_SINGLE_FRAGMENT_ESTIMATE_S
+            + ((length - 1) // MAX_FRAGMENT_LENGTH) * _FD_ADDITIONAL_FRAGMENT_ESTIMATE_S
+            if addressing.can_fd
+            else _CLASSIC_STAGE_ESTIMATE_S
+        ),
         response_consumer=consume,
         late_response_guard_s=_LATE_RESPONSE_GUARD_S,
         next_transaction_factory=next_factory,
@@ -771,7 +850,11 @@ def _write_stage(
             ),
         ),
         response_timeout_s=_RESPONSE_TIMEOUT_S,
-        estimated_duration_s=_STAGE_ESTIMATE_S,
+        estimated_duration_s=(
+            _FD_SINGLE_FRAGMENT_ESTIMATE_S
+            if addressing.can_fd
+            else _CLASSIC_STAGE_ESTIMATE_S
+        ),
         response_consumer=consume,
         late_response_guard_s=_LATE_RESPONSE_GUARD_S,
         next_transaction_factory=next_factory,

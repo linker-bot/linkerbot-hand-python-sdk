@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ..api._force_names import FORCE_FIELDS
+from ..api._force_names import DEFAULT_FORCE_FIELDS, FORCE_FIELDS
 from ..api.enums import SampleProjection
 from .values import TelemetrySemantic
 
@@ -23,6 +23,17 @@ FORCE_QUERIES = frozenset(
         TelemetrySemantic.FORCE_PX,
     )
 )
+
+
+def default_force_fields(capabilities: DeviceCapabilities) -> tuple[str, ...]:
+    """Auto-read descriptor streams; preserve independent legacy query defaults."""
+    if any(
+        telemetry.semantic in FORCE_QUERIES
+        and telemetry.payload_projection is SampleProjection.TACTILE_DESCRIPTOR
+        for telemetry in capabilities.telemetry
+    ):
+        return FORCE_FIELDS
+    return DEFAULT_FORCE_FIELDS
 
 
 @dataclass(frozen=True, slots=True)

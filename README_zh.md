@@ -2,6 +2,8 @@
 
 [English](README.md) | 简体中文
 
+O30 元触和华威科的数据读取见 [O30 教程](docs/zh/src/reference/tutorials/o30.md)。配套 ROS 工作区请使用支持 O30 触觉数据的 [Hand ROS 2 SDK](https://github.com/linker-bot/linkerbot-hand-ros-sdk)。启动驱动后运行 `ros2 launch linkerbot_hand_gui hand_gui.launch.py`，在浏览器打开 `http://127.0.0.1:7091`。
+
 ## 1.获取源码
 
 执行以下命令，从 GitHub 获取两个仓库的当前源码。如果本地已经有源码仓库，可以跳过此步骤。
