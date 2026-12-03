@@ -22,6 +22,7 @@ from linkerbot_hand.api import (
     UnsupportedOperationError,
     ValidationError,
 )
+from linkerbot_hand.api.enums import SampleProjection
 from linkerbot_hand.api.readings import ForceFieldSample, ForceSample
 from linkerbot_hand.capabilities.types import (
     CommandSemantic,
@@ -76,6 +77,7 @@ _PUBLIC_METHODS = (
     "get_can_configuration",
     "set_can_id",
     "set_can_brs",
+    "set_can_mode",
     "set_can_bitrates",
     "set_stall_detection_times",
     "get_stall_detection_times",
@@ -614,7 +616,10 @@ def test_every_declared_telemetry_channel_has_one_typed_facade_route(
         if telemetry.semantic is TelemetrySemantic.FORCE:
             assert sample.meta is cached.meta
             assert sample.tactile is cached.tactile
-            assert sample.requested_fields == ("fn", "fns")
+            if telemetry.payload_projection is SampleProjection.TACTILE_DESCRIPTOR:
+                assert sample.requested_fields == tuple(f.name for f in sample.fields)
+            else:
+                assert sample.requested_fields == ("fn", "fns")
         else:
             assert sample is cached
 

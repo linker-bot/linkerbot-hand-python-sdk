@@ -79,6 +79,8 @@ report = discover_hands(DiscoveryConfig(backends=("pcan",)))
 
 After installing the vendor driver and library, the SDK detects the adapter count automatically. Device indices and `linux_channels` are optional. Linux uses `libcanbus.so`; Windows uses `HCanbus.dll`. The library must match Python's architecture and be discoverable by the system.
 
+Install the vendor library and its dependencies separately for both source and wheel installations. By default, `linkerbot-transport` searches the system for the library. For a custom location, set `LINKERBOT_CANFD_LIB` to the full path of the library file.
+
 On Linux, each adapter starts at channel `0`. If no identity candidate is found and the connection closes successfully, the SDK checks channel `1` on the same adapter. If channel `0` is not FD, it checks `1` directly; a candidate on `0` stops the fallback. If both checks finish without a candidate, the report includes `no_hand_found`. Missing libraries, busy channels, and cleanup failures keep their own diagnostics. Legacy device-level libraries support channel `0` only.
 
 Windows scans available FD channels enumerated by the vendor library. To scan MiniCANFD only:

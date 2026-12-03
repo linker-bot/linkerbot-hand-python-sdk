@@ -73,7 +73,11 @@ def configuration_transaction(addressing: HOPAddressing) -> ProtocolTransaction:
 
 
 def configuration_write(
-    addressing: HOPAddressing, sub_index: int, payload: bytes
+    addressing: HOPAddressing,
+    sub_index: int,
+    payload: bytes,
+    *,
+    legacy_brs: bool = False,
 ) -> ProtocolTransaction:
     """Dispatch only: applying a new route can prevent an old-route ACK."""
     valid = (
@@ -82,6 +86,7 @@ def configuration_write(
             and len(payload) == 2
             and int.from_bytes(payload, "little") <= 0x3FE
         )
+        or (sub_index == 6 and payload in (b"\x01", b"\x02"))
         or (sub_index == 7 and payload in (b"\x00", b"\x01"))
         or (
             sub_index == 8
@@ -105,7 +110,7 @@ def configuration_write(
                 0x35,
                 sub_index=sub_index,
                 payload=payload,
-                rts=True,
+                rts=sub_index != 6 and (sub_index != 7 or legacy_brs),
                 request_id=addressing.request_id,
                 brs=addressing.brs,
                 can_fd=addressing.can_fd,
@@ -116,13 +121,21 @@ def configuration_write(
     )
 
 
-def save_transaction(addressing: HOPAddressing) -> ProtocolTransaction:
+def save_transaction(
+    addressing: HOPAddressing, *, legacy_ack: bool = False
+) -> ProtocolTransaction:
     assembler = HOPRangeAssembler(
-        0x35, sub_index=0x1E, length=1, rts=True, response_id=addressing.response_id
+        0x35,
+        sub_index=0x1E,
+        length=1,
+        rts=legacy_ack,
+        response_id=addressing.response_id,
     )
 
     def consume(message: object) -> ResponseProgress:
         matched, data = assembler.consume(message)
+        if not legacy_ack and data is not None and data != b"\x00":
+            raise ProtocolError("Flash save was not confirmed by the device")
         return ResponseProgress(
             matched=matched, complete=data is not None, acknowledged=data is not None
         )
@@ -135,7 +148,7 @@ def save_transaction(addressing: HOPAddressing) -> ProtocolTransaction:
                 0x35,
                 sub_index=0x1E,
                 payload=b"\x01",
-                rts=True,
+                rts=legacy_ack,
                 request_id=addressing.request_id,
                 brs=addressing.brs,
                 can_fd=addressing.can_fd,

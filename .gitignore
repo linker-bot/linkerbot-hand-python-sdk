@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+/native/linux-x86_64/*.so*
 
 # Distribution / packaging
 .Python
@@ -123,6 +124,11 @@ Thumbs.db
 
 # Local protocol source material
 /superpowerdocs/
+/local_tests/
+/hwk-screenshot.png
+/hwk.json
+/hwk-gui.json
+/hwk.png
 
 # Local firmware evidence is kept outside the public documentation tree
 **/*-firmware-support.md

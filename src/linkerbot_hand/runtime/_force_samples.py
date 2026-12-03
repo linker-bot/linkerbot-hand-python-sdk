@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import cast
 
 from ..api._force_names import FORCE_FIELDS
-from ..api.readings import ForceFieldSample, ForceSample, RawNumber, SampleMeta
+from ..api.readings import ForceFieldSample, ForceSample, SampleMeta, TactileValue
 from ..capabilities.types import DeviceCapabilities
 from ..protocols.base import SamplePayload
 
@@ -29,7 +29,9 @@ def build_force_sample(
                 continue
             values = tuple(
                 tuple(
-                    cast(RawNumber, value) for field in group for value in field.values
+                    cast(TactileValue, value)
+                    for field in group
+                    for value in field.values
                 )
                 if group
                 else None
@@ -43,8 +45,10 @@ def build_force_sample(
                     ),
                     raw=values,
                     units=tuple(
-                        sensor.metadata.data_unit
-                        if group and name in {"fn", "fns", "ft", "fts"}
+                        ("degC" if name == "t" else sensor.metadata.data_unit)
+                        if group
+                        and name
+                        in {"fn", "fns", "ft", "fts", "xyz", "xs", "ys", "zs", "t"}
                         else None
                         for sensor, group in zip(payload.sensors, matches, strict=True)
                     ),
@@ -62,6 +66,11 @@ def build_force_sample(
                         "Exact descriptor values, little-endian multibyte encoding; "
                         "force units are device-reported sensor units, without conversion. "
                         "Direction/proximity units are not inferred from the force unit."
+                        + (
+                            " Temperature T is in degrees Celsius."
+                            if name == "t"
+                            else ""
+                        )
                     ),
                 )
             )

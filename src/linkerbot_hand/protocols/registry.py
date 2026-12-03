@@ -45,6 +45,7 @@ def create_protocol_backend(
     o30_request_id: int | None = None,
     hop_request_id: int | None = None,
     hop_brs: bool = False,
+    o30_tactile_batch_reads: bool = True,
 ) -> ProtocolBackend:
     """Create the stateless backend declared by one capability profile.
 
@@ -115,6 +116,7 @@ def create_protocol_backend(
             request_id=hop_request_id if hop_request_id is not None else o30_request_id,
             brs=hop_brs,
             can_fd=not classic_o30,
+            tactile_batch_reads=o30_tactile_batch_reads,
         )
     if o30_request_id is not None:
         raise ValidationError("o30_request_id is only valid for O30")

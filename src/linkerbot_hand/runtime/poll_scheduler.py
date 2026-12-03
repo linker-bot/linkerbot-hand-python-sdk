@@ -117,12 +117,10 @@ class PollScheduler:
             self._capabilities = capabilities
             if self._plan is None:
                 return
-            requests = requested_force_rates(self._plan)
             for field in capabilities.force_fields:
                 if (
                     field.supported is False
-                    and requests[field.name] > 0
-                    and self._plan.force_hz == 0
+                    and getattr(self._plan, f"force_{field.name}_hz") > 0
                 ):
                     _LOGGER.warning(
                         "sensor descriptor does not expose %s; disabling its requested polling",
@@ -143,7 +141,9 @@ class PollScheduler:
     def force_metrics(self, *, now: float) -> tuple[ForceFieldMetrics, ...]:
         """Expose field intent without counting a shared query twice."""
         with self._lock:
-            rates = requested_force_rates(self._plan or PollingPlan())
+            rates = requested_force_rates(
+                self._plan or PollingPlan(), self._capabilities
+            )
             result = []
             for field in self._capabilities.force_fields:
                 state = self._states.get(field.query_channel)

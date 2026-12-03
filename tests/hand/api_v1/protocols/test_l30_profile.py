@@ -192,9 +192,22 @@ def test_l30_identity_is_response_gated_and_keeps_public_side_neutral() -> None:
     assert result.capabilities.identity.firmware == "V1.0.6"
     assert result.capabilities.identity.hardware_revision == "V0.0.3"
     assert result.device_info.side is HandSide.NOT_APPLICABLE
+    assert result.device_info.reported_side is HandSide.LEFT
+    assert result.capabilities.identity.reported_side is HandSide.LEFT
+    assert "reported_side" in result.capabilities.identity.supported_fields
     assert result.device_info.serial_number == "1"
     assert result.device_info.product_code == "LHT30-06-001-L-B-3-A"
     assert result.fingerprint == (0x13, 1, "LHT30-06-001-L-B-3-A")
+
+
+def test_l30_right_identity_retains_reported_side_without_changing_endpoint() -> None:
+    result = _consume_identity(
+        device_info=_device_info(side_code=1), product_code="LHT30-06-001-R-B-3-A"
+    )
+    assert result.capabilities.side is HandSide.NOT_APPLICABLE
+    assert result.device_info.side is HandSide.NOT_APPLICABLE
+    assert result.device_info.reported_side is HandSide.RIGHT
+    assert result.capabilities.identity.reported_side is HandSide.RIGHT
 
 
 @pytest.mark.parametrize(
