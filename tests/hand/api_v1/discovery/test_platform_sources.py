@@ -65,7 +65,7 @@ def enumerators(monkeypatch):
     [
         (PCANDiscoverySource, (TransportKind.CAN,)),
         (SLCANDiscoverySource, (TransportKind.CAN_FD,)),
-        (MiniCANFDDiscoverySource, (TransportKind.CAN_FD,)),
+        (MiniCANFDDiscoverySource, (TransportKind.CAN_FD, TransportKind.CAN)),
     ],
 )
 def test_default_probe_policy_and_closed_connection_recipes(

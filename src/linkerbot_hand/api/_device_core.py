@@ -105,6 +105,12 @@ class _DeviceCore:
         self._config = DeviceConfig() if config is None else config
         capabilities = get_declared_capabilities(model, side=side, protocol=protocol)
         if self._config.hop_transport is TransportKind.CAN:
+            from linkerbot_transport.canfd import CANFDTransport
+
+            if isinstance(transport, CANFDTransport):
+                from ..discovery._minican import ClassicMiniCAN
+
+                self._transport = ClassicMiniCAN(transport)
             if (
                 capabilities.model not in {"O6", "O30"}
                 or capabilities.protocol is not ProtocolKind.HOP

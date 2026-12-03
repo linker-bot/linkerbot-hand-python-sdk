@@ -100,6 +100,8 @@ report = discover_hands(
 
 ### MiniCANFD
 
+MiniCANFD 可用经典 CAN 或 CAN FD 帧连接 HOP O6、O30。用 `hand.get_can_configuration()` 读取设备配置。切换至经典 CAN 前，若 `brs` 为真，先调用 `hand.set_can_brs(False)` 并重新连接。调用 `hand.set_can_mode("can")` 或 `hand.set_can_mode("can_fd")` 后，重新发现并连接同一序列号的手，回读确认后可调用 `hand.save_parameters()`，等待设备确认写入 Flash。
+
 <a id="minicanfd"></a>
 
 安装厂商驱动和动态库后，SDK 自动识别适配器数量，无需填写设备编号或 `linux_channels`。Linux 使用 `libcanbus.so`，Windows 使用 `HCanbus.dll`；动态库需与 Python 位数一致，并能由系统找到。

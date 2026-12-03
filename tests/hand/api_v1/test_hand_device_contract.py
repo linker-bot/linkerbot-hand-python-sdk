@@ -77,6 +77,7 @@ _PUBLIC_METHODS = (
     "get_can_configuration",
     "set_can_id",
     "set_can_brs",
+    "set_can_mode",
     "set_can_bitrates",
     "set_stall_detection_times",
     "get_stall_detection_times",

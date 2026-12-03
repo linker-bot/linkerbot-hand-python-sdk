@@ -53,6 +53,8 @@ class HOPSixScript(O30DeviceScript):
                 self.response_id = self.request_id | 0x400
             if sub_index != 0x1E and self.drop_configuration_ack:
                 return ()
+            if sub_index == 0x1E and not rts:
+                return (self._response(main_index, sub_index, b"\x00", rts=False),)
             return (self._response(main_index, sub_index, payload[:length], rts=rts),)
         if main_index not in self.targets:
             return (self._error(sub_index, 2),)

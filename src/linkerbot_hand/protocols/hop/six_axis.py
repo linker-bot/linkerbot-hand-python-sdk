@@ -243,7 +243,7 @@ class HOPSixAxisBackend(HOPBackend):
             )
         from .management import save_transaction
 
-        return save_transaction(self._addressing)
+        return save_transaction(self._addressing, legacy_ack=self._model == "L6")
 
     def can_configuration_transaction(self) -> ProtocolTransaction:
         from .management import configuration_transaction
@@ -255,7 +255,9 @@ class HOPSixAxisBackend(HOPBackend):
     ) -> ProtocolTransaction:
         from .management import configuration_write
 
-        return configuration_write(self._addressing, sub_index, payload)
+        return configuration_write(
+            self._addressing, sub_index, payload, legacy_brs=self._model == "L6"
+        )
 
 
 __all__ = ["POSITIONS", "HOPSixAxisBackend", "vector_transaction"]

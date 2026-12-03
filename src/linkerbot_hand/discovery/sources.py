@@ -24,6 +24,7 @@ from ..api.enums import TransportKind
 from ..api.errors import ValidationError
 from . import _budget
 from ._classic_routes import classic_discovery_route_key
+from ._minican import ClassicMiniCAN
 from .contracts import (
     DiscoveryChannel,
     DiscoveryConfig,
@@ -318,10 +319,18 @@ def _minicanfd_result(
                 kind=TransportKind.CAN_FD,
                 nominal_bitrate=options.config.nom_baud,
                 data_bitrate=options.config.dat_baud,
-                supports_classic=False,
+                supports_classic=True,
                 supports_fd=True,
-                probe_protocols=(TransportKind.CAN_FD,),
-                transport_specs=(spec,),
+                probe_protocols=(TransportKind.CAN_FD, TransportKind.CAN),
+                transport_specs=(
+                    spec,
+                    replace(
+                        spec,
+                        kind=TransportKind.CAN,
+                        data_bitrate=None,
+                        factory=lambda factory=factory: ClassicMiniCAN(factory()),
+                    ),
+                ),
             )
         )
     failures = tuple(

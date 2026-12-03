@@ -568,7 +568,7 @@ class HandDevice(_DeviceCore):
         )
 
     def get_can_configuration(self, timeout: float = 1.0) -> CANConfiguration:
-        """Query L6/O6 HOP device registers; does not change adapter settings."""
+        """Read the device-side CAN configuration of a supported HOP hand."""
         if not self.get_capabilities().operations.read_can_configuration:
             self._raise_unsupported("get_can_configuration")
         return self._require_runtime("get_can_configuration").read_can_configuration(
@@ -589,6 +589,24 @@ class HandDevice(_DeviceCore):
         if type(enabled) is not bool:
             raise ValidationError("enabled must be bool")
         self._write_can_configuration(7, bytes([int(enabled)]), timeout)
+
+    def set_can_mode(self, mode: str, timeout: float = 1.0) -> None:
+        """Dispatch an O6/O30 HOP frame-mode write and close the connection.
+
+        Stop polling first. Reconnect, verify identity and configuration, then
+        call save_parameters() on the responding route to persist the setting.
+        """
+        if mode not in ("can", "can_fd"):
+            raise ValidationError("mode must be can or can_fd")
+        capabilities = self.get_capabilities()
+        if (
+            capabilities.model not in ("O6", "O30")
+            or capabilities.protocol.value != "hop"
+        ):
+            self._raise_unsupported("set_can_mode")
+        if mode == "can" and self.get_can_configuration(timeout).brs:
+            raise ValidationError("disable BRS before selecting classic CAN")
+        self._write_can_configuration(6, bytes([1 if mode == "can" else 2]), timeout)
 
     def set_can_bitrates(
         self,

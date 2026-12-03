@@ -36,7 +36,8 @@ class MiniPeers(MiniCANFDDiscoverySource):
         self.created = []
 
     def create_transport(self, channel, wire_protocol):
-        assert wire_protocol is TransportKind.CAN_FD
+        if wire_protocol is TransportKind.CAN:
+            return _empty_transport()
         key = channel.transport_specs[0].connection_key
         assert isinstance(key, CANFDTransportKey)
         if self.created:
@@ -268,7 +269,7 @@ def test_composite_source_fallback_uses_real_transport_recipes(
 
     assert report.require_one().transport.connection_key.channel_index == 1
     assert not report.failures
-    assert [coordinates for coordinates, _ in opened] == [(0, 0), (0, 1)]
+    assert [coordinates for coordinates, _ in opened] == [(0, 0), (0, 0), (0, 1)]
     assert all(dispatcher.stop_count == 1 for _, dispatcher in opened)
 
 
