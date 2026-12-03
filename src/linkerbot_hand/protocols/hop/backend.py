@@ -97,13 +97,20 @@ class HOPBackend:
     ) -> tuple[TelemetrySemantic, ...]:
         """Return motion, fault, and safety configuration required before ready."""
 
-        for semantic in _BASELINE:
+        stall = capabilities.stall_protection
+        baseline = tuple(
+            semantic
+            for semantic in _BASELINE
+            if semantic != TelemetrySemantic.STALL_THRESHOLDS
+            or (stall and stall.threshold is not None)
+        )
+        for semantic in baseline:
             telemetry = capabilities.telemetry_channel(semantic)
             if telemetry is None or not telemetry.device_queried:
                 raise ProtocolError(
                     f"HOP baseline semantic {semantic.value} is not queryable"
                 )
-        return _BASELINE
+        return baseline
 
     def sensor_transaction(
         self, capabilities: DeviceCapabilities

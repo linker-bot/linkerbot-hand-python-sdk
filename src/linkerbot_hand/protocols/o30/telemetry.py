@@ -12,18 +12,13 @@ from ...capabilities.types import DeviceCapabilities, TelemetrySemantic
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from ..hop.response import serialize_classic_read
 from .codec import (
-    MI_ACCELERATION,
     MI_CURRENT,
     MI_FAULT,
-    MI_MOTION_TIME,
     MI_POSITION,
     MI_SPEED,
     MI_STALL_HOLD_CURRENT,
-    MI_STALL_THRESHOLD,
     MI_STALL_TIME,
     MI_TEMPERATURE,
-    MI_TORQUE,
-    MI_VOLTAGE,
     WIRE_SLOT_COUNT,
     decode_fault_statuses,
     decode_v25,
@@ -54,17 +49,6 @@ _READ_OBJECTS = {
         rts=True,
         origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
     ),
-    TelemetrySemantic.CONFIGURED_ACCELERATIONS: _ReadObject(
-        MI_ACCELERATION,
-        rts=True,
-        origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
-    ),
-    TelemetrySemantic.TORQUES_LIMITS: _ReadObject(
-        MI_TORQUE,
-        rts=True,
-        origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
-    ),
-    TelemetrySemantic.TORQUES: _ReadObject(MI_TORQUE),
     TelemetrySemantic.CURRENTS: _ReadObject(MI_CURRENT),
     TelemetrySemantic.CURRENT_LIMITS: _ReadObject(
         MI_CURRENT,
@@ -80,19 +64,8 @@ _READ_OBJECTS = {
         # always preserved untouched so a caller can re-check the bits.
         decode_statuses=decode_fault_statuses,
     ),
-    TelemetrySemantic.VOLTAGES: _ReadObject(MI_VOLTAGE),
-    TelemetrySemantic.MOTION_TIMES: _ReadObject(
-        MI_MOTION_TIME,
-        rts=True,
-        origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
-    ),
     TelemetrySemantic.STALL_DETECTION_TIMES: _ReadObject(
         MI_STALL_TIME,
-        rts=True,
-        origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
-    ),
-    TelemetrySemantic.STALL_THRESHOLDS: _ReadObject(
-        MI_STALL_THRESHOLD,
         rts=True,
         origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
     ),

@@ -143,7 +143,7 @@ def test_torque_current_and_limit_capabilities_keep_distinct_meanings():
     assert limits.device_queried and not limits.device_measured
     assert not caps.command(CommandSemantic.TORQUES).returns_current_state
     o30 = get_declared_capabilities("O30", side="right")
-    assert o30.telemetry_channel(TelemetrySemantic.TORQUES).device_measured
+    assert o30.telemetry_channel(TelemetrySemantic.TORQUES) is None
     assert o30.command(CommandSemantic.TORQUES) is None
 
 

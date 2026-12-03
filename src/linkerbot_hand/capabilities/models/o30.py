@@ -1,11 +1,15 @@
 """Declared O30 profile exposing only twenty installed protocol slots."""
 
+from dataclasses import replace
+
 from ...api.enums import (
     HandSide,
     JointMotionType,
 )
 from ..types import (
+    CommandSemantic,
     DeviceCapabilities,
+    TelemetrySemantic,
 )
 from ._common import (
     U8_RANGE,
@@ -69,7 +73,7 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
     )
     from ._hop import shared_capabilities
 
-    return shared_capabilities(
+    profile = shared_capabilities(
         "O30",
         side,
         joints,
@@ -79,6 +83,34 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
             "0x001 / response 0x401, left hand request 0x002 / response 0x402. "
             "CAN FD BRS disabled; nominal bitrate 1 Mbit/s; any interface data bitrate."
         ),
+    )
+
+    excluded_commands = {
+        CommandSemantic.ACCELERATIONS,
+        CommandSemantic.TORQUES_LIMITS,
+        CommandSemantic.MOTION_TIMES,
+        CommandSemantic.STALL_THRESHOLDS,
+    }
+    excluded_telemetry = {
+        TelemetrySemantic.CONFIGURED_ACCELERATIONS,
+        TelemetrySemantic.TORQUES_LIMITS,
+        TelemetrySemantic.VOLTAGES,
+        TelemetrySemantic.TORQUES,
+        TelemetrySemantic.MOTION_TIMES,
+        TelemetrySemantic.STALL_THRESHOLDS,
+    }
+    assert profile.stall_protection is not None
+    return replace(
+        profile,
+        commands=tuple(
+            item for item in profile.commands if item.semantic not in excluded_commands
+        ),
+        telemetry=tuple(
+            item
+            for item in profile.telemetry
+            if item.semantic not in excluded_telemetry
+        ),
+        stall_protection=replace(profile.stall_protection, threshold=None),
     )
 
 

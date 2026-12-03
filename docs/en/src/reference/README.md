@@ -32,7 +32,7 @@ Linux SocketCAN users should [prepare the communication interface](./connection/
 | [L20](./tutorials/l20.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data |
 | [O20](./tutorials/o20.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data |
 | [L30](./tutorials/l30.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data, Enabling and Disabling, Device Calibration |
-| [O30](./tutorials/o30.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Setting Acceleration, Reading Sensor Data, Torque Limits, Setting Motion Times |
+| [O30](./tutorials/o30.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Current Limits, Reading Sensor Data |
 
 ## Further Information
 

@@ -1252,8 +1252,7 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
         assert snapshot.faults is not None and snapshot.faults.raw == (0,) * 20
         assert snapshot.stall_detection_times is not None
         assert snapshot.stall_detection_times.raw == (11,) * 20
-        assert snapshot.stall_thresholds is not None
-        assert snapshot.stall_thresholds.raw == (12,) * 20
+        assert snapshot.stall_thresholds is None
         assert snapshot.stall_hold_currents is not None
         assert snapshot.stall_hold_currents.raw == (13,) * 20
 
@@ -1271,13 +1270,28 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
         assert angles.raw == (255,) * 6 + (0,) * 14
         assert angles.percent == (100.0,) * 20
 
+        for getter in (
+            hand.get_configured_accelerations,
+            hand.get_voltages,
+            hand.get_torques,
+            hand.get_torques_limits,
+            hand.get_motion_times,
+            hand.get_stall_thresholds,
+        ):
+            with pytest.raises(UnsupportedOperationError):
+                getter(timeout=0.2)
+        for setter in (
+            hand.set_accelerations,
+            hand.set_torques_limits,
+            hand.set_motion_times,
+            hand.set_stall_thresholds,
+        ):
+            with pytest.raises(UnsupportedOperationError):
+                setter((1,) * 20)
+
         commands = (
             (hand.set_speeds, (60,) * 20),
-            (hand.set_accelerations, (61,) * 20),
-            (hand.set_torques_limits, (62,) * 20),
-            (hand.set_motion_times, (63,) * 20),
             (hand.set_stall_detection_times, (64,) * 20),
-            (hand.set_stall_thresholds, (65,) * 20),
             (hand.set_stall_hold_currents, (66,) * 20),
         )
         for setter, values in commands:
@@ -1288,14 +1302,9 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
         configured = hand.get_configured_speeds(timeout=0.2)
         assert configured.raw == (60,) * 20
         assert configured.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
-        assert hand.get_configured_accelerations(timeout=0.2).raw == (61,) * 20
-        assert hand.get_torques_limits(timeout=0.2).raw == (62,) * 20
-        assert hand.get_motion_times(timeout=0.2).raw == (63,) * 20
         assert hand.get_stall_detection_times(timeout=0.2).raw == (64,) * 20
-        assert hand.get_stall_thresholds(timeout=0.2).raw == (65,) * 20
         assert hand.get_stall_hold_currents(timeout=0.2).raw == (66,) * 20
         assert hand.get_currents(timeout=0.2).raw == tuple(range(80, 100))
-        assert hand.get_voltages(timeout=0.2).raw == (12,) * 20
         assert hand.get_temperatures(timeout=0.2).raw == tuple(range(25, 45))
         assert hand.get_faults(timeout=0.2).raw == (0,) * 20
         assert all(
@@ -1356,12 +1365,10 @@ def test_o30_faults_publish_decoded_per_joint_statuses() -> None:
         hand.close()
 
 
-def test_o30_current_limits_write_uses_rts1_and_torque_reads_actual() -> None:
+def test_o30_current_limits_write_uses_rts1() -> None:
     hand, transport = _make_o30_hand()
     hand.open()
     try:
-        # Torque measurement reads actual (RTS0); current limit reads setpoint.
-        assert hand.get_torques(timeout=0.2).raw == (20,) * 20
         assert hand.get_current_limits(timeout=0.2).raw == tuple(range(80, 100))
 
         handle = hand.set_current_limits((50,) * 20)

@@ -421,7 +421,6 @@ def test_o30_stall_objects_map_only_twenty_public_channels() -> None:
     capabilities = _capabilities("left")
     cases = (
         (CommandSemantic.STALL_DETECTION_TIMES, 0x09),
-        (CommandSemantic.STALL_THRESHOLDS, 0x0A),
         (CommandSemantic.STALL_HOLD_CURRENTS, 0x0B),
     )
     for semantic, main_index in cases:

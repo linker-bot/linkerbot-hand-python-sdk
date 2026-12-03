@@ -34,27 +34,17 @@ READS = (
     "angles",
     "speeds",
     "configured_speeds",
-    "configured_accelerations",
     "currents",
     "current_limits",
-    "torques",
-    "torques_limits",
     "temperatures",
-    "voltages",
-    "motion_times",
     "stall_detection_times",
-    "stall_thresholds",
     "stall_hold_currents",
     "faults",
 )
 WRITE_BACK = (
     ("configured_speeds", "set_speeds"),
-    ("configured_accelerations", "set_accelerations"),
     ("current_limits", "set_current_limits"),
-    ("torques_limits", "set_torques_limits"),
-    ("motion_times", "set_motion_times"),
     ("stall_detection_times", "set_stall_detection_times"),
-    ("stall_thresholds", "set_stall_thresholds"),
     ("stall_hold_currents", "set_stall_hold_currents"),
 )
 
