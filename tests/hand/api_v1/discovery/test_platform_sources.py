@@ -179,6 +179,118 @@ def test_backend_failure_does_not_hide_other_channels_and_filter_is_global(enume
     assert result.failures[0].backend == "socketcan"
 
 
+@pytest.mark.parametrize(
+    "system,channels,expected",
+    [
+        ("Linux", ("can0",), ("socketcan",)),
+        ("Linux", ("customcan", "can2"), ("socketcan",)),
+        ("Linux", ("minicanfd:0:0",), ("minicanfd",)),
+        ("Linux", ("can0", "minicanfd:0:0"), ("socketcan", "minicanfd")),
+        ("Windows", ("pcan:PCAN_USBBUS1",), ("pcan",)),
+        ("Windows", ("slcan:COM5",), ("slcan",)),
+        ("Windows", ("minicanfd:0:0",), ("minicanfd",)),
+        ("Windows", ("can0",), ()),
+    ],
+)
+def test_platform_channel_filter_does_not_load_unselected_drivers(
+    monkeypatch, system, channels, expected
+):
+    monkeypatch.setattr(sources.platform, "system", lambda: system)
+    calls = []
+    for name, cls in (
+        ("socketcan", sources.SocketCANDiscoverySource),
+        ("pcan", PCANDiscoverySource),
+        ("slcan", SLCANDiscoverySource),
+        ("minicanfd", MiniCANFDDiscoverySource),
+    ):
+
+        def enumerate_channels(self, config, name=name):
+            calls.append(name)
+            return DiscoveryEnumeration()
+
+        monkeypatch.setattr(
+            cls, "enumerate_channels", enumerate_channels, raising=False
+        )
+    result = PlatformDiscoverySource().enumerate_channels(
+        DiscoveryConfig(channels=channels)
+    )
+    assert tuple(calls) == expected
+    assert {failure.native_channel for failure in result.failures} == set(channels)
+
+
+def test_socketcan_selection_does_not_attempt_vendor_library_loading(monkeypatch):
+    from linkerbot_hand import DiscoveryChannel
+    from linkerbot_transport.canfd import ctypes_backend
+
+    monkeypatch.delenv("LINKERBOT_CANFD_LIB", raising=False)
+    monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
+    channel = DiscoveryChannel("socketcan", "can0", TransportKind.CAN)
+    monkeypatch.setattr(
+        sources.SocketCANDiscoverySource,
+        "enumerate_channels",
+        lambda self, config: DiscoveryEnumeration((channel,)),
+    )
+    loader = Mock(side_effect=AssertionError("unselected MiniCANFD library loaded"))
+    monkeypatch.setattr(ctypes_backend, "_load_library", loader)
+    result = PlatformDiscoverySource().enumerate_channels(
+        DiscoveryConfig(channels=("can0",))
+    )
+    assert result.channels == (channel,)
+    assert not result.failures
+    loader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "backend,channel", [("minicanfd", "can0"), ("socketcan", "minicanfd:0:0")]
+)
+def test_explicit_backend_takes_precedence_over_channel_inference(
+    monkeypatch, backend, channel
+):
+    monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
+    socketcan = Mock(return_value=DiscoveryEnumeration())
+    minicanfd = Mock(return_value=DiscoveryEnumeration())
+    monkeypatch.setattr(
+        sources.SocketCANDiscoverySource, "enumerate_channels", socketcan, raising=False
+    )
+    monkeypatch.setattr(MiniCANFDDiscoverySource, "enumerate_channels", minicanfd)
+    result = PlatformDiscoverySource().enumerate_channels(
+        DiscoveryConfig(backends=(backend,), channels=(channel,))
+    )
+    assert socketcan.call_count == (backend == "socketcan")
+    assert minicanfd.call_count == (backend == "minicanfd")
+    assert not result.channels
+    assert len(result.failures) == 1
+    assert result.failures[0].native_channel == channel
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_missing_vendor_library_keeps_diagnostics_without_discarding_socketcan(
+    monkeypatch, explicit
+):
+    from linkerbot_hand import DiscoveryChannel
+    from linkerbot_transport.canfd import ctypes_backend
+
+    monkeypatch.delenv("LINKERBOT_CANFD_LIB", raising=False)
+    monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
+    channel = DiscoveryChannel("socketcan", "can0", TransportKind.CAN)
+    monkeypatch.setattr(
+        sources.SocketCANDiscoverySource,
+        "enumerate_channels",
+        lambda self, config: DiscoveryEnumeration((channel,)),
+    )
+    loader = Mock(side_effect=TransportError("libcanbus.so unavailable"))
+    monkeypatch.setattr(ctypes_backend, "_load_library", loader)
+    result = PlatformDiscoverySource().enumerate_channels(
+        DiscoveryConfig(backends=("minicanfd",) if explicit else None)
+    )
+    loader.assert_called_once_with(None)
+    assert result.channels == (() if explicit else (channel,))
+    assert len(result.failures) == 1
+    assert result.failures[0].backend == "minicanfd"
+    assert result.failures[0].code == "library"
+    assert result.failures[0].message == "libcanbus.so unavailable"
+
+
 def test_pcan_driver_diagnostic_survives_composition(monkeypatch):
     failure = adapter_discovery.PythonCANEnumerationFailure(
         "pcan", "driver", TransportError("DLL missing")
