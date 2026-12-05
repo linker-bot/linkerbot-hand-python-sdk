@@ -3,13 +3,13 @@ from __future__ import annotations
 import statistics
 import threading
 import time
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
 from linkerbot_hand.api._initial_state import make_initial_snapshot
 from linkerbot_hand.api.device_info import DeviceInfo, VersionField
-from linkerbot_hand.api.enums import DataOrigin, HandSide
+from linkerbot_hand.api.enums import Confidence, DataOrigin, HandSide
 from linkerbot_hand.api.errors import ProtocolError
 from linkerbot_hand.api.readings import (
     ConfiguredSpeedSample,
@@ -17,8 +17,17 @@ from linkerbot_hand.api.readings import (
     SampleMeta,
     TactileMatrix,
 )
-from linkerbot_hand.capabilities.registry import get_declared_capabilities
+from linkerbot_hand.capabilities.ranges import PhysicalAngleMapping
+from linkerbot_hand.capabilities.registry import (
+    SUPPORTED_MODELS,
+    get_declared_capabilities,
+)
 from linkerbot_hand.capabilities.types import DeviceCapabilities, TelemetrySemantic
+from linkerbot_hand.conversion.percent import (
+    raw_angles_to_percent,
+    raw_angles_to_physical_rad,
+    raw_angles_within_declared_range,
+)
 from linkerbot_hand.protocols import SamplePayload
 from linkerbot_hand.runtime.snapshot_store import SnapshotStore
 
@@ -396,6 +405,69 @@ def test_out_of_range_feedback_is_preserved_and_marked() -> None:
     assert all(value is not None for value in angles.percent)
 
 
+@pytest.mark.parametrize("model", SUPPORTED_MODELS)
+@pytest.mark.parametrize("as_float", [False, True])
+@pytest.mark.parametrize("declared_range", [False, True])
+def test_fused_angle_projection_matches_public_conversions(
+    model, as_float, declared_range
+):
+    capabilities = get_declared_capabilities(
+        model, **({} if model == "L30" else {"side": "left"})
+    )
+    # Include a missing percent mapping and a reversed physical calibration.
+    joints = list(capabilities.joints)
+    joints[0] = replace(joints[0], percent_mapping=None)
+    joints[-1] = replace(
+        joints[-1],
+        physical_angle_mapping=PhysicalAngleMapping(
+            raw_at_first=100,
+            raw_at_second=0,
+            radians_at_first=-0.5,
+            radians_at_second=1.0,
+            confidence=Confidence.MEASURED,
+        ),
+    )
+    capabilities = replace(
+        capabilities,
+        joints=tuple(joints),
+        commands=tuple(
+            replace(
+                command,
+                percent_mappings=tuple(joint.percent_mapping for joint in joints),
+            )
+            if command.semantic.value == "angles"
+            else command
+            for command in capabilities.commands
+        ),
+    )
+    store = SnapshotStore(capabilities, make_initial_snapshot(capabilities))
+    store.begin_generation(capabilities, generation=1, captured_at=100.0)
+    store.commit_generation(generation=1)
+    for out_of_range in (False, True):
+        raw = tuple(
+            (float(value) if as_float else value)
+            for joint in capabilities.joints
+            for value in (joint.raw_angle_range.maximum + int(out_of_range),)
+        )
+        sample = store.publish(
+            SamplePayload(
+                semantic=TelemetrySemantic.ANGLES,
+                raw=raw,
+                within_declared_range=declared_range,
+            ),
+            generation=1,
+            collected_at=101.0,
+            collected_monotonic=10.0,
+        )
+        assert sample.raw == raw
+        assert sample.percent == raw_angles_to_percent(raw, capabilities)
+        assert sample.physical_rad == raw_angles_to_physical_rad(raw, capabilities)
+        assert sample.meta.within_declared_range is (
+            declared_range and raw_angles_within_declared_range(raw, capabilities)
+        )
+        assert sample.meta.valid and sample.meta.sequence == 1 + int(out_of_range)
+
+
 def test_each_channel_has_independent_sequence_age_and_staleness() -> None:
     store, _capabilities = make_store()
     store.publish(
@@ -530,3 +602,63 @@ def test_snapshot_reads_are_zero_io_scale_and_p95_below_one_millisecond() -> Non
 
     assert snapshot.angles is not None
     assert statistics.quantiles(durations, n=100)[94] < 0.001
+
+
+def test_identical_angles_reuse_views_but_publish_each_real_reply():
+    store, _ = make_store(model="o30")
+    payload = SamplePayload(semantic=TelemetrySemantic.ANGLES, raw=(100,) * 20)
+    first = store.publish(
+        payload, generation=1, collected_at=101.0, collected_monotonic=1.0
+    )
+    second = store.publish(
+        replace(payload, origin=DataOrigin.DEVICE_COMMAND_FEEDBACK),
+        generation=1,
+        collected_at=102.0,
+        collected_monotonic=2.0,
+    )
+    assert second is not first
+    assert second.percent is first.percent
+    assert second.physical_rad is first.physical_rad
+    assert second.meta.sequence == first.meta.sequence + 1
+    assert second.meta.collected_at == 102.0
+    assert second.meta.origin is DataOrigin.DEVICE_COMMAND_FEEDBACK
+    assert first.meta.collected_at == 101.0
+    changed = store.publish(
+        replace(payload, raw=(101,) * 20),
+        generation=1,
+        collected_at=103.0,
+        collected_monotonic=3.0,
+    )
+    assert changed.raw == (101,) * 20
+    assert changed.percent != first.percent
+
+
+@pytest.mark.parametrize("raw", [(100.0,) * 20, (-0.0,) * 20])
+def test_angle_reuse_preserves_exact_raw_representation(raw):
+    store, _ = make_store(model="o30")
+    for index, values in enumerate([(int(raw[0]),) * 20, raw]):
+        sample = store.publish(
+            SamplePayload(semantic=TelemetrySemantic.ANGLES, raw=values),
+            generation=1,
+            collected_at=101.0 + index,
+            collected_monotonic=1.0 + index,
+        )
+        assert sample.raw is values
+
+
+def test_angle_reuse_does_not_keep_a_previous_range_flag():
+    store, _ = make_store(model="o30")
+    payload = SamplePayload(
+        semantic=TelemetrySemantic.ANGLES, raw=(100,) * 20, within_declared_range=False
+    )
+    first = store.publish(
+        payload, generation=1, collected_at=101.0, collected_monotonic=1.0
+    )
+    second = store.publish(
+        replace(payload, within_declared_range=True),
+        generation=1,
+        collected_at=102.0,
+        collected_monotonic=2.0,
+    )
+    assert not first.meta.within_declared_range
+    assert second.meta.within_declared_range

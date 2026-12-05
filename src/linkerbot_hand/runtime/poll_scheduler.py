@@ -16,7 +16,7 @@ from ..api.errors import (
     ValidationError,
 )
 from ..api.health import ChannelMetrics, DataAge, ForceFieldMetrics
-from ..capabilities.force import FORCE_QUERIES
+from ..capabilities.force import FORCE_QUERIES, ForceFieldCapability
 from ..capabilities.polling import (
     POLL_CHANNELS,
     requested_force_rates,
@@ -30,6 +30,7 @@ from ..capabilities.types import (
 from ._clock import RuntimeClock
 
 _DEADLINE_EPSILON_S = 1e-12
+_CHANNEL_ORDER = {semantic: index for index, semantic in enumerate(TelemetrySemantic)}
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -46,6 +47,13 @@ class _PollState:
     timeouts: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _ForceMetricsIntent:
+    capabilities: DeviceCapabilities
+    plan: PollingPlan | None
+    fields: tuple[tuple[ForceFieldCapability, float], ...]
+
+
 class PollScheduler:
     """Own only the next deadline for every enabled telemetry channel."""
 
@@ -55,6 +63,7 @@ class PollScheduler:
         self._capabilities = capabilities
         self._lock = threading.Lock()
         self._plan: PollingPlan | None = None
+        self._force_metrics_intent: _ForceMetricsIntent | None = None
         self._states: dict[TelemetrySemantic, _PollState] = {}
         self._disabled_states: dict[TelemetrySemantic, _PollState] = {}
         self._in_flight = 0
@@ -141,53 +150,79 @@ class PollScheduler:
     def force_metrics(self, *, now: float) -> tuple[ForceFieldMetrics, ...]:
         """Expose field intent without counting a shared query twice."""
         with self._lock:
-            rates = requested_force_rates(
-                self._plan or PollingPlan(), self._capabilities
-            )
-            result = []
-            for field in self._capabilities.force_fields:
-                state = self._states.get(field.query_channel)
-                elapsed = 0 if state is None else max(0, now - state.started_at_s)
-                result.append(
-                    ForceFieldMetrics(
-                        field=field.name,
-                        requested_hz=rates[field.name],
-                        query_hz=0 if state is None else state.requested_hz,
-                        achieved_hz=(
-                            state.feedback_samples / elapsed
-                            if state is not None
-                            and elapsed > 0
-                            and field.supported is True
-                            else 0
-                        ),
-                        query_channel=None
-                        if field.query_channel is None
-                        else field.query_channel.value,
-                        supported=field.supported,
-                    )
+            capabilities, plan = self._capabilities, self._plan
+            intent = self._force_metrics_intent
+            # Copy only changing counters. Descriptor projection and public
+            # result construction must not hold up the actor's due checks.
+            counters = {
+                semantic: (
+                    state.requested_hz,
+                    state.feedback_samples,
+                    state.started_at_s,
                 )
-            return tuple(result)
+                for semantic, state in self._states.items()
+                if semantic in FORCE_QUERIES
+            }
+        if (
+            intent is None
+            or intent.capabilities is not capabilities
+            or intent.plan is not plan
+        ):
+            rates = requested_force_rates(plan or PollingPlan(), capabilities)
+            intent = _ForceMetricsIntent(
+                capabilities,
+                plan,
+                tuple(
+                    (field, rates[field.name]) for field in capabilities.force_fields
+                ),
+            )
+            with self._lock:
+                if self._capabilities is capabilities and self._plan is plan:
+                    self._force_metrics_intent = intent
+        result = []
+        for field, rate in intent.fields:
+            query_hz, samples, started_at = counters.get(
+                field.query_channel, (0, 0, now)
+            )
+            elapsed = max(0, now - started_at)
+            result.append(
+                ForceFieldMetrics(
+                    field=field.name,
+                    requested_hz=rate,
+                    query_hz=query_hz,
+                    achieved_hz=(
+                        samples / elapsed
+                        if elapsed > 0 and field.supported is True
+                        else 0
+                    ),
+                    query_channel=None
+                    if field.query_channel is None
+                    else field.query_channel.value,
+                    supported=field.supported,
+                )
+            )
+        return tuple(result)
 
     def take_due(self, *, now: float) -> TelemetrySemantic | None:
         """Take one most-overdue channel and advance directly into the future."""
 
         _validate_time(now)
         with self._lock:
-            due = tuple(
-                (semantic, state)
-                for semantic, state in self._states.items()
-                if state.next_deadline_s <= now + _DEADLINE_EPSILON_S
-            )
-            if not due:
+            selected = None
+            deadline = math.inf
+            for semantic, state in self._states.items():
+                candidate = state.next_deadline_s
+                if candidate > now + _DEADLINE_EPSILON_S:
+                    continue
+                if candidate < deadline or (
+                    candidate == deadline
+                    and selected is not None
+                    and _CHANNEL_ORDER[semantic] < _CHANNEL_ORDER[selected]
+                ):
+                    selected, deadline = semantic, candidate
+            if selected is None:
                 return None
-            semantic, state = min(
-                due,
-                key=lambda item: (
-                    item[1].next_deadline_s,
-                    tuple(TelemetrySemantic).index(item[0]),
-                ),
-            )
-            return self._advance_due_locked(semantic, state, now)
+            return self._advance_due_locked(selected, self._states[selected], now)
 
     def take_due_channel(
         self,
@@ -332,8 +367,9 @@ class PollScheduler:
         with self._lock:
             if semantic not in self._states:
                 return False
+            if self._in_flight == 0:
+                self._idle.clear()
             self._in_flight += 1
-            self._idle.clear()
             return True
 
     def finish_poll(self) -> None:
@@ -379,6 +415,27 @@ class PollScheduler:
             return (
                 state is not None and state.next_deadline_s <= now + _DEADLINE_EPSILON_S
             )
+
+    def angle_poll_delay_before_stage(
+        self, *, now: float, duration_s: float
+    ) -> float | None:
+        """Wait only if a non-preemptible stage would skip an angle tick.
+
+        Ordinary lateness below one period does not need a reservation. A
+        command-feedback-only plan must never create an active angle query.
+        """
+        with self._lock:
+            state = self._states.get(TelemetrySemantic.ANGLES)
+            if (
+                state is None
+                or self._angle_feedback_policy_locked()
+                is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY
+            ):
+                return None
+            delay = state.next_deadline_s - now
+            if delay > 0 and duration_s >= delay + state.period_s:
+                return delay
+            return None
 
     @property
     def active(self) -> bool:

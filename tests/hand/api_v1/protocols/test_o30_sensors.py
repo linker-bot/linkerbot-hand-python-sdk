@@ -85,6 +85,15 @@ def test_decode_fields_rejects_wrong_length() -> None:
         decode_tactile_fields(fields, b"\x00\x01")
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("semantic,count", [("Fn", 1), ("xyz", 3)])
+def test_float_fields_reject_non_finite_components(value, semantic, count):
+    fields = parse_tactile_descriptor(f"{semantic}_F32_1")
+    raw = struct.pack(f"<{count}f", *([0.0] * (count - 1)), value)
+    with pytest.raises(ProtocolError, match="finite"):
+        decode_tactile_fields(fields, raw)
+
+
 def test_sensor_chunks_split_the_72_byte_stream_within_channel_one() -> None:
     assert sensor_data_chunks(72) == (
         (MI_SENSOR_DATA_1, 0, 61),

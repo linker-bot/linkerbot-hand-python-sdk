@@ -9,7 +9,7 @@ from functools import lru_cache
 from typing import TypeVar, cast
 
 from ..api.device_info import DeviceInfo
-from ..api.errors import ProtocolError
+from ..api.errors import ProtocolError, ValidationError
 from ..api.readings import (
     AngleSample,
     ConfiguredAccelerationSample,
@@ -40,11 +40,7 @@ from ..api.stall import (
 )
 from ..capabilities.force import FORCE_QUERIES
 from ..capabilities.types import DeviceCapabilities, TelemetrySemantic
-from ..conversion.percent import (
-    raw_angles_to_percent,
-    raw_angles_to_physical_rad,
-    raw_angles_within_declared_range,
-)
+from ..conversion.percent import raw_angles_within_declared_range
 from ..protocols.base import SamplePayload
 from ._force_samples import build_force_sample
 
@@ -116,10 +112,43 @@ def build_sample(
     """Create the public typed sample for one validated protocol payload."""
 
     if payload.semantic is TelemetrySemantic.ANGLES:
+        # SamplePayload has already validated every raw number. Derive all
+        # capability views in one pass instead of coercing the same tuple three
+        # times. Keep the public conversion helpers and sample validators strict.
+        raw = payload.raw
+        joints = capabilities.joints
+        if len(raw) != len(joints):
+            raise ValidationError(
+                f"raw angles requires {len(joints)} values, got {len(raw)}"
+            )
+        percent: list[float | None] = []
+        physical_rad: list[float | None] = []
+        within_range = meta.within_declared_range
+        for joint, value in zip(joints, raw, strict=True):
+            mapping = joint.percent_mapping
+            percent.append(
+                None
+                if mapping is None
+                else 100
+                * (value - mapping.raw_at_zero)
+                / (mapping.raw_at_hundred - mapping.raw_at_zero)
+            )
+            physical = joint.physical_angle_mapping
+            physical_rad.append(
+                None
+                if physical is None
+                else physical.radians_at_first
+                + (value - physical.raw_at_first)
+                * (physical.radians_at_second - physical.radians_at_first)
+                / (physical.raw_at_second - physical.raw_at_first)
+            )
+            within_range = within_range and joint.raw_angle_range.contains(value)
+        if within_range != meta.within_declared_range:
+            meta = replace(meta, within_declared_range=within_range)
         return AngleSample(
-            raw=payload.raw,
-            percent=raw_angles_to_percent(payload.raw, capabilities),
-            physical_rad=raw_angles_to_physical_rad(payload.raw, capabilities),
+            raw=raw,
+            percent=tuple(percent),
+            physical_rad=tuple(physical_rad),
             meta=meta,
         )
     if payload.semantic in FORCE_QUERIES:
@@ -312,8 +341,8 @@ def _sample_fields(
 def _with_meta(sample: _SampleT, meta: SampleMeta) -> _SampleT:
     """Age an already validated immutable sample without revalidating its data.
 
-    Only this module's aging paths use this helper: metadata is constructed via
-    the normal validator, and validity can only stay valid or become invalid.
+    Aging and identical-payload publication use this helper: metadata is built
+    via the normal validator and the caller retains the validated data shape.
     Data fields are shared immutable values, never user-supplied replacements.
     Public constructors/replace retain their full input validation.
     """

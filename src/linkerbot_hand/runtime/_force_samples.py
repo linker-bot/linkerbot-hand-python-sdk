@@ -5,7 +5,13 @@ from __future__ import annotations
 from typing import cast
 
 from ..api._force_names import FORCE_FIELDS
-from ..api.readings import ForceFieldSample, ForceSample, SampleMeta, TactileValue
+from ..api.readings import (
+    ForceFieldSample,
+    ForceSample,
+    SampleMeta,
+    TactileFieldSample,
+    TactileValue,
+)
 from ..capabilities.types import DeviceCapabilities
 from ..protocols.base import SamplePayload
 
@@ -18,13 +24,15 @@ def build_force_sample(
     fields: list[ForceFieldSample] = []
     query = payload.semantic.value
     if payload.sensors:
+        sensor_names = tuple(sensor.metadata.sensor_name for sensor in payload.sensors)
+        indexed: list[dict[str, list[TactileFieldSample]]] = []
+        for sensor in payload.sensors:
+            by_name: dict[str, list[TactileFieldSample]] = {}
+            for field in sensor.fields:
+                by_name.setdefault(field.semantic.lower(), []).append(field)
+            indexed.append(by_name)
         for name in FORCE_FIELDS:
-            matches = tuple(
-                tuple(
-                    field for field in sensor.fields if field.semantic.lower() == name
-                )
-                for sensor in payload.sensors
-            )
+            matches = tuple(by_name.get(name, ()) for by_name in indexed)
             if not any(matches):
                 continue
             values = tuple(
@@ -40,9 +48,7 @@ def build_force_sample(
             fields.append(
                 ForceFieldSample(
                     name=name,
-                    sensor_names=tuple(
-                        sensor.metadata.sensor_name for sensor in payload.sensors
-                    ),
+                    sensor_names=sensor_names,
                     raw=values,
                     units=tuple(
                         ("degC" if name == "t" else sensor.metadata.data_unit)

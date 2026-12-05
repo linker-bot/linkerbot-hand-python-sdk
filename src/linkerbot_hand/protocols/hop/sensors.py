@@ -189,8 +189,8 @@ def decode_tactile_fields(
             raw_data,
             descriptor.byte_offset,
         )
-        if any(
-            isinstance(value, float) and not math.isfinite(value) for value in values
+        if descriptor.data_type == "F32" and any(
+            not math.isfinite(value) for value in values
         ):
             raise ProtocolError("HOP tactile F32 data must contain finite values")
         decoded_values = (
@@ -199,7 +199,7 @@ def decode_tactile_fields(
                 for index in range(0, len(values), 3)
             )
             if descriptor.semantic == "xyz"
-            else tuple(values)
+            else values
         )
         samples.append(
             TactileFieldSample(

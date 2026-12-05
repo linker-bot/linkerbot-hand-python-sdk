@@ -84,13 +84,12 @@ def test_tactile_yields_to_complete_angle_write_and_query(
     assert queries
     assert len(queries) % len(angle_opcodes) == 0
     query_count = len(queries) // len(angle_opcodes)
-    # The boundary permits up to four transactions: this one command and
-    # complete query groups. Repeated polling must still let tactile advance.
-    assert 1 <= query_count <= 3
+    # A command/query pair must yield to the next finger, even when a slow
+    # query leaves another angle tick due at this same boundary.
+    assert query_count == 1
     assert queries == angle_opcodes * query_count
     if query_delay_s:
         assert delayed
-        assert query_count >= 2
     assert len(snapshots) == 5
     assert all(sample is not None and not sample.meta.valid for sample in snapshots)
     assert len(force.tactile) == 5

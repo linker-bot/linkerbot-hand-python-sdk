@@ -53,6 +53,23 @@ class YuanChuScript(O30DeviceScript):
         )
 
 
+def test_projection_preserves_duplicate_descriptor_fields_in_source_order():
+    class RepeatedFieldsScript(YuanChuScript):
+        def _sensor_finger(self, selected_sensor):
+            return replace(
+                super()._sensor_finger(selected_sensor),
+                descriptor_text="Fn_U8_1;Fn_U8_2;Rsv_U8_1;FnS_U16_1",
+                data=struct.pack("<4BH", selected_sensor, 2, 3, 99, 4097),
+            )
+
+    with closing(make_hand(RepeatedFieldsScript()).open()) as hand:
+        sample = hand.get_force("fn", "fns", timeout=3)
+        assert sample.fn.raw == tuple((i, 2, 3) for i in range(1, 6))
+        assert sample.fns.raw == ((4097,),) * 5
+        assert tuple(field.name for field in sample.fields) == ("fn", "fns")
+        assert all(sensor.fields[2].values == (99,) for sensor in sample.sensors)
+
+
 def make_hand(script, classic=False, side=HandSide.RIGHT):
     return HandDevice(
         model="O30",

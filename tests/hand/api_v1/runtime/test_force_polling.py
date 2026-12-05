@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from dataclasses import replace
+from threading import Event, Thread
 from time import monotonic
 
 import pytest
@@ -16,6 +17,7 @@ from linkerbot_hand import (
 from linkerbot_hand.api._initial_state import make_initial_snapshot
 from linkerbot_hand.api.enums import SampleProjection
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 from linkerbot_hand.protocols.base import SamplePayload
 from linkerbot_hand.runtime.poll_scheduler import PollScheduler
 from linkerbot_hand.runtime.snapshot_store import SnapshotStore
@@ -198,3 +200,119 @@ def test_tashan_polling_learns_four_fields_and_keeps_one_physical_schedule(plan)
         assert scheduler.take_due(now=0.05) is None
         hand.stop_polling()
         assert not hand.get_health().polling_active
+
+
+def test_force_metrics_refresh_counts_without_rebuilding_descriptor_intent(monkeypatch):
+    scheduler = PollScheduler(independent_fields())
+    scheduler.replace(PollingPlan(force_fn_hz=20, force_fns_hz=10), now=0)
+    first = {field.field: field for field in scheduler.force_metrics(now=1)}
+    scheduler.mark_completed(TelemetrySemantic.FORCE, now=1, requested_by_poll=True)
+
+    def unexpected_projection(_self):
+        pytest.fail("unchanged diagnostics must reuse the descriptor projection")
+
+    monkeypatch.setattr(
+        DeviceCapabilities, "force_fields", property(unexpected_projection)
+    )
+    second = {field.field: field for field in scheduler.force_metrics(now=2)}
+    assert first["fn"].achieved_hz == 0
+    assert second["fn"].requested_hz == second["fn"].query_hz == 20
+    assert second["fn"].achieved_hz == 0.5
+    assert second["fns"].requested_hz == second["fns"].query_hz == 10
+    assert second["fns"].achieved_hz == 0
+
+
+def test_force_metric_intent_follows_plan_stop_restart_and_reconfiguration():
+    caps = independent_fields()
+    scheduler = PollScheduler(caps)
+    plan = PollingPlan(force_fn_hz=20, force_fns_hz=10)
+    scheduler.replace(plan, now=0)
+    scheduler.force_metrics(now=0)
+    scheduler.replace(PollingPlan(force_fn_hz=30), now=1)
+    fields = {field.field: field for field in scheduler.force_metrics(now=2)}
+    assert fields["fn"].requested_hz == fields["fn"].query_hz == 30
+    assert fields["fns"].requested_hz == fields["fns"].query_hz == 0
+
+    scheduler.stop()
+    assert all(
+        field.requested_hz == field.query_hz == 0
+        for field in scheduler.force_metrics(now=3)
+    )
+    scheduler.replace(plan, now=3)
+    assert (
+        next(
+            field for field in scheduler.force_metrics(now=4) if field.field == "fns"
+        ).query_hz
+        == 10
+    )
+    scheduler.stop()
+    scheduler.reconfigure(get_declared_capabilities("o30", side="left"))
+    assert (
+        next(
+            field for field in scheduler.force_metrics(now=5) if field.field == "xyz"
+        ).supported
+        is None
+    )
+
+
+def test_force_metric_cache_follows_descriptor_and_firmware_support():
+    from .test_o30_yuanchu_force import YuanChuScript, make_hand
+
+    with closing(make_hand(YuanChuScript()).open()) as hand:
+        scheduler = PollScheduler(hand.get_capabilities())
+        scheduler.replace(PollingPlan(force_hz=30), now=0)
+        assert all(field.supported is None for field in scheduler.force_metrics(now=0))
+        hand.get_force(timeout=1)
+        caps = hand.get_capabilities()
+        scheduler.observe_force_capabilities(caps)
+        scheduler.mark_completed(
+            TelemetrySemantic.FORCE, now=0.1, requested_by_poll=True
+        )
+        fields = {field.field: field for field in scheduler.force_metrics(now=1)}
+        assert fields["xyz"].supported and fields["xyz"].achieved_hz == 1
+        assert fields["fn"].supported is False and fields["fn"].requested_hz == 0
+
+        scheduler.disable_firmware_unsupported(
+            TelemetrySemantic.FORCE,
+            replace(caps, firmware_unsupported_telemetry=(TelemetrySemantic.FORCE,)),
+        )
+        fields = scheduler.force_metrics(now=2)
+        assert all(field.supported is False for field in fields)
+        assert all(field.query_hz == field.achieved_hz == 0 for field in fields)
+
+
+def test_descriptor_projection_does_not_block_due_checks_or_cache_a_replaced_plan(
+    monkeypatch,
+):
+    scheduler = PollScheduler(independent_fields())
+    scheduler.replace(PollingPlan(angles_hz=1000, force_fn_hz=20), now=0)
+    entered, release = Event(), Event()
+    projection = DeviceCapabilities.force_fields.fget
+    results = []
+
+    def delayed_projection(caps):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(2)
+        return projection(caps)
+
+    monkeypatch.setattr(
+        DeviceCapabilities, "force_fields", property(delayed_projection)
+    )
+    reader = Thread(target=lambda: results.append(scheduler.force_metrics(now=1)))
+    reader.start()
+    try:
+        assert entered.wait(1)
+        assert (
+            scheduler.take_due_channel(TelemetrySemantic.ANGLES, now=0)
+            is TelemetrySemantic.ANGLES
+        )
+        scheduler.replace(PollingPlan(force_fn_hz=30), now=1)
+    finally:
+        release.set()
+        reader.join(2)
+    assert not reader.is_alive() and len(results) == 1
+    old = next(field for field in results[0] if field.field == "fn")
+    assert old.requested_hz == old.query_hz == 20
+    new = next(field for field in scheduler.force_metrics(now=2) if field.field == "fn")
+    assert new.requested_hz == new.query_hz == 30

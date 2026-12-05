@@ -13,6 +13,7 @@ from linkerbot_hand.api import (
     UnsupportedOperationError,
 )
 from linkerbot_hand.api.errors import ValidationError
+from linkerbot_hand.capabilities.ranges import NumericRange
 from linkerbot_hand.capabilities.registry import (
     SUPPORTED_MODELS,
     get_declared_capabilities,
@@ -27,6 +28,24 @@ from linkerbot_hand.conversion.percent import (
     raw_angles_within_declared_range,
     validate_raw_angles,
 )
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (0, True),
+        (255, True),
+        (-1, False),
+        (256, False),
+        (1.0, False),
+        (True, False),
+        (float("nan"), False),
+        (float("inf"), False),
+        (10**400, False),
+    ],
+)
+def test_integer_range_retains_exact_type_and_boundaries(value, expected):
+    assert NumericRange(0, 255, integer_only=True).contains(value) is expected
 
 
 @pytest.mark.parametrize(

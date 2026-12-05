@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 
@@ -30,6 +31,8 @@ from ._route_mailbox import InboundMessage
 from ._transport_binding import TransportBinding
 from .metrics import RuntimeMetrics
 from .snapshot_store import SnapshotStore
+
+_STAGE_TIMING_CAPACITY = 64
 
 
 class TransactionSuperseded(Exception):
@@ -131,6 +134,7 @@ class TransactionRunner:
         self._quarantined: dict[Hashable, _QuarantinedTransaction] = {}
         self._dispatch_guard = dispatch_guard or DispatchGuard()
         self._on_stage_start = on_stage_start
+        self._stage_durations: OrderedDict[Hashable, float] = OrderedDict()
         self._default_response_timeout_s = default_response_timeout_s
         self._execution_deadline_at_s = execution_deadline_at_s
 
@@ -144,7 +148,7 @@ class TransactionRunner:
         priority: int,
         deadline_at_s: float | None = None,
         on_dispatched: Callable[[float, int], None] | None = None,
-        on_stage_boundary: Callable[[float], None] | None = None,
+        on_stage_boundary: Callable[[float, float | None], None] | None = None,
         require_published_semantic: TelemetrySemantic | None = None,
         response_timeout_s: float | None = None,
     ) -> TransactionOutcome:
@@ -265,7 +269,7 @@ class TransactionRunner:
         pending: PendingTransaction,
         *,
         on_dispatched: Callable[[float, int], None] | None = None,
-        on_stage_boundary: Callable[[float], None] | None = None,
+        on_stage_boundary: Callable[[float, float | None], None] | None = None,
         require_published_semantic: TelemetrySemantic | None = None,
     ) -> TransactionOutcome:
         """Finish every response-gated stage and publish canonical samples.
@@ -283,6 +287,10 @@ class TransactionRunner:
         result: IdentityResult | SamplePayload | CANConfiguration | None = None
         acknowledged = False
         current = pending
+        staged = (
+            pending.transaction.next_transaction is not None
+            or pending.transaction.next_transaction_factory is not None
+        )
 
         while True:
             transaction = current.transaction
@@ -310,6 +318,15 @@ class TransactionRunner:
             except BaseException as error:
                 _record_sent_frames(error, sent_frames)
                 raise
+
+            if staged:
+                duration = max(0.0, self._clock.monotonic() - current.started_at_s)
+                previous = self._stage_durations.pop(transaction.key, duration)
+                self._stage_durations[transaction.key] = (
+                    previous * 0.75 + duration * 0.25
+                )
+                if len(self._stage_durations) > _STAGE_TIMING_CAPACITY:
+                    self._stage_durations.popitem(last=False)
 
             sent_frames += outcome.sent_frames
             publications += outcome.publications
@@ -346,7 +363,10 @@ class TransactionRunner:
 
             if transaction.yield_after_response and on_stage_boundary is not None:
                 try:
-                    on_stage_boundary(next_transaction.estimated_duration_s)
+                    on_stage_boundary(
+                        next_transaction.estimated_duration_s,
+                        self._stage_durations.get(next_transaction.key),
+                    )
                 except BaseException as error:
                     _record_sent_frames(error, sent_frames)
                     raise

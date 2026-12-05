@@ -31,7 +31,7 @@ from ._can_configuration import (
     CANConfigurationBackend,
     CANConfigurationWrite,
 )
-from ._clock import RuntimeClock
+from ._clock import RuntimeClock, low_latency_waits
 from ._connection_initializer import ConnectionInitializer
 from ._errors import ResponseTimeoutError, as_hand_error
 from ._operation_ticket import OperationTicket
@@ -54,6 +54,8 @@ from .transactions import DEVICE_INFO_KEY, TransactionClaim, TransactionCoordina
 _LOGGER = logging.getLogger(__name__)
 _FIRMWARE_OPTIONAL_FAILURE_THRESHOLD = 3
 _MAX_INTERSTAGE_ANGLE_TRANSACTIONS = 4
+_MAX_INTERSTAGE_COMMAND_TRANSACTIONS = 2
+_MAX_ANGLE_POLL_RESERVATIONS_PER_READ = 2
 
 
 @dataclass(slots=True)
@@ -294,7 +296,8 @@ class DeviceActor:
         """
 
         try:
-            self._main_loop(runner)
+            with low_latency_waits(self._clock):
+                self._main_loop(runner)
         except BaseException as error:
             _LOGGER.exception("actor loop stopped on an unhandled error")
             self._fault_after_start(error)
@@ -314,11 +317,15 @@ class DeviceActor:
 
     def _advance_command_deadline(self, now: float) -> None:
         period = 1.0 / self._config.command_rate_hz
-        # Carry small wake-up delays forward without banking missed intervals.
+        # Bound phase correction by the existing wake-up slack. A tactile
+        # stage just beyond that slack must not discard all of it and add a
+        # full new period. Drop delays older than one period; never bank a
+        # backlog or shorten the next interval below period - slack.
         slack = min(period / 2, 0.00025)
         previous = self._next_command_at
-        anchor = previous if 0 <= now - previous <= slack else now
-        self._next_command_at = anchor + period
+        late = now - previous
+        correction = min(late, slack) if previous > 0 and 0 <= late <= period else 0
+        self._next_command_at = now + period - correction
 
     def _main_loop(self, runner: TransactionRunner) -> None:
         while not self._stop.is_set():
@@ -628,18 +635,34 @@ class DeviceActor:
                     return
             capabilities = self._state.capabilities()
             transaction = self._backend.read_transaction(semantic, capabilities)
+            reservations = 0
+
+            def on_stage_boundary(
+                estimated_duration_s: float, observed_duration_s: float | None
+            ) -> None:
+                nonlocal reservations
+                self._dispatch_interstage_angle_work(
+                    runner, next_stage_duration_s=estimated_duration_s
+                )
+                if (
+                    semantic in FORCE_QUERIES
+                    and observed_duration_s is not None
+                    and reservations < _MAX_ANGLE_POLL_RESERVATIONS_PER_READ
+                    and self._wait_for_interstage_angle_poll(
+                        runner, stage_duration_s=observed_duration_s
+                    )
+                ):
+                    reservations += 1
+                    self._dispatch_one_interstage_angle_transaction(runner)
+                    self._raise_if_generation_ended()
+
             outcome = runner.execute(
                 transaction,
                 capabilities=capabilities,
                 publish_generation=self._state.generation(),
                 latest_family=None,
                 priority=80,
-                on_stage_boundary=lambda next_stage_duration_s: (
-                    self._dispatch_interstage_angle_work(
-                        runner,
-                        next_stage_duration_s=next_stage_duration_s,
-                    )
-                ),
+                on_stage_boundary=on_stage_boundary,
                 require_published_semantic=semantic,
             )
             published = next(
@@ -719,22 +742,24 @@ class DeviceActor:
     ) -> None:
         """Dispatch bounded due angle work at one protocol-safe boundary.
 
-        One command and one active query usually share a deadline.  Two
-        symmetric pairs absorb ordinary phase drift around a tactile-finger
-        boundary, while the hard bound prevents angle traffic from starving
-        the next finger stage. If an already queued target becomes eligible
-        before that stage is expected to finish, preserve the configured
-        command interval by waiting at the safe boundary instead of delaying
-        it behind another multi-frame response.
+        With a queued target, allow one command/query pair before advancing the
+        outer read. Pure queries retain their existing phase-drift allowance.
+        Wait for an imminent queued target only before the first dispatch;
+        repeatedly waiting here can starve complete tactile samples.
         """
 
         dispatched = 0
-        while dispatched < _MAX_INTERSTAGE_ANGLE_TRANSACTIONS:
+        limit = (
+            _MAX_INTERSTAGE_COMMAND_TRANSACTIONS
+            if self._commands.has_pending(CommandFamily.ANGLE_TARGET)
+            else _MAX_INTERSTAGE_ANGLE_TRANSACTIONS
+        )
+        while dispatched < limit:
             if self._dispatch_one_interstage_angle_transaction(runner):
                 self._raise_if_generation_ended()
                 dispatched += 1
                 continue
-            if not self._wait_for_imminent_interstage_angle_command(
+            if dispatched or not self._wait_for_imminent_interstage_angle_command(
                 runner,
                 next_stage_duration_s=next_stage_duration_s,
             ):
@@ -781,6 +806,33 @@ class DeviceActor:
                 return False
             self._clock.wait(self._wake, self._next_command_at - now)
         return False
+
+    def _wait_for_interstage_angle_poll(
+        self, runner: TransactionRunner, *, stage_duration_s: float
+    ) -> bool:
+        """Reserve one due query before a measured long tactile stage.
+
+        Never send early, overlap responses, or repeatedly chase a new plan's
+        deadline. At most two reservations per complete read keep tactile
+        progress bounded even when the angle target exceeds link capacity.
+        """
+        self._wake.clear()
+        now = self._clock.monotonic()
+        delay = self._polling.angle_poll_delay_before_stage(
+            now=now, duration_s=stage_duration_s
+        )
+        if delay is None:
+            return False
+        deadline = now + delay
+        while True:
+            runner.raise_if_interrupted()
+            self._wake.clear()
+            now = self._clock.monotonic()
+            if self._polling.is_due(TelemetrySemantic.ANGLES, now=now):
+                return True
+            if now >= deadline or not self._polling.active:
+                return False
+            self._clock.wait(self._wake, deadline - now)
 
     def _dispatch_one_interstage_angle_transaction(
         self,

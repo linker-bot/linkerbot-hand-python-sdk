@@ -21,6 +21,7 @@ from ..protocols.base import SamplePayload
 from ._snapshot_samples import (
     SAMPLE_ATTRIBUTES,
     JointProjection,
+    _with_meta,
     age_device_info,
     age_sample,
     build_sample,
@@ -186,9 +187,38 @@ class SnapshotStore:
                 stale=False,
                 connection_generation=generation,
                 origin=payload.origin,
-                within_declared_range=payload_within_range(payload, state.capabilities),
+                # Angle projection derives range and both numeric views together.
+                within_declared_range=(
+                    payload.within_declared_range
+                    if payload.semantic is TelemetrySemantic.ANGLES
+                    else payload_within_range(payload, state.capabilities)
+                ),
             )
-            sample = build_sample(payload, meta, state.capabilities)
+            previous = state.snapshot.angles
+            if (
+                payload.semantic is TelemetrySemantic.ANGLES
+                and previous is not None
+                and previous.meta.valid
+                and previous.raw == payload.raw
+                and previous.meta.within_declared_range == meta.within_declared_range
+                # Numeric equality alone loses int/float and signed-zero
+                # distinctions. Reuse only the exact protocol representation.
+                and all(
+                    type(old) is type(new)
+                    and (
+                        type(new) is int
+                        or new != 0
+                        or math.copysign(1, old) == math.copysign(1, new)
+                    )
+                    for old, new in zip(previous.raw, payload.raw, strict=True)
+                )
+            ):
+                # This generation's immutable capability profile has already
+                # projected these exact values. Every reply still publishes
+                # fresh, validated metadata and wakes snapshot observers.
+                sample = _with_meta(previous, meta)
+            else:
+                sample = build_sample(payload, meta, state.capabilities)
             attribute = SAMPLE_ATTRIBUTES[payload.semantic]
             cached = (
                 merge_force_samples(state.snapshot.force, sample)

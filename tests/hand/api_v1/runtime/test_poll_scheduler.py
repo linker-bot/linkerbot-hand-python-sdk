@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
 from linkerbot_hand.api.config import PollingPlan
 from linkerbot_hand.api.enums import AngleFeedbackPolicy, DataOrigin
-from linkerbot_hand.api.errors import PollingPlanError
+from linkerbot_hand.api.errors import ClosedError, PollingPlanError
 from linkerbot_hand.api.health import DataAge
 from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.capabilities.types import CommandSemantic, TelemetrySemantic
 from linkerbot_hand.runtime._clock import SystemClock
+from linkerbot_hand.runtime._device_actor import DeviceActor
 from linkerbot_hand.runtime.poll_scheduler import PollScheduler
 
 
@@ -38,6 +41,36 @@ def test_disabled_channels_never_create_poll_work() -> None:
     assert not scheduler.active
     assert scheduler.take_due(now=1_000.0) is None
     assert scheduler.next_deadline() is None
+
+
+@pytest.mark.parametrize("rate", [10, 1000, 1200, 10000])
+@pytest.mark.parametrize("late_fraction", [0, 0.1, 0.4, 0.9, 1.1, 1000])
+def test_command_phase_correction_is_bounded_and_discards_old_intervals(
+    rate, late_fraction
+):
+    actor = object.__new__(DeviceActor)
+    actor._config = SimpleNamespace(command_rate_hz=rate)
+    actor._next_command_at = 1.0
+    period = 1 / rate
+    slack = min(period / 2, 0.00025)
+    now = 1.0 + late_fraction * period
+    actor._advance_command_deadline(now)
+    gap = actor._next_command_at - now
+    assert period - slack - 1e-12 <= gap <= period + 1e-12
+    if late_fraction > 1:
+        assert gap == pytest.approx(period, abs=1e-12)
+    elif late_fraction > 0:
+        assert gap == pytest.approx(period - min(now - 1.0, slack), abs=1e-12)
+    assert actor._next_command_at > now
+
+
+@pytest.mark.parametrize("previous,now", [(0.0, 1.0), (2.0, 1.0)])
+def test_first_command_and_backward_clock_start_a_fresh_period(previous, now):
+    actor = object.__new__(DeviceActor)
+    actor._config = SimpleNamespace(command_rate_hz=1000)
+    actor._next_command_at = previous
+    actor._advance_command_deadline(now)
+    assert actor._next_command_at == pytest.approx(now + 0.001)
 
 
 def test_due_ticks_keep_only_the_next_deadline_without_backlog() -> None:
@@ -87,6 +120,134 @@ def test_named_due_take_does_not_advance_unrelated_channels() -> None:
     )
     assert scheduler.take_due_channel(TelemetrySemantic.ANGLES, now=0.0) is None
     assert scheduler.take_due(now=0.0) is TelemetrySemantic.TEMPERATURES
+
+
+@pytest.mark.parametrize("policy", list(AngleFeedbackPolicy))
+def test_stage_reservation_only_waits_for_an_imminent_query_that_would_be_skipped(
+    policy,
+):
+    scheduler = PollScheduler(get_declared_capabilities("l6", side="left"))
+    scheduler.replace(PollingPlan(angles_hz=1000, angle_feedback=policy), now=0)
+    scheduler.take_due(now=0)
+    assert (
+        scheduler.angle_poll_delay_before_stage(now=0.0009, duration_s=0.0008) is None
+    )
+    assert scheduler.angle_poll_delay_before_stage(now=0.0011, duration_s=0.002) is None
+    delay = scheduler.angle_poll_delay_before_stage(now=0.0009, duration_s=0.0013)
+    if policy is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY:
+        assert delay is None
+    else:
+        assert delay == pytest.approx(0.0001)
+        # Merely considering a wait must not dispatch or advance a query.
+        assert scheduler.next_deadline() == pytest.approx(0.001)
+    scheduler.stop()
+    assert scheduler.angle_poll_delay_before_stage(now=0.0009, duration_s=1) is None
+
+
+@pytest.mark.parametrize("change", [None, "stop", "disable_angles", "feedback_only"])
+def test_stage_reservation_waits_until_due_and_does_not_chase_a_new_plan(change):
+    scheduler = PollScheduler(get_declared_capabilities("l6", side="left"))
+    scheduler.replace(PollingPlan(angles_hz=1000), now=0)
+    scheduler.take_due(now=0)
+    now = [0.0009]
+    waits = []
+
+    def wait(event, delay):
+        waits.append(delay)
+        now[0] += delay
+        if change == "stop":
+            scheduler.stop()
+        elif change == "disable_angles":
+            scheduler.replace(PollingPlan(force_hz=10), now=now[0])
+        elif change == "feedback_only":
+            scheduler.replace(
+                PollingPlan(
+                    angles_hz=1000,
+                    angle_feedback=AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY,
+                ),
+                now=now[0],
+            )
+        if change is not None:
+            event.set()
+
+    actor = object.__new__(DeviceActor)
+    actor._clock = SimpleNamespace(monotonic=lambda: now[0], wait=wait)
+    actor._wake = Event()
+    actor._polling = scheduler
+    runner = SimpleNamespace(raise_if_interrupted=lambda: None)
+    assert actor._wait_for_interstage_angle_poll(runner, stage_duration_s=0.0013) is (
+        change is None
+    )
+    assert waits == pytest.approx([0.0001])
+
+
+def test_close_interrupts_a_stage_reservation_before_it_can_dispatch():
+    scheduler = PollScheduler(get_declared_capabilities("l6", side="left"))
+    scheduler.replace(PollingPlan(angles_hz=1000), now=0)
+    scheduler.take_due(now=0)
+    closed = Event()
+
+    def wait(event, _delay):
+        closed.set()
+        event.set()
+
+    def interrupted():
+        if closed.is_set():
+            raise ClosedError("test close")
+
+    actor = object.__new__(DeviceActor)
+    actor._clock = SimpleNamespace(monotonic=lambda: 0.0009, wait=wait)
+    actor._wake = Event()
+    actor._polling = scheduler
+    with pytest.raises(ClosedError, match="test close"):
+        actor._wait_for_interstage_angle_poll(
+            SimpleNamespace(raise_if_interrupted=interrupted),
+            stage_duration_s=0.0013,
+        )
+
+
+@pytest.mark.parametrize("ready", [(True, True, True), (True, False)])
+def test_interstage_targets_cannot_keep_outer_read_waiting(monkeypatch, ready):
+    actor = object.__new__(DeviceActor)
+    actor._commands = SimpleNamespace(has_pending=lambda family: True)
+    dispatched = []
+    outcomes = iter(ready)
+
+    def dispatch(_runner):
+        result = next(outcomes)
+        if result:
+            dispatched.append(result)
+        return result
+
+    def unexpected_wait(*args, **kwargs):
+        pytest.fail("a boundary must advance after its first angle dispatch")
+
+    monkeypatch.setattr(actor, "_dispatch_one_interstage_angle_transaction", dispatch)
+    monkeypatch.setattr(actor, "_raise_if_generation_ended", lambda: None)
+    monkeypatch.setattr(
+        actor, "_wait_for_imminent_interstage_angle_command", unexpected_wait
+    )
+    actor._dispatch_interstage_angle_work(
+        SimpleNamespace(), next_stage_duration_s=0.003
+    )
+    assert len(dispatched) == sum(ready[:2])
+
+
+def test_query_only_boundaries_keep_their_existing_allowance(monkeypatch):
+    actor = object.__new__(DeviceActor)
+    actor._commands = SimpleNamespace(has_pending=lambda family: False)
+    dispatched = []
+
+    def dispatch(_runner):
+        dispatched.append(True)
+        return True
+
+    monkeypatch.setattr(actor, "_dispatch_one_interstage_angle_transaction", dispatch)
+    monkeypatch.setattr(actor, "_raise_if_generation_ended", lambda: None)
+    actor._dispatch_interstage_angle_work(
+        SimpleNamespace(), next_stage_duration_s=0.003
+    )
+    assert len(dispatched) == 4
 
 
 def test_active_read_satisfies_the_next_poll_without_creating_backlog() -> None:
