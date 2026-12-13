@@ -16,7 +16,7 @@ from linkerbot_hand.api.commands import (
 )
 from linkerbot_hand.api.config import DeviceConfig, PollingPlan
 from linkerbot_hand.api.device_info import DeviceInfo, VersionField
-from linkerbot_hand.api.enums import AngleFeedbackPolicy, DataOrigin, HandSide
+from linkerbot_hand.api.enums import AngleFeedbackPolicy, HandSide
 from linkerbot_hand.api.errors import (
     ErrorCode,
     ErrorInfo,
@@ -28,21 +28,13 @@ from linkerbot_hand.api.errors import (
 from linkerbot_hand.api.health import ConnectionState, HealthStatus, LifecycleState
 from linkerbot_hand.api.readings import AngleSample, CurrentSample, SampleMeta
 from linkerbot_hand.api.snapshot import HandSnapshot, JointState
+from linkerbot_hand.api.time import SampleTimestamp
 from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.capabilities.types import CommandSemantic
 
 
-def valid_meta(*, origin: DataOrigin = DataOrigin.DEVICE_RESPONSE) -> SampleMeta:
-    return SampleMeta(
-        sequence=1,
-        collected_at=10.0,
-        age_s=0.02,
-        valid=True,
-        stale=False,
-        connection_generation=3,
-        origin=origin,
-        within_declared_range=True,
-    )
+def valid_meta() -> SampleMeta:
+    return SampleMeta(sequence=1, collected_at=SampleTimestamp(10, 20_000_000))
 
 
 def test_public_contract_exports_resolve() -> None:
@@ -133,82 +125,59 @@ def test_device_config_rejects_unbounded_or_invalid_limits() -> None:
         DeviceConfig(shutdown_timeout_s=0)
 
 
-def test_sample_contracts_are_immutable_and_keep_all_angle_representations() -> None:
+def test_sample_contracts_are_immutable_and_keep_selected_representations() -> None:
     sample = AngleSample(
-        raw=(0, 127, 255),
-        percent=(0.0, 49.8, 100.0),
-        physical_rad=(None, None, None),
-        meta=valid_meta(),
+        raw=(0, 127, 255), percent=(0.0, 49.8, 100.0), meta=valid_meta()
     )
-
     assert sample.raw == (0, 127, 255)
-    assert sample.percent == (0.0, 49.8, 100.0)
+    assert sample.rad is None
+    assert set(sample.to_dict()) == {"raw", "percent", "meta"}
     with pytest.raises(FrozenInstanceError):
-        sample.raw = (1, 2, 3)  # ty: ignore[invalid-assignment]
+        sample.raw = (1, 2, 3)
 
 
 def test_angle_sample_rejects_mismatched_representations() -> None:
     with pytest.raises(ValidationError):
-        AngleSample(
-            raw=(0, 255),
-            percent=(0.0,),
-            physical_rad=(None, None),
-            meta=valid_meta(),
-        )
+        AngleSample(raw=(0, 255), percent=(0.0,), meta=valid_meta())
 
 
 def test_invalid_sample_cannot_claim_collection_metadata() -> None:
     with pytest.raises(ValidationError):
-        SampleMeta(
-            sequence=0,
-            collected_at=10.0,
-            age_s=None,
-            valid=False,
-            stale=True,
-            connection_generation=0,
-            origin=DataOrigin.NONE,
-            within_declared_range=True,
-        )
+        SampleMeta(sequence=0, collected_at=SampleTimestamp(10, 0))
+    with pytest.raises(ValidationError):
+        SampleMeta(sequence=1, collected_at=10.0)
 
 
-def test_device_info_preserves_raw_and_structured_versions() -> None:
+def test_device_info_contains_readable_identity_versions() -> None:
     info = DeviceInfo(
         model="O6",
         serial_number="730",
-        pcb_version=VersionField(raw=(4, 1), text="04.1", major=4, minor=1),
-        firmware_version=None,
-        mechanical_version=VersionField(raw=b"D", text="D"),
+        pcb_version=VersionField("04.1"),
+        mechanical_version=VersionField("D"),
         product_code="LHO6-04.1-730-R-B-1-D",
         sensor_variant="B",
         side=HandSide.RIGHT,
-        raw_identity=b"LHO6-04.1-730-R-B-1-D",
         meta=valid_meta(),
     )
-
-    assert info.sensor_variant == "B"
-    assert info.pcb_version is not None
     assert info.pcb_version.text == "04.1"
+    assert info.to_dict()["pcb_version"] == {"text": "04.1"}
+    assert "raw_identity" not in info.to_dict()
 
 
 def test_snapshot_is_an_immutable_atomic_view() -> None:
-    angles = AngleSample(
-        raw=(0,),
-        percent=(0.0,),
-        physical_rad=(None,),
-        meta=valid_meta(),
-    )
+    angles = AngleSample(raw=(0,), meta=valid_meta())
     snapshot = HandSnapshot(
-        captured_at=12.0,
-        snapshot_sequence=4,
-        connection_generation=3,
-        joints=(JointState(index=0, name="thumb", angle_raw=0, angle_percent=0.0),),
-        angles=angles,
-        currents=CurrentSample(raw=(7,), meta=valid_meta()),
+        angles=angles, currents=CurrentSample(raw=(7,), meta=valid_meta())
     )
-
     assert snapshot.angles is angles
+    assert snapshot.temperatures is None
+    assert set(snapshot.to_dict()) == {"angles", "currents"}
     with pytest.raises(FrozenInstanceError):
-        snapshot.snapshot_sequence = 5  # ty: ignore[invalid-assignment]
+        snapshot.angles = None
+    with pytest.raises(ValidationError):
+        HandSnapshot(angles="invalid")
+    with pytest.raises(ValidationError):
+        JointState(index=-1, name="thumb")
 
 
 def test_structured_hand_error_keeps_stable_context() -> None:

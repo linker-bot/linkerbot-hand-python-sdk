@@ -42,18 +42,15 @@ class ForceFieldCapability:
 
     ``query_channel`` identifies the shared physical transaction for scheduling
     and metrics. Equal channels mean one read, even with different field rates.
-    Descriptor-specific units/encodings remain in each sensor and field sample.
+    Sensor layouts own descriptor units/encodings; telemetry owns query metadata.
+    Shared queries and firmware rejection are derived from their existing sources,
+    rather than copied into every field capability.
     """
 
     name: str
     supported: bool | None
     query_channel: TelemetrySemantic | None
-    shared_fields: tuple[str, ...] = ()
     sensor_names: tuple[str, ...] = ()
-    raw_unit: str | None = None
-    raw_encoding: str | None = None
-    raw_scale_note: str | None = None
-    firmware_unsupported: bool = False
 
 
 def force_field_capabilities(
@@ -68,22 +65,13 @@ def force_field_capabilities(
         descriptor = telemetry.payload_projection is SampleProjection.TACTILE_DESCRIPTOR
         names = telemetry.force_fields
         if descriptor:
-            names = FORCE_FIELDS
+            names = names or FORCE_FIELDS
         elif (
             not names
             and telemetry.payload_projection is SampleProjection.TACTILE_MATRIX
         ):
             names = ("fn",)
         disabled = telemetry.semantic in capabilities.firmware_unsupported_telemetry
-        shared = names
-        if descriptor and capabilities.tactile_sensors:
-            present = {
-                field.semantic.lower()
-                for sensor in capabilities.tactile_sensors
-                if sensor.available
-                for field in sensor.field_descriptors
-            }
-            shared = tuple(name for name in names if name in present)
         for name in names:
             sensors = telemetry.channels
             supported: bool | None = True
@@ -105,11 +93,6 @@ def force_field_capabilities(
                 name=name,
                 supported=False if disabled else supported,
                 query_channel=telemetry.semantic,
-                shared_fields=shared,
                 sensor_names=sensors,
-                raw_unit=telemetry.raw_unit,
-                raw_encoding=telemetry.raw_encoding,
-                raw_scale_note=telemetry.raw_scale_note,
-                firmware_unsupported=disabled,
             )
     return tuple(result.values())

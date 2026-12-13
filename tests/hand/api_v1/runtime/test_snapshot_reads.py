@@ -9,14 +9,15 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from linkerbot_hand.api._initial_state import make_initial_snapshot
+from linkerbot_hand.api._readings import TactileMatrix
 from linkerbot_hand.api.enums import DataOrigin
 from linkerbot_hand.api.errors import ValidationError
-from linkerbot_hand.api.readings import TactileMatrix
 from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.capabilities.types import DeviceCapabilities, TelemetrySemantic
 from linkerbot_hand.protocols import SamplePayload
-from linkerbot_hand.runtime._snapshot_samples import SAMPLE_ATTRIBUTES, build_joints
+from linkerbot_hand.runtime._snapshot_samples import SAMPLE_ATTRIBUTES
 from linkerbot_hand.runtime.snapshot_store import SnapshotStore
+from tests.hand.api_v1.sample_contract import projected_joints
 
 from .factories import make_hand
 
@@ -31,7 +32,9 @@ def make_store(*, model: str = "l6") -> tuple[SnapshotStore, DeviceCapabilities]
     return store, capabilities
 
 
-def test_joint_projection_reuse_keeps_age_fresh_and_invalidates_on_generation() -> None:
+def test_explicit_joint_projection_keeps_age_fresh_and_invalidates_on_generation() -> (
+    None
+):
     store, capabilities = make_store()
     store.publish(
         SamplePayload(semantic=TelemetrySemantic.ANGLES, raw=(50,) * 6),
@@ -42,18 +45,25 @@ def test_joint_projection_reuse_keeps_age_fresh_and_invalidates_on_generation() 
     first = store.view(captured_at=100.0, monotonic_now=10.0)
     stale = store.view(captured_at=110.0, monotonic_now=20.0)
     assert first.angles is not None and stale.angles is not None
-    assert first.joints is stale.joints
-    assert first.angles.meta.age_s == 0.0 and not first.angles.meta.stale
-    assert stale.angles.meta.age_s == 10.0 and stale.angles.meta.stale
+    assert projected_joints(first, store) == projected_joints(stale, store)
+    fresh_age = store.data_ages(captured_at=100, monotonic_now=10)[
+        TelemetrySemantic.ANGLES
+    ]
+    stale_age = store.data_ages(captured_at=110, monotonic_now=20)[
+        TelemetrySemantic.ANGLES
+    ]
+    assert fresh_age.age_s == 0.0 and not fresh_age.stale
+    assert stale_age.age_s == 10.0 and stale_age.stale
+    assert stale.angles is first.angles
     assert stale.captured_at == 110.0
     assert stale.snapshot_sequence == first.snapshot_sequence
     with pytest.raises(FrozenInstanceError):
-        stale.joints[0].angle_raw = 12  # ty: ignore[invalid-assignment]
+        projected_joints(stale, store)[0].angle_raw = 12  # ty: ignore[invalid-assignment]
 
     store.invalidate(generation=1, captured_at=111.0)
     invalid = store.view(captured_at=111.0, monotonic_now=21.0)
-    assert all(joint.angle_raw is None for joint in invalid.joints)
-    assert first.joints[0].angle_raw == 50
+    assert all(joint.angle_raw is None for joint in projected_joints(invalid, store))
+    assert projected_joints(first, store)[0].angle_raw == 50
     store.begin_generation(capabilities, generation=2, captured_at=112.0)
     store.publish(
         SamplePayload(semantic=TelemetrySemantic.ANGLES, raw=(60,) * 6),
@@ -64,7 +74,7 @@ def test_joint_projection_reuse_keeps_age_fresh_and_invalidates_on_generation() 
     store.commit_generation(generation=2)
     current = store.view(captured_at=112.0, monotonic_now=22.0)
     assert current.connection_generation == 2
-    assert all(joint.angle_raw == 60 for joint in current.joints)
+    assert all(joint.angle_raw == 60 for joint in projected_joints(current, store))
 
 
 @pytest.mark.parametrize("model", ["l6", "o6", "l20", "l20lite", "l30", "o20", "o30"])
@@ -96,12 +106,16 @@ def test_channel_samples_match_full_view_and_projection_after_each_publication(
                 collected_monotonic=10.0,
             )
             view = store.view(captured_at=100.01, monotonic_now=10.01)
-            assert view.joints == build_joints(view, capabilities)
+            assert tuple(j.angle_raw for j in projected_joints(view, store)) == (
+                view.angles.raw
+                if view.angles is not None
+                else (None,) * len(capabilities.joints)
+            )
             for channel, attribute in SAMPLE_ATTRIBUTES.items():
                 assert store.sample(
                     channel, captured_at=100.01, monotonic_now=10.01
                 ) == getattr(view, attribute)
-    assert all(joint.angle_raw is None for joint in initial.joints)
+    assert all(joint.angle_raw is None for joint in projected_joints(initial, store))
     store.invalidate(generation=1, captured_at=101.0)
     invalid = store.view(captured_at=101.0, monotonic_now=11.0)
     for channel, attribute in SAMPLE_ATTRIBUTES.items():
@@ -125,22 +139,22 @@ def test_filtered_waiter_keeps_its_own_projection_after_new_command_feedback() -
             collected_monotonic=10.0,
         )
     current = store.view(captured_at=100.1, monotonic_now=10.1)
-    filtered = store.wait_for_aged_change(
+    filtered = store.wait_for_change(
         connection_generation=1,
         snapshot_sequence=0,
         timeout_s=0.1,
-        captured_at=lambda: 100.1,
-        monotonic_now=lambda: 10.1,
         wake_on_command_feedback=False,
     )
     assert filtered is not None and filtered.angles is not None
-    assert all(j.angle_raw == 10 for j in filtered.joints)
-    assert all(j.angle_raw == 20 for j in current.joints)
-    assert filtered.angles.meta.age_s == pytest.approx(0.1)
-    assert store.view(captured_at=100.1, monotonic_now=10.1).joints == current.joints
+    assert all(j.angle_raw == 10 for j in projected_joints(filtered, store))
+    assert all(j.angle_raw == 20 for j in projected_joints(current, store))
+    assert filtered.angles.meta.collected_at == 100
+    assert projected_joints(
+        store.view(captured_at=100.1, monotonic_now=10.1), store
+    ) == projected_joints(current, store)
 
 
-def test_force_only_update_reuses_joint_projection_and_preserves_old_snapshot() -> None:
+def test_force_only_update_preserves_joint_values_and_old_snapshot() -> None:
     store, capabilities = make_store()
     first = store.view(captured_at=100.0, monotonic_now=10.0)
     force = capabilities.telemetry_channel(TelemetrySemantic.FORCE)
@@ -159,9 +173,9 @@ def test_force_only_update_reuses_joint_projection_and_preserves_old_snapshot() 
         collected_monotonic=10.0,
     )
     second = store.view(captured_at=100.1, monotonic_now=10.1)
-    assert second.joints is first.joints
+    assert projected_joints(second, store) == projected_joints(first, store)
     assert second.snapshot_sequence > first.snapshot_sequence
-    assert first.force is not None and not first.force.meta.valid
+    assert first.force is None
     assert second.force is not None and second.force.meta.valid
 
 
@@ -184,7 +198,9 @@ def test_concurrent_publish_and_read_never_mix_channel_and_joint_revisions() -> 
         barrier.wait(timeout=3)
         for _ in range(500):
             snap = store.view(captured_at=2000.0, monotonic_now=2000.0)
-            assert snap.joints == build_joints(snap, capabilities)
+            assert tuple(j.angle_raw for j in projected_joints(snap, store)) == (
+                snap.angles.raw if snap.angles is not None else (None,) * n
+            )
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         futures = [pool.submit(writer), pool.submit(reader), pool.submit(reader)]
@@ -227,3 +243,25 @@ def test_direct_sample_read_still_validates_time(argument: str, value: float) ->
     times = {"captured_at": 100.0, "monotonic_now": 10.0, argument: value}
     with pytest.raises(ValidationError):
         store.sample(TelemetrySemantic.ANGLES, **times)
+
+
+def test_wait_snapshot_keeps_observation_time_separate_from_collection_time():
+    from types import SimpleNamespace
+
+    from linkerbot_hand.runtime.device_runtime import DeviceRuntime
+
+    store, _ = make_store()
+    previous = store.view(captured_at=100, monotonic_now=10)
+    sample = store.publish(
+        SamplePayload(TelemetrySemantic.ANGLES, raw=(10,) * 6),
+        generation=1,
+        collected_at=101,
+        collected_monotonic=11,
+    )
+    runtime = object.__new__(DeviceRuntime)
+    runtime._snapshot_store = store
+    runtime._clock = SimpleNamespace(time=lambda: 200.0)
+    changed = runtime.wait_for_snapshot(previous, 0.01)
+    assert changed.captured_at == 200.0
+    assert changed.angles is sample
+    assert changed.angles.meta.collected_at == 101.0

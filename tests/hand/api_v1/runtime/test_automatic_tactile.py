@@ -12,6 +12,7 @@ from linkerbot_hand import (
     UnsupportedOperationError,
 )
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .o30_canfd_fake import O30DeviceScript
 from .test_o30_yuanchu_force import YuanChuScript, make_hand
@@ -55,10 +56,17 @@ def test_default_poll_survives_descriptor_discovery_and_restart(
     with closing(make_hand(sensor_script(variant), classic=classic).open()) as hand:
         plan = PollingPlan(force_hz=20)
         for _ in range(2):
-            first = hand.get_snapshot().force.meta.sequence
+            first = (
+                0
+                if hand.get_snapshot().force is None
+                else hand.get_snapshot().force.fields[0].meta.sequence
+            )
             hand.start_polling(plan)
             deadline = monotonic() + 3
-            while hand.get_snapshot().force.meta.sequence < first + 2:
+            while (
+                hand.get_snapshot().force is None
+                or hand.get_snapshot().force.fields[0].meta.sequence < first + 2
+            ):
                 assert monotonic() < deadline
                 hand.wait_for_snapshot(hand.get_snapshot(), timeout=0.01)
             sample = hand.get_snapshot().force
@@ -70,7 +78,7 @@ def test_default_poll_survives_descriptor_discovery_and_restart(
             assert all(
                 f.requested_hz == 0 for n, f in metrics.items() if n not in expected
             )
-            assert resolve_poll_rates(plan, hand.get_capabilities()) == {
+            assert resolve_poll_rates(plan, hand._get_profile()) == {
                 TelemetrySemantic.FORCE: 20
             }
             hand.stop_polling()
@@ -100,7 +108,7 @@ def test_default_mixed_fingers_keep_actual_fields_and_absence():
             assert sample.fn.raw[0] is None
             assert sample.fn.raw[1] is not None
             assert sample.xyz.raw[1:3] == (None, None)
-            assert sample.t.units == ("degC", None, None, "degC", "degC")
+            assert native_sample(sample.t).units == ("degC", None, None, "degC", "degC")
 
 
 def test_explicit_missing_fields_still_fail_and_shared_rates_use_maximum():
@@ -108,7 +116,7 @@ def test_explicit_missing_fields_still_fail_and_shared_rates_use_maximum():
         hand.get_force(timeout=2)
         with pytest.raises(UnsupportedOperationError):
             hand.get_force("fn", timeout=1)
-        caps = hand.get_capabilities()
+        caps = hand._get_profile()
         assert resolve_poll_rates(PollingPlan(force_hz=10, force_xyz_hz=25), caps) == {
             TelemetrySemantic.FORCE: 25
         }

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ...api._readings import RawNumber
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError
-from ...api.readings import RawNumber
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
@@ -92,13 +92,7 @@ def command_transaction(
                     semantic=TelemetrySemantic.ANGLES,
                     raw=returned,
                     origin=DataOrigin.DEVICE_COMMAND_FEEDBACK,
-                    within_declared_range=all(
-                        joint.raw_angle_range.contains(value)
-                        for joint, value in zip(
-                            capabilities.joints, returned, strict=True
-                        )
-                    ),
-                )
+                )._with_checked_range(capabilities)
             return ResponseProgress(
                 matched=True, complete=True, acknowledged=True, result=feedback
             )

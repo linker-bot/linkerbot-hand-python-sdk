@@ -13,10 +13,11 @@ from linkerbot_hand import (
     HandSide,
     PollingPlan,
     TelemetrySemantic,
-    get_declared_capabilities,
 )
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.o30 import O30ProtocolBackend
 from linkerbot_hand.protocols.o30.codec import MI_POSITION, encode_v25
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 
@@ -60,18 +61,14 @@ def test_runtime_uses_current_position_feedback_for_each_policy(policy):
     hand.open()
     try:
         initial = hand.get_snapshot().angles
-        assert (
-            hand.get_capabilities()
-            .command(CommandSemantic.ANGLES)
-            .returns_current_state
-        )
+        assert hand._get_profile().command(CommandSemantic.ANGLES).returns_current_state
         handle = hand.set_angles((116,) * 20)
         assert handle.wait(timeout=1) is CommandStage.ACKNOWLEDGED
         sample = hand.get_snapshot().angles
         assert sample.raw == tuple(range(20))
         assert sample.meta.sequence > initial.meta.sequence
         assert sample.meta.collected_at >= initial.meta.collected_at
-        assert sample.meta.origin is DataOrigin.DEVICE_COMMAND_FEEDBACK
+        assert native_sample(sample).meta.origin is DataOrigin.DEVICE_COMMAND_FEEDBACK
         query_count = script.read_counts[(MI_POSITION, False)]
         hand.start_polling(PollingPlan(angles_hz=20, angle_feedback=policy))
         # Continue writing through several polling deadlines; no forced motion

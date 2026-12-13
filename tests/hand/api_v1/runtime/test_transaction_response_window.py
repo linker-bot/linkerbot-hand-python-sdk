@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from linkerbot_hand import ClosedError, CommandSemantic, get_declared_capabilities
+from linkerbot_hand import ClosedError, CommandSemantic
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.base import ProtocolTransaction, ResponseProgress
 from linkerbot_hand.protocols.common.classic_can import (
     build_classic_message,

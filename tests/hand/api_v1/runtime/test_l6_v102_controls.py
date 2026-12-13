@@ -22,12 +22,12 @@ from linkerbot_hand import (
     TimeoutError,
     TorqueKdSample,
     TorqueSample,
-    UnsupportedFirmwareError,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.l6 import L6ProtocolBackend
 from linkerbot_hand.runtime.command_scheduler import CommandIngress
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ScriptedClassicCANTransport, make_script
 
@@ -71,8 +71,7 @@ def test_raw_writes_preserve_prior_value_responses_and_query_fresh_settings(
     original = script.readings[opcode]
     with closing(hand.open()):
         initial = getattr(hand.get_snapshot(), channel)
-        assert isinstance(initial, sample_type)
-        assert not initial.meta.valid
+        assert initial is None
         values = (value,) * 6
         handle = getattr(hand, f"set_{command}")(values)
         assert handle.wait(1) is CommandStage.ACKNOWLEDGED
@@ -80,7 +79,7 @@ def test_raw_writes_preserve_prior_value_responses_and_query_fresh_settings(
         # as an observed sample, or reject a valid receipt because it differs.
         cached = getattr(hand.get_snapshot(), channel)
         assert cached.raw == original
-        assert cached.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert native_sample(cached).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
         assert script.command_payloads[-1] == bytes((opcode, *values))
         assert script.read_counts[opcode] == 0
         queried = getattr(hand, f"get_{channel}")(timeout=1)
@@ -100,7 +99,7 @@ def test_raw_writes_preserve_prior_value_responses_and_query_fresh_settings(
 
 
 @pytest.mark.parametrize("command,channel,opcode,value,sample_type", CASES)
-def test_optional_new_queries_degrade_individually_on_old_firmware(
+def test_optional_new_queries_remain_retryable_on_old_firmware(
     command,
     channel,
     opcode,
@@ -112,22 +111,18 @@ def test_optional_new_queries_degrade_individually_on_old_firmware(
     script.unsupported_queries.add(opcode)
     with closing(hand.open()):
         getter = getattr(hand, f"get_{channel}")
-        for _ in range(2):
+        for _ in range(4):
             with pytest.raises(TimeoutError):
                 getter(timeout=1)
-        with pytest.raises(UnsupportedFirmwareError):
-            getter(timeout=1)
-        with pytest.raises(UnsupportedFirmwareError):
-            getter(timeout=1)
-        assert script.read_counts[opcode] == 3
+        assert script.read_counts[opcode] == 4
         assert hand.get_health().connected
-        assert hand.get_angles(timeout=1).meta.valid
-        assert hand.get_capabilities().firmware_unsupported_telemetry == (
-            TelemetrySemantic(channel),
-        )
+        assert hand.get_angles(timeout=1) is not None
+        assert not hand._get_profile().firmware_unsupported_telemetry
+        script.unsupported_queries.clear()
+        assert getter(timeout=1) is not None
         if command == "torques":
-            assert hand.get_currents(timeout=1).meta.valid
-            assert hand.get_current_limits(timeout=1).meta.valid
+            assert hand.get_currents(timeout=1) is not None
+            assert hand.get_current_limits(timeout=1) is not None
 
 
 def test_torque_current_and_limit_capabilities_keep_distinct_meanings():
@@ -163,8 +158,13 @@ def test_torque_and_current_polling_do_not_write_modes_or_query_limits():
         assert isinstance(snapshot.torques, TorqueSample)
         assert snapshot.torques.raw == script.readings[0x03]
         assert snapshot.currents.raw == script.readings[0x36]
-        assert snapshot.torques.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
-        assert snapshot.currents.meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert (
+            native_sample(snapshot.torques).meta.origin
+            is DataOrigin.DEVICE_CONFIG_RESPONSE
+        )
+        assert (
+            native_sample(snapshot.currents).meta.origin is DataOrigin.DEVICE_RESPONSE
+        )
         assert snapshot.joints[0].torque_raw == 1
         assert snapshot.joints[0].current_raw == 8
         assert script.read_counts[0x02] == limit_queries
@@ -227,7 +227,9 @@ def test_gain_query_retains_out_of_range_device_evidence():
     with closing(hand.open()):
         sample = hand.get_position_kp(timeout=1)
         assert sample.raw == (255,) * 6
-        assert sample.meta.valid and not sample.meta.within_declared_range
+        assert (sample is not None) and not native_sample(
+            sample
+        ).meta.within_declared_range
 
 
 @pytest.mark.parametrize(

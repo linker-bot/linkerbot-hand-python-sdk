@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from ..api._device_info import DeviceInfo
 from ..api.config import PollingPlan
-from ..api.device_info import DeviceInfo
 from ..api.errors import ProtocolError
 from ..capabilities.types import TelemetrySemantic
 from ..protocols.base import IdentityResult, ProtocolBackend
-from ._clock import RuntimeClock
+from ._clock import RuntimeClock, collection_time
 from ._runtime_state import RuntimeState
 from ._transaction_runner import TransactionRunner
 from .command_scheduler import CommandIngress
@@ -76,10 +76,12 @@ class ConnectionInitializer:
             generation=generation,
             captured_at=self._clock.time(),
         )
+        collected_at, collected_at_ns = collection_time(self._clock)
         self._snapshot_store.publish_device_info(
             identity.device_info,
             generation=generation,
-            collected_at=self._clock.time(),
+            collected_at=collected_at,
+            collected_at_ns=collected_at_ns,
             collected_monotonic=now,
         )
         for semantic in self._baseline_semantics(identity):
@@ -98,13 +100,16 @@ class ConnectionInitializer:
                 )
         runner.raise_if_interrupted()
         self._polling.reconfigure(identity.capabilities)
-        if recovery and polling_plan is not None:
-            self._polling.replace(polling_plan, now=self._clock.monotonic())
-        self._commands.activate(generation=generation)
-        self._transactions.activate()
-        self._snapshot_store.commit_generation(generation=generation)
-        self._state.commit_identity(identity, generation=generation)
-        self._metrics.ready(generation=generation, recovered=recovery)
+
+        def activate() -> None:
+            if recovery and polling_plan is not None:
+                self._polling.replace(polling_plan, now=self._clock.monotonic())
+            self._commands.activate(generation=generation)
+            self._transactions.activate()
+            self._snapshot_store.commit_generation(generation=generation)
+            self._metrics.ready(generation=generation, recovered=recovery)
+
+        self._state.commit_identity(identity, generation=generation, activate=activate)
 
     def refresh_identity(
         self,
@@ -125,10 +130,12 @@ class ConnectionInitializer:
         if not isinstance(identity, IdentityResult):
             raise ProtocolError("identity refresh returned invalid data")
         self._state.validate_identity(identity, recovery=True)
+        collected_at, collected_at_ns = collection_time(self._clock)
         published = self._snapshot_store.publish_device_info(
             identity.device_info,
             generation=self._state.generation(),
-            collected_at=self._clock.time(),
+            collected_at=collected_at,
+            collected_at_ns=collected_at_ns,
             collected_monotonic=self._clock.monotonic(),
         )
         return published, self._snapshot_store.device_info_sequence

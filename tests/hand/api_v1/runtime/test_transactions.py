@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import gc
 import threading
+import weakref
 
 import pytest
 
@@ -173,6 +175,108 @@ def test_one_waiter_timeout_does_not_cancel_shared_transaction() -> None:
     assert remaining.wait() == "fresh"
 
 
+@pytest.mark.parametrize("elapsed", [0.1, 0.2])
+def test_late_shared_result_does_not_succeed_for_an_expired_caller(elapsed) -> None:
+    coordinator, clock, _wake = make_coordinator()
+    coordinator.activate()
+    expired = coordinator.request(
+        TelemetrySemantic.ANGLES, start_sequence=1, deadline_s=0.1
+    )
+    remaining = coordinator.request(
+        TelemetrySemantic.ANGLES, start_sequence=1, deadline_s=1
+    )
+    assert coordinator.take_next() is not None
+    clock.advance(elapsed)
+    coordinator.complete(TelemetrySemantic.ANGLES, "fresh", sequence=2)
+    with pytest.raises(TimeoutError):
+        expired.wait()
+    assert remaining.wait() == "fresh"
+    assert coordinator.pending_count == coordinator.waiter_count == 0
+
+
+def test_timely_completion_remains_available_when_caller_resumes_after_deadline() -> (
+    None
+):
+    coordinator, clock, _wake = make_coordinator()
+    coordinator.activate()
+    waiter = coordinator.request(
+        TelemetrySemantic.ANGLES, start_sequence=0, deadline_s=0.1
+    )
+    clock.advance(0.05)
+    coordinator.complete(TelemetrySemantic.ANGLES, "timely", sequence=1)
+    clock.advance(1)
+    assert waiter.wait() == "timely"
+
+
+def test_notification_delay_does_not_change_shared_query_completion_time(
+    monkeypatch,
+) -> None:
+    coordinator, clock, _wake = make_coordinator()
+    coordinator.activate()
+    first = coordinator.request(
+        TelemetrySemantic.ANGLES, start_sequence=0, deadline_s=0.1
+    )
+    second = coordinator.request(
+        TelemetrySemantic.ANGLES, start_sequence=0, deadline_s=0.1
+    )
+    complete_first = first.complete
+
+    def delay(result, *, sequence):
+        complete_first(result, sequence=sequence)
+        clock.advance(1)
+
+    monkeypatch.setattr(first, "complete", delay)
+    clock.advance(0.05)
+    coordinator.complete(TelemetrySemantic.ANGLES, "timely", sequence=1)
+    assert first.wait() == second.wait() == "timely"
+    assert coordinator.pending_count == coordinator.waiter_count == 0
+
+
+def test_completed_query_drops_expired_waiter_that_still_requires_a_newer_sample() -> (
+    None
+):
+    coordinator, clock, _wake = make_coordinator()
+    coordinator.activate()
+    first = coordinator.request(
+        TelemetrySemantic.ANGLES, start_sequence=0, deadline_s=1
+    )
+    assert coordinator.take_next() is not None
+    late_joiner = coordinator.request(
+        TelemetrySemantic.ANGLES, start_sequence=1, deadline_s=0.1
+    )
+    clock.advance(0.2)
+    coordinator.complete(TelemetrySemantic.ANGLES, "sample-1", sequence=1)
+    assert first.wait() == "sample-1"
+    assert coordinator.pending_count == coordinator.waiter_count == 0
+    assert coordinator.take_next() is None
+    with pytest.raises(TimeoutError):
+        late_joiner.wait()
+
+
+def test_activation_releases_the_old_rejection_cause_frames() -> None:
+    coordinator, _clock, _wake = make_coordinator()
+    reference = None
+
+    class Payload:
+        pass
+
+    def reject():
+        nonlocal reference
+        payload = Payload()
+        reference = weakref.ref(payload)
+        try:
+            raise RuntimeError("old connection failed")
+        except RuntimeError as cause:
+            coordinator.reject_new(DeviceNotReadyError("link ended", cause=cause))
+
+    reject()
+    gc.collect()
+    assert reference() is not None
+    coordinator.activate()
+    gc.collect()
+    assert reference() is None
+
+
 def test_waiters_are_bounded_even_when_they_coalesce() -> None:
     coordinator, _clock, _wake = make_coordinator(capacity=2)
     coordinator.activate()
@@ -264,10 +368,14 @@ def test_exclusive_request_replaces_full_queue_and_ignores_old_completion() -> N
     for old in (inflight, queued):
         with pytest.raises(DeviceNotReadyError) as raised:
             old.wait()
-        assert raised.value is error
+        assert raised.value is not error
+        assert type(raised.value) is type(error)
+        assert raised.value.args == error.args
     with pytest.raises(DeviceNotReadyError) as raised:
         coordinator.request(TelemetrySemantic.ANGLES, start_sequence=0, deadline_s=1)
-    assert raised.value is error
+    assert raised.value is not error
+    assert raised.value.args == error.args
+    assert error.__traceback__ is None
     assert not coordinator.request_poll(TelemetrySemantic.ANGLES)
     with pytest.raises(DeviceNotReadyError):
         coordinator.request_exclusive(
@@ -319,5 +427,7 @@ def test_exclusive_request_does_not_reopen_closed_admission() -> None:
             deadline_s=1,
             error=DeviceNotReadyError("exclusive configuration"),
         )
-    assert raised.value is closed
+    assert raised.value is not closed
+    assert raised.value.args == closed.args
+    assert closed.__traceback__ is None
     assert coordinator.pending_count == coordinator.waiter_count == 0

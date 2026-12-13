@@ -59,7 +59,17 @@ class HOPSixScript(O30DeviceScript):
         if main_index not in self.targets:
             return (self._error(sub_index, 2),)
         width = 2 if main_index in (0x21, 0x23) else 1
-        if (sub_index, length) not in ((5 * width, width), (10 * width, 5 * width)):
+        start, end = sub_index // width, (sub_index + length) // width
+        if (
+            sub_index % width
+            or length % width
+            or length <= 0
+            or not (
+                (5 <= start < end <= 6)
+                or (10 <= start < end <= 15)
+                or (start == 5 and end == 15)
+            )
+        ):
             return (self._error(sub_index, 0x40),)
         if (main_index, sub_index) == self.drop_range:
             return ()

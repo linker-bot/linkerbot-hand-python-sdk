@@ -7,20 +7,16 @@ from time import monotonic
 
 import pytest
 
-from linkerbot_hand import (
-    HandDevice,
-    PollingPlan,
-    TelemetrySemantic,
-    ValidationError,
-    get_declared_capabilities,
-)
+from linkerbot_hand import HandDevice, PollingPlan, TelemetrySemantic, ValidationError
 from linkerbot_hand.api._initial_state import make_initial_snapshot
 from linkerbot_hand.api.enums import SampleProjection
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.capabilities.types import DeviceCapabilities
 from linkerbot_hand.protocols.base import SamplePayload
 from linkerbot_hand.runtime.poll_scheduler import PollScheduler
 from linkerbot_hand.runtime.snapshot_store import SnapshotStore
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 
@@ -111,16 +107,17 @@ def test_scalar_publication_does_not_refresh_matrix_or_overwrite_raw_data():
     )
     second = store.view(captured_at=101.1, monotonic_now=11.1)
     assert second.force.fn.meta.collected_at == 100
-    assert second.force.fn.meta.age_s == pytest.approx(1.1)
-    assert second.force.fn.meta.stale
+    at_read = store.data_ages(captured_at=101.1, monotonic_now=11.1)
+    assert at_read[TelemetrySemantic.FORCE].age_s == pytest.approx(1.1)
+    assert at_read[TelemetrySemantic.FORCE].stale
     assert second.force.fns.meta.collected_at == 101
-    assert second.force.fns.meta.age_s == pytest.approx(0.1)
-    assert not second.force.fns.meta.stale
+    assert at_read[TelemetrySemantic.FORCE_FNS].age_s == pytest.approx(0.1)
+    assert not at_read[TelemetrySemantic.FORCE_FNS].stale
     assert second.force.fns.raw[0] == (0,)
-    assert second.force.fns.valid_values[0] == (True,)
+    assert second.force.fns.valid_values is None
     assert second.force.tactile is matrices
     assert first.force.fns is None
-    assert first.force.fn.meta.age_s == 0
+    assert first.force.fn.meta.collected_at == 100
     ages = store.data_ages(captured_at=102, monotonic_now=12)
     assert ages[TelemetrySemantic.FORCE].age_s == 2
     assert ages[TelemetrySemantic.FORCE_FNS].age_s == 1
@@ -132,7 +129,7 @@ def test_o30_unknown_absent_field_disables_poll_without_disconnect(caplog):
     with closing(hand.open()):
         hand.start_polling(PollingPlan(force_ft_hz=20))
         deadline = monotonic() + 1
-        while hand.get_capabilities().force_field("ft").supported is None:
+        while hand._get_profile().force_field("ft").supported is None:
             assert monotonic() < deadline
             previous = hand.get_snapshot()
             hand.wait_for_snapshot(previous, timeout=0.01)
@@ -163,30 +160,33 @@ def test_tashan_polling_learns_four_fields_and_keeps_one_physical_schedule(plan)
     script = O30DeviceScript(sensor_variant="TASHAN_GATHER")
     hand = HandDevice(model="O30", side="right", transport=ScriptedO30Transport(script))
     with closing(hand.open()):
-        assert hand.get_capabilities().force_field("fns").supported is None
+        assert hand._get_profile().force_field("fns").supported is None
         hand.start_polling(plan)
         deadline = monotonic() + 1
-        while hand.get_snapshot().force.meta.sequence < 2:
+        while (
+            hand.get_snapshot().force is None
+            or hand.get_snapshot().force.meta.sequence < 2
+        ):
             assert monotonic() < deadline
             previous = hand.get_snapshot()
             hand.wait_for_snapshot(previous, timeout=0.01)
         force = hand.get_snapshot().force
         assert tuple(field.name for field in force.fields) == ("fn", "ft", "fd", "px")
-        assert force.status("fns") == "unsupported"
+        assert native_sample(force).status("fns") == "unsupported"
         assert all(field.meta.sequence == force.meta.sequence for field in force.fields)
         health = hand.get_health()
         assert health.connected and health.polling_active
         fields = {field.field: field for field in health.force_fields}
         for name in ("fn", "ft", "fd", "px"):
             assert fields[name].supported
-            assert fields[name].query_channel == "force"
+            assert native_sample(fields[name]).query_channel == "force"
             assert fields[name].query_hz == 20
         assert not fields["fns"].supported
         assert fields["fns"].achieved_hz == 0
 
         # Use a deterministic scheduler to verify de-duplication, without
         # asserting wall-clock throughput against an immediate-response fake.
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         assert resolve_poll_rates(plan, capabilities) == {TelemetrySemantic.FORCE: 20}
         scheduler = PollScheduler(capabilities)
         scheduler.replace(plan, now=0)
@@ -259,11 +259,11 @@ def test_force_metric_cache_follows_descriptor_and_firmware_support():
     from .test_o30_yuanchu_force import YuanChuScript, make_hand
 
     with closing(make_hand(YuanChuScript()).open()) as hand:
-        scheduler = PollScheduler(hand.get_capabilities())
+        scheduler = PollScheduler(hand._get_profile())
         scheduler.replace(PollingPlan(force_hz=30), now=0)
         assert all(field.supported is None for field in scheduler.force_metrics(now=0))
         hand.get_force(timeout=1)
-        caps = hand.get_capabilities()
+        caps = hand._get_profile()
         scheduler.observe_force_capabilities(caps)
         scheduler.mark_completed(
             TelemetrySemantic.FORCE, now=0.1, requested_by_poll=True

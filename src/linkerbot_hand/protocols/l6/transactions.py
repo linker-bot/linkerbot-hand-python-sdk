@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from ...api._readings import RawNumber
 from ...api.enums import HandSide
-from ...api.readings import RawNumber
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
@@ -29,6 +29,19 @@ from .codec import (
 from .identity import l6_identity_transaction
 from .management import limit_compensation_transaction
 from .tactile import l6_tactile_transaction
+
+# Keep response semantics explicit; opcodes remain in the model codec.
+_CONFIGURATION_RESPONSES = {
+    CommandSemantic.TORQUES: TelemetrySemantic.TORQUES,
+    CommandSemantic.POSITION_KP: TelemetrySemantic.POSITION_KP,
+    CommandSemantic.POSITION_KD: TelemetrySemantic.POSITION_KD,
+    CommandSemantic.TORQUE_KD: TelemetrySemantic.TORQUE_KD,
+    CommandSemantic.SPEEDS: TelemetrySemantic.CONFIGURED_SPEEDS,
+    CommandSemantic.CURRENT_LIMITS: TelemetrySemantic.CURRENT_LIMITS,
+    CommandSemantic.STALL_DETECTION_TIMES: (TelemetrySemantic.STALL_DETECTION_TIMES),
+    CommandSemantic.STALL_THRESHOLDS: TelemetrySemantic.STALL_THRESHOLDS,
+    CommandSemantic.STALL_HOLD_CURRENTS: (TelemetrySemantic.STALL_HOLD_CURRENTS),
+}
 
 
 class L6ProtocolBackend(ClassicSixAxisBackend):
@@ -79,25 +92,7 @@ class L6ProtocolBackend(ClassicSixAxisBackend):
 
         if semantic is CommandSemantic.LIMIT_COMPENSATIONS:
             return limit_compensation_transaction(values, capabilities)
-        # Only the telemetry pairing lives here. The wire
-        # opcode comes from COMMAND_OPCODES so there is one source for it; a
-        # second copy here is what let the codec table drift without any test
-        # noticing, and L6 and O6 assign 0xC5/0xC6 to opposite semantics.
-        response_semantic = {
-            CommandSemantic.TORQUES: TelemetrySemantic.TORQUES,
-            CommandSemantic.POSITION_KP: TelemetrySemantic.POSITION_KP,
-            CommandSemantic.POSITION_KD: TelemetrySemantic.POSITION_KD,
-            CommandSemantic.TORQUE_KD: TelemetrySemantic.TORQUE_KD,
-            CommandSemantic.SPEEDS: TelemetrySemantic.CONFIGURED_SPEEDS,
-            CommandSemantic.CURRENT_LIMITS: TelemetrySemantic.CURRENT_LIMITS,
-            CommandSemantic.STALL_DETECTION_TIMES: (
-                TelemetrySemantic.STALL_DETECTION_TIMES
-            ),
-            CommandSemantic.STALL_THRESHOLDS: TelemetrySemantic.STALL_THRESHOLDS,
-            CommandSemantic.STALL_HOLD_CURRENTS: (
-                TelemetrySemantic.STALL_HOLD_CURRENTS
-            ),
-        }.get(semantic)
+        response_semantic = _CONFIGURATION_RESPONSES.get(semantic)
         if response_semantic is not None:
             transaction = configuration_transaction(
                 semantic,

@@ -15,8 +15,12 @@ from ..capabilities.types import (
     TelemetrySemantic,
 )
 from ..conversion.values import percent_to_raw_values, validate_command_values
+from . import _readings as cached_readings
 from ._initial_state import make_initial_health, make_initial_snapshot
+from ._projections import project_device_info, project_sample, project_snapshot
+from ._readings import RawNumber
 from ._runtime_contract import DeviceRuntimeContract, RuntimeFactory
+from ._snapshot import HandSnapshot as CachedSnapshot
 from .commands import CommandHandle
 from .config import DeviceConfig, PollingPlan
 from .device_info import DeviceInfo
@@ -29,7 +33,6 @@ from .errors import (
     ValidationError,
 )
 from .health import HealthStatus
-from .readings import RawNumber
 from .snapshot import HandSnapshot
 
 if TYPE_CHECKING:
@@ -43,7 +46,7 @@ def _default_runtime_factory(
     transport: object,
     capabilities: DeviceCapabilities,
     config: DeviceConfig,
-    initial_snapshot: HandSnapshot,
+    initial_snapshot: CachedSnapshot,
     initial_health: HealthStatus,
     clock: object | None,
     protocol_backend: object | None,
@@ -112,11 +115,11 @@ class _DeviceCore:
 
                 self._transport = ClassicMiniCAN(transport)
             if (
-                capabilities.model not in {"O6", "O30"}
+                capabilities.model not in {"L6", "O6", "O30"}
                 or capabilities.protocol is not ProtocolKind.HOP
             ):
                 raise ValidationError(
-                    "classic HOP CAN requires O6 or O30 with protocol='hop'"
+                    "classic HOP CAN requires L6, O6 or O30 with protocol='hop'"
                 )
             capabilities = get_declared_capabilities(
                 model, side=side, protocol=protocol, transport_kind=TransportKind.CAN
@@ -145,6 +148,9 @@ class _DeviceCore:
         self._initial_health = make_initial_health(capabilities)
         self._runtime: DeviceRuntimeContract | None = None
         self._transition_lock = threading.Lock()
+        self._view_lock = threading.Lock()
+        self._snapshot_view: HandSnapshot | None = None
+        self._view_revision: tuple[int, int, int] | None = None
 
     def open(self) -> _DeviceCore:
         """Open and verify the configured device; repeated calls are no-ops."""
@@ -209,21 +215,37 @@ class _DeviceCore:
         if runtime is not None:
             runtime.stop_polling()
 
-    def get_capabilities(self) -> DeviceCapabilities:
+    @property
+    def joint_names(self) -> tuple[str, ...]:
+        """Return joint order explicitly, without repeating it in the API list."""
+        return self._get_profile().joint_names
+
+    def _get_profile(self) -> DeviceCapabilities:
         """Return declared or verified immutable capabilities without I/O."""
 
         runtime = self._runtime
         if runtime is None:
             return self._declared_capabilities
-        return runtime.get_capabilities()
+        return runtime._get_profile()
 
     def get_snapshot(self) -> HandSnapshot:
         """Return the current immutable cache reference without device I/O."""
 
         runtime = self._runtime
-        if runtime is None:
-            return self._initial_snapshot
-        return runtime.get_snapshot()
+        source = self._initial_snapshot if runtime is None else runtime.get_snapshot()
+        return self._project_snapshot(source)
+
+    def _project_snapshot(self, source) -> HandSnapshot:
+        # A cache read is not a new acquisition. Reuse the public immutable
+        # projection until the cache revision or verified layout changes.
+        capabilities = self._get_profile()
+        key = (source.connection_generation, source.snapshot_sequence, id(capabilities))
+        with self._view_lock:
+            if self._view_revision == key and self._snapshot_view is not None:
+                return self._snapshot_view
+            view = project_snapshot(source, capabilities, previous=self._snapshot_view)
+            self._snapshot_view, self._view_revision = view, key
+            return view
 
     def _wait_for_snapshot(
         self,
@@ -237,11 +259,15 @@ class _DeviceCore:
         if not isinstance(previous, HandSnapshot):
             raise ValidationError("previous must be HandSnapshot")
         timeout_s = _coerce_timeout(timeout)
-        return self._require_runtime("wait_for_snapshot").wait_for_snapshot(
-            previous,
+        source = getattr(previous, "_source", None)
+        if source is None:
+            raise ValidationError("previous must be a snapshot obtained from this SDK")
+        result = self._require_runtime("wait_for_snapshot").wait_for_snapshot(
+            source,
             timeout_s,
             wake_on_command_feedback=wake_on_command_feedback,
         )
+        return self._project_snapshot(result)
 
     def get_health(self) -> HealthStatus:
         """Return cached lifecycle and scheduler health without device I/O."""
@@ -269,7 +295,7 @@ class _DeviceCore:
         *,
         operation: str,
     ) -> CommandHandle:
-        capabilities = self.get_capabilities()
+        capabilities = self._get_profile()
         command = capabilities.command(semantic)
         if command is None:
             self._raise_unsupported(operation)
@@ -283,7 +309,7 @@ class _DeviceCore:
         *,
         operation: str,
     ) -> CommandHandle:
-        capabilities = self.get_capabilities()
+        capabilities = self._get_profile()
         command = capabilities.command(semantic)
         if command is None:
             self._raise_unsupported(operation)
@@ -303,8 +329,27 @@ class _DeviceCore:
         *,
         operation: str,
     ) -> _SampleT:
+        cached_type = (
+            cached_readings.FaultSample
+            if expected_type.__name__ == "FaultSample"
+            else cached_readings._RawVectorSample
+        )
+        source = self._read_cached(semantic, timeout, cached_type, operation=operation)
+        result = project_sample(source, self._get_profile(), semantic=semantic)
+        if not isinstance(result, expected_type):
+            raise LifecycleError(f"{operation} did not yield an available sample")
+        return result
+
+    def _read_cached(
+        self,
+        semantic: TelemetrySemantic,
+        timeout: float,
+        expected_type: type[_SampleT],
+        *,
+        operation: str,
+    ) -> _SampleT:
         timeout_s = _coerce_timeout(timeout)
-        capabilities = self.get_capabilities()
+        capabilities = self._get_profile()
         if semantic in capabilities.firmware_unsupported_telemetry:
             raise UnsupportedFirmwareError(
                 f"{capabilities.model} firmware {capabilities.identity.firmware or 'unknown'} "
@@ -326,18 +371,20 @@ class _DeviceCore:
     def _read_device_info(self, timeout: float) -> DeviceInfo:
         operation = "get_device_info"
         timeout_s = _coerce_timeout(timeout)
-        if not self.get_capabilities().operations.read_device_info:
+        if not self._get_profile().operations.read_device_info:
             self._raise_unsupported(operation)
-        return self._require_runtime(operation).read_device_info(timeout_s)
+        return project_device_info(
+            self._require_runtime(operation).read_device_info(timeout_s)
+        )
 
     def _operate(self, operation: str) -> CommandHandle:
-        capabilities = self.get_capabilities()
+        capabilities = self._get_profile()
         if not getattr(capabilities.operations, operation):
             self._raise_unsupported(operation)
         return self._require_runtime(operation).operate(operation)
 
     def _validate_polling_plan(self, plan: PollingPlan) -> None:
-        resolve_poll_rates(plan, self.get_capabilities())
+        resolve_poll_rates(plan, self._get_profile())
 
     def _require_runtime(self, operation: str) -> DeviceRuntimeContract:
         runtime = self._runtime

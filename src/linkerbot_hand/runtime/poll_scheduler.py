@@ -45,6 +45,8 @@ class _PollState:
     feedback_samples: int = 0
     missed_deadlines: int = 0
     timeouts: int = 0
+    consecutive_failures: int = 0
+    paused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +84,7 @@ class PollScheduler:
             self._disabled_states.clear()
 
     def replace(self, plan: PollingPlan, *, now: float) -> bool:
-        """Atomically install a plan; equal plans are strict no-ops."""
+        """Install a plan, or rearm paused channels when reapplied unchanged."""
 
         if not isinstance(plan, PollingPlan):
             raise ValidationError("plan must be PollingPlan")
@@ -90,7 +92,14 @@ class PollScheduler:
         with self._lock:
             self._validate_channels(plan)
             if plan == self._plan:
-                return False
+                changed = False
+                for state in self._states.values():
+                    if state.paused:
+                        state.paused = False
+                        state.consecutive_failures = 0
+                        state.next_deadline_s = now + state.period_s
+                        changed = True
+                return changed
             self._plan = plan
             states: dict[TelemetrySemantic, _PollState] = {}
             for semantic, rate in resolve_poll_rates(plan, self._capabilities).items():
@@ -156,7 +165,7 @@ class PollScheduler:
             # result construction must not hold up the actor's due checks.
             counters = {
                 semantic: (
-                    state.requested_hz,
+                    0 if state.paused else state.requested_hz,
                     state.feedback_samples,
                     state.started_at_s,
                 )
@@ -211,6 +220,8 @@ class PollScheduler:
             selected = None
             deadline = math.inf
             for semantic, state in self._states.items():
+                if state.paused:
+                    continue
                 candidate = state.next_deadline_s
                 if candidate > now + _DEADLINE_EPSILON_S:
                     continue
@@ -242,7 +253,11 @@ class PollScheduler:
         _validate_time(now)
         with self._lock:
             state = self._states.get(semantic)
-            if state is None or state.next_deadline_s > now + _DEADLINE_EPSILON_S:
+            if (
+                state is None
+                or state.paused
+                or state.next_deadline_s > now + _DEADLINE_EPSILON_S
+            ):
                 return None
             return self._advance_due_locked(semantic, state, now)
 
@@ -283,6 +298,10 @@ class PollScheduler:
             if state is None:
                 return
             state.completed_reads += 1
+            if state.paused:
+                state.next_deadline_s = now + state.period_s
+            state.paused = False
+            state.consecutive_failures = 0
             fulfills_feedback = not (
                 semantic is TelemetrySemantic.ANGLES
                 and self._angle_feedback_policy_locked()
@@ -314,6 +333,8 @@ class PollScheduler:
                     "without verified current-state responses"
                 )
             state.command_feedback_samples += 1
+            state.paused = False
+            state.consecutive_failures = 0
             policy = self._angle_feedback_policy_locked()
             if policy is AngleFeedbackPolicy.QUERY_ONLY:
                 return False
@@ -332,13 +353,21 @@ class PollScheduler:
             if state is not None and self._angle_commands_return_current_state_locked():
                 state.timeouts += 1
 
-    def mark_timeout(self, semantic: TelemetrySemantic) -> None:
+    def mark_timeout(
+        self, semantic: TelemetrySemantic, *, pause_after_failures: bool = False
+    ) -> bool:
         """Count one failed due transaction without creating a retry backlog."""
 
         with self._lock:
             state = self._states.get(semantic) or self._disabled_states.get(semantic)
             if state is not None:
                 state.timeouts += 1
+                if pause_after_failures and semantic in self._states:
+                    state.consecutive_failures += 1
+                    if state.consecutive_failures >= 3 and not state.paused:
+                        state.paused = True
+                        return True
+            return False
 
     def disable_firmware_unsupported(
         self,
@@ -356,6 +385,7 @@ class PollScheduler:
         with self._lock:
             state = self._states.pop(semantic, None)
             if state is not None:
+                state.paused = False
                 self._disabled_states[semantic] = state
             self._capabilities = capabilities
 
@@ -365,7 +395,8 @@ class PollScheduler:
         if not isinstance(semantic, TelemetrySemantic):
             raise ValidationError("semantic must be TelemetrySemantic")
         with self._lock:
-            if semantic not in self._states:
+            state = self._states.get(semantic)
+            if state is None or state.paused:
                 return False
             if self._in_flight == 0:
                 self._idle.clear()
@@ -400,9 +431,14 @@ class PollScheduler:
         """Return the next scheduler wake-up time without changing state."""
 
         with self._lock:
-            if not self._states:
-                return None
-            return min(state.next_deadline_s for state in self._states.values())
+            return min(
+                (
+                    state.next_deadline_s
+                    for state in self._states.values()
+                    if not state.paused
+                ),
+                default=None,
+            )
 
     def is_due(self, semantic: TelemetrySemantic, *, now: float) -> bool:
         """Return whether one enabled channel has reached its next deadline."""
@@ -413,7 +449,9 @@ class PollScheduler:
         with self._lock:
             state = self._states.get(semantic)
             return (
-                state is not None and state.next_deadline_s <= now + _DEADLINE_EPSILON_S
+                state is not None
+                and not state.paused
+                and state.next_deadline_s <= now + _DEADLINE_EPSILON_S
             )
 
     def angle_poll_delay_before_stage(
@@ -428,6 +466,7 @@ class PollScheduler:
             state = self._states.get(TelemetrySemantic.ANGLES)
             if (
                 state is None
+                or state.paused
                 or self._angle_feedback_policy_locked()
                 is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY
             ):
@@ -442,7 +481,7 @@ class PollScheduler:
         """Return whether at least one periodic feedback channel is enabled."""
 
         with self._lock:
-            return bool(self._states)
+            return any(not state.paused for state in self._states.values())
 
     @property
     def plan(self) -> PollingPlan | None:
@@ -509,6 +548,7 @@ class PollScheduler:
                 else None
             ),
             data_age=data_ages[semantic],
+            paused=False if state is None else state.paused,
         )
 
     def _angle_feedback_policy_locked(self) -> AngleFeedbackPolicy:

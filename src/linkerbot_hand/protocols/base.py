@@ -7,20 +7,22 @@ from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from ..api.can_configuration import CANConfiguration
-from ..api.device_info import DeviceInfo
-from ..api.enums import DataOrigin
-from ..api.errors import ValidationError
-from ..api.readings import (
+from ..api._device_info import DeviceInfo
+from ..api._readings import (
     JointFaultStatus,
     L6FaultStatus,
     L20FaultStatus,
     L20LiteFaultStatus,
+    L30FaultStatus,
     O6FaultStatus,
     RawNumber,
     TactileMatrix,
+    TactileSensorMetadata,
     TactileSensorSample,
 )
+from ..api.can_configuration import CANConfiguration
+from ..api.enums import DataOrigin
+from ..api.errors import ValidationError
 from ..capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
@@ -45,8 +47,12 @@ def _finite_non_negative(value: object, name: str) -> None:
         raise ValidationError(f"{name} must be finite and non-negative")
 
 
+class _RangeEvidence:
+    __slots__ = ("_range_capabilities",)
+
+
 @dataclass(frozen=True, slots=True)
-class SamplePayload:
+class SamplePayload(_RangeEvidence):
     """Decoded protocol data before runtime-owned sample metadata is added."""
 
     semantic: TelemetrySemantic
@@ -58,11 +64,20 @@ class SamplePayload:
         | L20LiteFaultStatus
         | L6FaultStatus
         | O6FaultStatus
-        | L20FaultStatus,
+        | L20FaultStatus
+        | L30FaultStatus,
         ...,
     ] = ()
     origin: DataOrigin = DataOrigin.DEVICE_RESPONSE
     within_declared_range: bool = True
+
+    def _with_checked_range(self, capabilities: DeviceCapabilities) -> SamplePayload:
+        """Attach range evidence from this exact layout before publication."""
+        object.__setattr__(
+            self, "within_declared_range", sample_within_range(self, capabilities)
+        )
+        object.__setattr__(self, "_range_capabilities", capabilities)
+        return self
 
     def __post_init__(self) -> None:
         if not isinstance(self.semantic, TelemetrySemantic):
@@ -91,11 +106,24 @@ class SamplePayload:
                     L6FaultStatus,
                     O6FaultStatus,
                     L20FaultStatus,
+                    L30FaultStatus,
                 ),
             )
             for value in self.fault_statuses
         ):
             raise ValidationError("fault_statuses must contain decoded fault statuses")
+        if self.semantic is TelemetrySemantic.FAULTS and any(
+            type(value) is not int for value in self.raw
+        ):
+            raise ValidationError("fault raw values must be integers")
+        if self.fault_statuses and (
+            len(self.fault_statuses) != len(self.raw)
+            or any(
+                status.raw != raw
+                for status, raw in zip(self.fault_statuses, self.raw, strict=True)
+            )
+        ):
+            raise ValidationError("fault statuses must preserve raw fault values")
         if not isinstance(self.origin, DataOrigin) or self.origin is DataOrigin.NONE:
             raise ValidationError("a payload must have a concrete data origin")
         if not isinstance(self.within_declared_range, bool):
@@ -108,10 +136,32 @@ class SamplePayload:
             raise ValidationError(
                 "decoded fault statuses are only valid for fault payloads"
             )
-        if self.fault_statuses and len(self.fault_statuses) != len(self.raw):
-            raise ValidationError("decoded fault statuses must match raw values")
         if not self.raw and not self.tactile and not self.sensors:
             raise ValidationError("a sample payload cannot be empty")
+
+
+def sample_within_range(
+    payload: SamplePayload, capabilities: DeviceCapabilities
+) -> bool:
+    """Check ranges once per capability layout, preserving explicit failures."""
+    if not payload.within_declared_range:
+        return False
+    if getattr(payload, "_range_capabilities", None) is capabilities:
+        return True
+    if payload.semantic is TelemetrySemantic.ANGLES:
+        return all(
+            joint.raw_angle_range.contains(value)
+            for joint, value in zip(capabilities.joints, payload.raw, strict=True)
+        )
+    telemetry = capabilities.telemetry_channel(payload.semantic)
+    if telemetry is None or telemetry.raw_range is None:
+        return True
+    return all(telemetry.raw_range.contains(value) for value in payload.raw) and all(
+        telemetry.raw_range.contains(value)
+        for matrix in payload.tactile
+        for row in matrix.raw
+        for value in row
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,12 +183,21 @@ class IdentityResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SensorInfoResult:
+    """Static metadata discovered without acquiring a force sample."""
+
+    sensors: tuple[TactileSensorMetadata, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ResponseProgress:
     """Result of offering one routed message to a protocol transaction."""
 
     matched: bool
     complete: bool = False
-    result: IdentityResult | SamplePayload | CANConfiguration | None = None
+    result: (
+        IdentityResult | SamplePayload | SensorInfoResult | CANConfiguration | None
+    ) = None
     publications: tuple[SamplePayload, ...] = ()
     acknowledged: bool = False
 

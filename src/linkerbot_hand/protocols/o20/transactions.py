@@ -7,9 +7,9 @@ from dataclasses import dataclass
 
 from linkerbot_transport import CANRouteKey
 
+from ...api._readings import RawNumber
 from ...api.enums import DataOrigin, HandSide
 from ...api.errors import ProtocolError, UnsupportedOperationError
-from ...api.readings import RawNumber
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
@@ -228,12 +228,7 @@ class O20ProtocolBackend:
                     semantic=semantic,
                     raw=raw,
                     origin=profile.origin,
-                    within_declared_range=_within_declared_range(
-                        raw,
-                        semantic,
-                        capabilities,
-                    ),
-                ),
+                )._with_checked_range(capabilities),
             )
 
         return ProtocolTransaction(
@@ -279,24 +274,6 @@ class O20ProtocolBackend:
 
         del message, capabilities
         return ()
-
-
-def _within_declared_range(
-    raw: tuple[int, ...],
-    semantic: TelemetrySemantic,
-    capabilities: DeviceCapabilities,
-) -> bool:
-    if semantic is TelemetrySemantic.ANGLES:
-        return all(
-            joint.raw_angle_range.contains(value)
-            for joint, value in zip(capabilities.joints, raw, strict=True)
-        )
-    telemetry = capabilities.telemetry_channel(semantic)
-    return (
-        telemetry is None
-        or telemetry.raw_range is None
-        or all(telemetry.raw_range.contains(value) for value in raw)
-    )
 
 
 def _validated_command_values(

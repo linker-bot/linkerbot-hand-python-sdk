@@ -38,6 +38,7 @@ class ClassicCANDeviceScript:
     stray_frames: list[bytes] = field(default_factory=list)
     bad_command_echoes: dict[int, tuple[int, ...]] = field(default_factory=dict)
     dropped_command_responses: set[int] = field(default_factory=set)
+    sensor_type: int = 2
 
     def __post_init__(self) -> None:
         if self.model not in {"L6", "O6", "L20Lite", "L20"}:
@@ -90,6 +91,11 @@ class ClassicCANDeviceScript:
             return (self._frame(bytes((0xC2, *self.firmware))),)
         if data == b"\xc4":
             return (self._frame(b"\xc4\x01\x00\x02"),)
+        if data == b"\xb0" and self.model == "L20":
+            self.read_counts[0xB0] += 1
+            if 0xB0 in self.unsupported_queries:
+                return ()
+            return (self._frame(bytes((0xB0, self.sensor_type))),)
         if data == bytes((0xCF,)) * 8:
             self.command_payloads.append(data)
             return (self._frame(b"\xcf\x01"),)
@@ -161,7 +167,7 @@ class ClassicCANDeviceScript:
     def _tactile_frames(self, opcode: int) -> tuple[can.Message, ...]:
         rows, columns = self.tactile_shape
         finger = _FINGER_OPCODES.index(opcode)
-        return tuple(
+        frames = tuple(
             self._frame(
                 bytes((opcode, row))
                 + bytes(
@@ -170,6 +176,12 @@ class ClassicCANDeviceScript:
             )
             for row in reversed(range(rows))
         )
+        if self.model == "L20" and self.sensor_type == 2:
+            resultant = sum(sum(frame.data[2:]) for frame in frames)
+            frames += (
+                self._frame(bytes((opcode, 0xFF)) + resultant.to_bytes(2, "little")),
+            )
+        return frames
 
     def frame(self, data: bytes) -> can.Message:
         """Build one device frame on this script's route."""

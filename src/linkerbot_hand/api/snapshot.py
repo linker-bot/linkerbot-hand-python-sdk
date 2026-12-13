@@ -1,12 +1,15 @@
-"""Atomic, immutable cached hand state."""
+"""Latest available business values, without a repeated per-joint expansion."""
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from typing import get_type_hints
 
+from ._readings import _is_finite_number
+from ._sample_view import SampleView
 from .device_info import DeviceInfo
 from .errors import ValidationError
+from .faults import describe_fault
 from .readings import (
     AngleSample,
     ConfiguredAccelerationSample,
@@ -35,14 +38,14 @@ from .stall import (
 
 
 @dataclass(frozen=True, slots=True)
-class JointState:
-    """Convenient per-joint view derived from canonical vector samples."""
+class JointState(SampleView):
+    """Explicit per-joint convenience view; not sensor_msgs/JointState."""
 
     index: int
     name: str
     angle_raw: RawNumber | None = None
     angle_percent: float | None = None
-    physical_rad: float | None = None
+    rad: float | None = None
     measured_speed_raw: RawNumber | None = None
     configured_speed_raw: RawNumber | None = None
     current_raw: RawNumber | None = None
@@ -50,45 +53,35 @@ class JointState:
     torque_limit_raw: RawNumber | None = None
     torque_raw: RawNumber | None = None
     temperature_raw: RawNumber | None = None
-    fault_raw: int | None = None
+    fault_statuses: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.index) is not int or self.index < 0:
             raise ValidationError("joint index must be a non-negative int")
         if not isinstance(self.name, str) or not self.name:
             raise ValidationError("joint name must be a non-empty str")
-        for name in (
-            "angle_raw",
-            "angle_percent",
-            "physical_rad",
-            "measured_speed_raw",
-            "configured_speed_raw",
-            "current_raw",
-            "current_limit_raw",
-            "torque_limit_raw",
-            "torque_raw",
-            "temperature_raw",
-        ):
-            value = getattr(self, name)
-            if value is not None and (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-            ):
-                raise ValidationError(f"{name} must be finite numeric or None")
-        if self.fault_raw is not None and type(self.fault_raw) is not int:
-            raise ValidationError("fault_raw must be int or None")
+        for field in fields(self):
+            if field.name in {"index", "name", "fault_statuses"}:
+                continue
+            value = getattr(self, field.name)
+            if value is not None and not _is_finite_number(value):
+                raise ValidationError(f"{field.name} must be finite numeric or None")
+        if self.fault_statuses is not None:
+            if not isinstance(self.fault_statuses, tuple):
+                raise ValidationError("fault_statuses must be a tuple or None")
+            for code in self.fault_statuses:
+                describe_fault(code)
+
+
+class _SnapshotViews(SampleView):
+    __slots__ = ("_device_info_view",)
+    _device_info_view: DeviceInfo | None
 
 
 @dataclass(frozen=True, slots=True)
-class HandSnapshot:
-    """One copy-on-write view of every cached channel for a device."""
+class HandSnapshot(_SnapshotViews):
+    """Latest complete value per channel; unavailable channels are None."""
 
-    captured_at: float
-    snapshot_sequence: int
-    connection_generation: int
-    joints: tuple[JointState, ...]
-    device_info: DeviceInfo | None = None
     angles: AngleSample | None = None
     measured_speeds: MeasuredSpeedSample | None = None
     configured_speeds: ConfiguredSpeedSample | None = None
@@ -102,7 +95,7 @@ class HandSnapshot:
     torques: TorqueSample | None = None
     temperatures: TemperatureSample | None = None
     force: ForceSample | None = None
-    faults: FaultSample | None = None
+    fault_statuses: FaultSample | None = None
     voltages: VoltageSample | None = None
     motion_times: MotionTimeSample | None = None
     stall_detection_times: StallDetectionTimeSample | None = None
@@ -111,26 +104,50 @@ class HandSnapshot:
     limit_compensations: LimitCompensationSample | None = None
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.captured_at, bool)
-            or not isinstance(self.captured_at, (int, float))
-            or not math.isfinite(self.captured_at)
-        ):
-            raise ValidationError("captured_at must be finite numeric")
-        for name in ("snapshot_sequence", "connection_generation"):
+        for name, expected in _CHANNEL_TYPES.items():
             value = getattr(self, name)
-            if type(value) is not int or value < 0:
-                raise ValidationError(f"{name} must be a non-negative int")
-        if not isinstance(self.joints, tuple) or any(
-            not isinstance(joint, JointState) for joint in self.joints
-        ):
-            raise ValidationError("joints must be a tuple of JointState")
-        if tuple(joint.index for joint in self.joints) != tuple(
-            range(len(self.joints))
-        ):
-            raise ValidationError("joint indices must be contiguous and ordered")
-        if len({joint.name for joint in self.joints}) != len(self.joints):
-            raise ValidationError("joint names must be unique")
+            if value is not None and not isinstance(value, expected):
+                raise ValidationError(f"{name} has an invalid sample type")
+
+    @property
+    def snapshot_sequence(self) -> int:
+        """Cache revision for wait_for_snapshot, excluded from sample payloads."""
+        return self._native("snapshot_sequence", 0)
+
+    @property
+    def connection_generation(self) -> int:
+        return self._native("connection_generation", 0)
+
+    @property
+    def captured_at(self) -> float:
+        return self._native("captured_at", 0.0)
+
+    @property
+    def device_info(self) -> DeviceInfo | None:
+        from ._projections import project_device_info
+
+        if hasattr(self, "_device_info_view"):
+            return self._device_info_view
+        source = self._native("device_info")
+        view = (
+            project_device_info(source)
+            if source is not None and source.meta.valid
+            else None
+        )
+        object.__setattr__(self, "_device_info_view", view)
+        return view
+
+    @property
+    def joints(self) -> tuple[JointState, ...]:
+        from ._projections import project_joints
+
+        return project_joints(self)
 
 
 __all__ = ["HandSnapshot", "JointState"]
+
+_CHANNEL_TYPES = {
+    name: annotation.__args__[0]
+    for name, annotation in get_type_hints(HandSnapshot).items()
+    if name in HandSnapshot.__dataclass_fields__
+}

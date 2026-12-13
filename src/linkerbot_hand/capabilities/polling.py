@@ -72,7 +72,7 @@ def resolve_poll_rates(
                 continue
             error_type = (
                 UnsupportedFirmwareError
-                if field.firmware_unsupported
+                if field.query_channel in capabilities.firmware_unsupported_telemetry
                 else UnsupportedOperationError
             )
             raise error_type(f"{capabilities.model} cannot poll force_{name}")
@@ -85,7 +85,11 @@ def resolve_poll_rates(
     ):
         error_type = (
             UnsupportedFirmwareError
-            if any(fields[name].firmware_unsupported for name in defaults)
+            if any(
+                fields[name].query_channel
+                in capabilities.firmware_unsupported_telemetry
+                for name in defaults
+            )
             else UnsupportedOperationError
         )
         raise error_type(f"{capabilities.model} cannot poll force")

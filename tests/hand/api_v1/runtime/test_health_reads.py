@@ -8,15 +8,28 @@ from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 
 import pytest
 
 from linkerbot_hand.api import HandDevice
 from linkerbot_hand.api.errors import TimeoutError, ValidationError
 from linkerbot_hand.api.health import LatencyMetrics
-from linkerbot_hand.runtime.metrics import RuntimeMetrics
+from linkerbot_hand.runtime.metrics import RuntimeMetrics, _transport_metrics
 
 from .factories import make_hand, opened_runtime
+
+
+@pytest.mark.parametrize("count", [None, 0, 37])
+def test_bus_error_projection_uses_transport_cache_without_inventing_zero(count):
+    hand, _state, transport = make_hand()
+    hand.open()
+    try:
+        health = replace(transport.get_health(), bus_errors=count)
+        assert _transport_metrics(health, None).bus_errors == count
+        assert _transport_metrics(None, None).bus_errors is None
+    finally:
+        hand.close()
 
 
 @contextmanager

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ...api.device_info import DeviceInfo
+from ...api._device_info import DeviceInfo
+from ...api._readings import SampleMeta
 from ...api.errors import ProtocolError
-from ...api.readings import SampleMeta
 from ...capabilities.types import DeviceCapabilities
 from ..base import IdentityResult, ProtocolTransaction, ResponseProgress
 from .classic_can import (

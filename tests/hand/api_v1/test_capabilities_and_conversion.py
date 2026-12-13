@@ -270,7 +270,6 @@ def test_decoded_statuses_matches_the_o30_read_table() -> None:
     ("model", "side"),
     [
         ("o20", "right"),
-        ("l30", None),
     ],
 )
 def test_models_without_fault_bit_decoder_do_not_advertise_one(
@@ -287,7 +286,7 @@ def test_models_without_fault_bit_decoder_do_not_advertise_one(
         ("l6", "right", SampleProjection.TACTILE_MATRIX),
         ("o6", "right", SampleProjection.TACTILE_MATRIX),
         ("l20lite", "right", SampleProjection.TACTILE_MATRIX),
-        ("l20", "right", SampleProjection.TACTILE_MATRIX),
+        ("l20", "right", SampleProjection.TACTILE_DESCRIPTOR),
         ("o20", "right", SampleProjection.TACTILE_MATRIX),
         ("l30", None, SampleProjection.TACTILE_MATRIX),
         ("o30", "right", SampleProjection.TACTILE_DESCRIPTOR),
@@ -330,7 +329,7 @@ def test_force_projection_is_declared_not_inferred(
         ("l6", "left", False),
         ("o6", "left", False),
         ("l20lite", "left", False),
-        ("l20", "left", False),
+        ("l20", "left", True),
         ("o20", "left", False),
         ("l30", None, False),
         ("o30", "left", True),

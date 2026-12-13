@@ -31,6 +31,7 @@ from linkerbot_hand.api import (
 )
 from linkerbot_hand.protocols.o30 import codec as o30_codec
 from linkerbot_hand.protocols.o30.framing import addressing_for_side
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import (
     ScriptedClassicCANTransport,
@@ -97,7 +98,7 @@ def test_default_l6_profile_opens_and_controls_raw_and_percent_angles() -> None:
 
     hand.open()
     try:
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         snapshot = hand.get_snapshot()
         assert capabilities.identity.verified
         assert capabilities.identity.firmware == "2.4.0"
@@ -105,7 +106,9 @@ def test_default_l6_profile_opens_and_controls_raw_and_percent_angles() -> None:
         assert snapshot.device_info.product_code == "LHL6-04-077-L-B-1-A"
         assert snapshot.angles is not None
         assert snapshot.angles.raw == (10, 20, 30, 40, 50, 60)
-        assert snapshot.faults is not None and snapshot.faults.meta.valid
+        assert snapshot.fault_statuses is not None and (
+            snapshot.fault_statuses is not None
+        )
         assert snapshot.current_limits is not None
         assert snapshot.current_limits.raw == (80,) * 6
 
@@ -132,14 +135,16 @@ def test_l6_configured_speed_and_limits_use_device_confirmed_values() -> None:
         configured = hand.get_configured_speeds(timeout=0.1)
 
         assert configured.raw == (40, 41, 42, 43, 44, 45)
-        assert configured.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert (
+            native_sample(configured).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        )
         assert transport.script.read_counts[0x05] == 0
 
         limits = hand.set_current_limits((70,) * 6)
         assert limits.wait(timeout=1) is CommandStage.ACKNOWLEDGED
         queried = hand.get_current_limits(timeout=0.2)
         assert queried.raw == (70,) * 6
-        assert queried.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert native_sample(queried).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
         assert transport.script.read_counts[0x02] >= 2
     finally:
         hand.close()
@@ -212,7 +217,7 @@ def test_l6_stall_response_retains_device_values_without_extra_reads() -> None:
         assert handle.error is None
         sample = hand.get_snapshot().stall_detection_times
         assert sample.raw == (5,) * 6
-        assert sample.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert native_sample(sample).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
         assert transport.script.sent_payloads[before:] == [bytes((0xC5, *([6] * 6)))]
         assert hand.get_health().connected
     finally:
@@ -230,7 +235,7 @@ def test_l6_limit_compensation_response_retains_device_values() -> None:
         assert handle.error is None
         sample = hand.get_snapshot().limit_compensations
         assert sample.raw == (0,) * 6
-        assert sample.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert native_sample(sample).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
         assert transport.script.command_payloads[-1] == (
             b"\x38\x01\x02\x03\x04\x05\x06"
         )
@@ -239,7 +244,7 @@ def test_l6_limit_compensation_response_retains_device_values() -> None:
         hand.close()
 
 
-def test_l6_optional_current_query_degrades_without_disconnecting() -> None:
+def test_l6_optional_current_poll_pauses_without_disconnecting() -> None:
     hand, transport = _make_hand("L6", HandSide.LEFT)
     transport.script.firmware = (2, 3, 3)
     transport.script.unsupported_queries.add(0x36)
@@ -248,33 +253,36 @@ def test_l6_optional_current_query_degrades_without_disconnecting() -> None:
         hand.start_polling(PollingPlan(angles_hz=50, current_hz=50))
 
         wait_until(
-            lambda: bool(hand.get_capabilities().firmware_unsupported_telemetry),
+            lambda: (
+                next(
+                    c for c in hand.get_health().channels if c.channel == "currents"
+                ).paused
+            ),
             timeout_s=1,
         )
         current_count = transport.script.read_counts[0x36]
         angle_count = transport.script.read_counts[0x01]
         time.sleep(0.08)
 
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         health = hand.get_health()
         assert capabilities.identity.firmware == "2.3.3"
-        assert capabilities.firmware_unsupported_telemetry == (
-            TelemetrySemantic.CURRENTS,
-        )
+        assert not capabilities.firmware_unsupported_telemetry
         assert health.connected
         assert health.recent_error is not None
-        assert health.recent_error.error_type == "UnsupportedFirmwareError"
+        assert health.recent_error.error_type == "ResponseTimeoutError"
         current_health = next(
             channel for channel in health.channels if channel.channel == "currents"
         )
-        assert current_health.requested_hz == 0
+        assert current_health.requested_hz == 50
+        assert current_health.paused
         assert current_health.timeouts == 3
         assert transport.script.read_counts[0x36] == current_count == 3
         assert transport.script.read_counts[0x01] > angle_count
 
-        with pytest.raises(UnsupportedFirmwareError, match="currents"):
+        with pytest.raises(TimeoutError):
             hand.get_currents(timeout=0.2)
-        assert transport.script.read_counts[0x36] == current_count
+        assert transport.script.read_counts[0x36] == current_count + 1
     finally:
         hand.stop_polling()
         hand.close()
@@ -283,23 +291,22 @@ def test_l6_optional_current_query_degrades_without_disconnecting() -> None:
 def test_o6_tactile_degrades_on_a_hand_that_never_answers_the_query() -> None:
     hand, transport = _make_hand("O6", HandSide.RIGHT)
     # The factory code no longer gates tactile, so a hand whose firmware never
-    # answers must resolve to a clear "unsupported" rather than being excluded
-    # up front by its sensor variant.
+    # answers remains retryable without inventing a firmware capability.
     transport.script.unsupported_queries.add(0xA4)
     hand.open()
     try:
-        declared = hand.get_capabilities()
+        declared = hand._get_profile()
         assert declared.telemetry_supported(TelemetrySemantic.FORCE)
 
         for _ in range(2):
             with pytest.raises(TimeoutError):
                 hand.get_force(timeout=0.2)
-        with pytest.raises(UnsupportedFirmwareError, match="force"):
+        with pytest.raises(TimeoutError):
             hand.get_force(timeout=0.2)
 
-        capabilities = hand.get_capabilities()
-        assert capabilities.firmware_unsupported_telemetry == (TelemetrySemantic.FORCE,)
-        assert not capabilities.telemetry_supported(TelemetrySemantic.FORCE)
+        capabilities = hand._get_profile()
+        assert not capabilities.firmware_unsupported_telemetry
+        assert capabilities.telemetry_supported(TelemetrySemantic.FORCE)
         # The declaration itself is retained, so callers can still read the
         # channel metadata and see why it is unavailable.
         assert capabilities.telemetry_channel(TelemetrySemantic.FORCE) is not None
@@ -322,18 +329,18 @@ def test_l6_malformed_optional_current_reply_degrades_after_three_failures(
                 hand.get_currents(timeout=0.2)
             with pytest.raises(ProtocolError):
                 hand.get_currents(timeout=0.2)
-            with pytest.raises(UnsupportedFirmwareError, match="currents"):
+            with pytest.raises(ProtocolError):
                 hand.get_currents(timeout=0.2)
-            with pytest.raises(UnsupportedFirmwareError, match="currents"):
+            with pytest.raises(ProtocolError):
                 hand.get_currents(timeout=0.2)
 
-        assert transport.script.read_counts[0x36] == 3
+        assert transport.script.read_counts[0x36] == 4
         warnings = [
             record
             for record in caplog.records
             if "disabling this query" in record.getMessage()
         ]
-        assert len(warnings) == 1
+        assert len(warnings) == 0
         assert hand.get_health().connected
     finally:
         hand.close()
@@ -355,7 +362,7 @@ def test_successful_optional_read_confirms_support_for_connection_generation() -
         for _ in range(3):
             with pytest.raises(TimeoutError):
                 hand.get_currents(timeout=0.2)
-        assert not hand.get_capabilities().firmware_unsupported_telemetry
+        assert not hand._get_profile().firmware_unsupported_telemetry
 
         transport.script.unsupported_queries.clear()
         assert hand.get_currents(timeout=0.2).raw == (1, 2, 3, 4, 5, 6)
@@ -375,7 +382,7 @@ def test_verified_optional_read_is_not_later_downgraded_to_unsupported() -> None
             with pytest.raises(TimeoutError):
                 hand.get_force(timeout=0.3)
 
-        assert not hand.get_capabilities().firmware_unsupported_telemetry
+        assert not hand._get_profile().firmware_unsupported_telemetry
 
         transport.script.unsupported_queries.clear()
         assert len(hand.get_force(timeout=0.3).tactile) == 5
@@ -399,11 +406,9 @@ def test_recovery_rechecks_previously_verified_optional_read() -> None:
             hand.get_currents(timeout=0.2)
         with pytest.raises(TimeoutError):
             hand.get_currents(timeout=0.2)
-        with pytest.raises(UnsupportedFirmwareError, match="currents"):
+        with pytest.raises(TimeoutError):
             hand.get_currents(timeout=0.2)
-        assert hand.get_capabilities().firmware_unsupported_telemetry == (
-            TelemetrySemantic.CURRENTS,
-        )
+        assert not hand._get_profile().firmware_unsupported_telemetry
     finally:
         hand.close()
 
@@ -422,13 +427,13 @@ def test_l6_optional_query_transport_failure_disconnects_instead_of_degrading() 
             hand.get_currents(timeout=0.2)
 
         wait_until(lambda: not hand.get_health().connected)
-        assert not hand.get_capabilities().firmware_unsupported_telemetry
+        assert not hand._get_profile().firmware_unsupported_telemetry
         assert transport.script.read_counts[0x36] == 0
     finally:
         hand.close()
 
 
-def test_l6_recovery_reprobes_runtime_firmware_capabilities() -> None:
+def test_reapplying_same_plan_retries_paused_channel() -> None:
     hand, transport = _make_hand("L6", HandSide.LEFT)
     transport.script.unsupported_queries.add(0x36)
     hand.open()
@@ -436,22 +441,23 @@ def test_l6_recovery_reprobes_runtime_firmware_capabilities() -> None:
         hand.start_polling(PollingPlan(current_hz=50))
         wait_until(
             lambda: (
-                TelemetrySemantic.CURRENTS
-                in hand.get_capabilities().firmware_unsupported_telemetry
+                next(
+                    c for c in hand.get_health().channels if c.channel == "currents"
+                ).paused
             ),
             timeout_s=1,
         )
 
         transport.script.unsupported_queries.clear()
         reads_before_recovery = transport.script.read_counts[0x36]
-        hand.recover(timeout=1)
+        hand.start_polling(PollingPlan(current_hz=50))
 
         def recovered_current_sample_is_valid() -> bool:
             currents = hand.get_snapshot().currents
             return (
                 transport.script.read_counts[0x36] > reads_before_recovery
                 and currents is not None
-                and currents.meta.valid
+                and (currents is not None)
             )
 
         wait_until(
@@ -459,10 +465,10 @@ def test_l6_recovery_reprobes_runtime_firmware_capabilities() -> None:
             timeout_s=1,
         )
 
-        assert not hand.get_capabilities().firmware_unsupported_telemetry
+        assert not hand._get_profile().firmware_unsupported_telemetry
         currents = hand.get_snapshot().currents
         assert currents is not None
-        assert currents.meta.valid
+        assert currents is not None
     finally:
         hand.stop_polling()
         hand.close()
@@ -472,7 +478,7 @@ def test_o6_configuration_reads_are_device_responses_not_measurements() -> None:
     hand, transport = _make_hand("O6", HandSide.RIGHT)
     hand.open()
     try:
-        assert hand.get_capabilities().identity.sensor_variant == "B"
+        assert hand._get_profile().identity.sensor_variant == "B"
         cases = (
             (
                 hand.set_speeds,
@@ -492,7 +498,9 @@ def test_o6_configuration_reads_are_device_responses_not_measurements() -> None:
             assert handle.wait(timeout=1) is CommandStage.ACKNOWLEDGED
             sample = getter(timeout=0.2)
             assert sample.raw == values
-            assert sample.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+            assert (
+                native_sample(sample).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+            )
             assert transport.script.read_counts[opcode] >= 1
     finally:
         hand.close()
@@ -550,9 +558,9 @@ def test_o6_configuration_retains_actual_response_without_extra_reads(
         assert handle.error is None
         sample = getattr(hand.get_snapshot(), field)
         assert sample.raw == reported
-        assert sample.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
-        assert sample.meta.valid
-        assert sample.meta.within_declared_range is (opcode != 0x87)
+        assert native_sample(sample).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert sample is not None
+        assert native_sample(sample).meta.within_declared_range is (opcode != 0x87)
         assert transport.script.sent_payloads[before:] == [
             bytes((opcode, *([129] * 6)))
         ]
@@ -572,7 +580,7 @@ def test_o6_configuration_timeout_fails_without_firmware_read_degradation() -> N
         assert handle.error is not None
         assert handle.error.code is ErrorCode.TIMEOUT
         assert hand.get_health().connected
-        assert not hand.get_capabilities().firmware_unsupported_telemetry
+        assert not hand._get_profile().firmware_unsupported_telemetry
     finally:
         hand.close()
 
@@ -607,16 +615,14 @@ def test_o6_optional_stall_query_degrades_without_disconnecting() -> None:
             hand.get_stall_thresholds(timeout=0.2)
         with pytest.raises(TimeoutError):
             hand.get_stall_thresholds(timeout=0.2)
-        with pytest.raises(UnsupportedFirmwareError, match="stall_thresholds"):
+        with pytest.raises(TimeoutError):
             hand.get_stall_thresholds(timeout=0.2)
 
         assert hand.get_health().connected
-        assert hand.get_capabilities().firmware_unsupported_telemetry == (
-            TelemetrySemantic.STALL_THRESHOLDS,
-        )
-        with pytest.raises(UnsupportedFirmwareError, match="stall_thresholds"):
+        assert not hand._get_profile().firmware_unsupported_telemetry
+        with pytest.raises(TimeoutError):
             hand.get_stall_thresholds(timeout=0.2)
-        assert transport.script.read_counts[0xC5] == 3
+        assert transport.script.read_counts[0xC5] == 4
     finally:
         hand.close()
 
@@ -630,16 +636,14 @@ def test_o6_optional_tactile_query_degrades_without_disconnecting() -> None:
             hand.get_force(timeout=0.3)
         with pytest.raises(TimeoutError):
             hand.get_force(timeout=0.3)
-        with pytest.raises(UnsupportedFirmwareError, match="force"):
+        with pytest.raises(TimeoutError):
             hand.get_force(timeout=0.3)
 
         assert hand.get_health().connected
-        assert hand.get_capabilities().firmware_unsupported_telemetry == (
-            TelemetrySemantic.FORCE,
-        )
-        with pytest.raises(UnsupportedFirmwareError, match="force"):
+        assert not hand._get_profile().firmware_unsupported_telemetry
+        with pytest.raises(TimeoutError):
             hand.get_force(timeout=0.3)
-        assert transport.script.read_counts[0xA4] == 3
+        assert transport.script.read_counts[0xA4] == 4
     finally:
         hand.close()
 
@@ -771,7 +775,7 @@ def test_angle_and_full_tactile_polling_publish_complete_samples(
                 angles is not None
                 and angles.meta.sequence > initial_angle_sequence
                 and force is not None
-                and force.meta.valid
+                and (force is not None)
                 and {"angles", "force"} <= completed
             )
 
@@ -943,17 +947,19 @@ def test_extended_classic_profiles_open_and_control_multi_frame_objects(
     hand, transport = _make_hand(model, side)
     hand.open()
     try:
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         snapshot = hand.get_snapshot()
         assert capabilities.identity.verified
         assert len(capabilities.joints) == joint_count
         assert snapshot.angles is not None
         assert snapshot.angles.raw == expected_angles
-        assert snapshot.faults is not None and snapshot.faults.meta.valid
+        assert snapshot.fault_statuses is not None and (
+            snapshot.fault_statuses is not None
+        )
         assert snapshot.currents is not None
         assert snapshot.currents.raw == (80,) * joint_count
         if model == "L20Lite":
-            assert not snapshot.current_limits.meta.valid
+            assert snapshot.current_limits is None
         else:
             assert snapshot.current_limits is None
 
@@ -969,7 +975,7 @@ def test_extended_classic_profiles_open_and_control_multi_frame_objects(
         measured = hand.get_speeds(timeout=0.2)
 
         assert measured.raw == ((90,) if model == "L20Lite" else (70,)) * joint_count
-        assert measured.meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert native_sample(measured).meta.origin is DataOrigin.DEVICE_RESPONSE
         if model == "L20Lite":
             assert hand.get_configured_speeds(timeout=0.2).raw == (70,) * joint_count
         else:
@@ -984,7 +990,7 @@ def test_extended_classic_profiles_open_and_control_multi_frame_objects(
         currents = hand.get_currents(timeout=0.2)
         expected_current = 80 if model == "L20Lite" else 60
         assert currents.raw == (expected_current,) * joint_count
-        assert currents.meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert native_sample(currents).meta.origin is DataOrigin.DEVICE_RESPONSE
         if model == "L20Lite":
             assert hand.get_current_limits(timeout=0.2).raw == (60,) * joint_count
         else:
@@ -1015,7 +1021,7 @@ def test_o20_profile_exposes_complete_raw_control_and_telemetry() -> None:
 
     hand.open()
     try:
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         snapshot = hand.get_snapshot()
         assert capabilities.identity.verified
         assert capabilities.identity.hardware_revision == "H1.3"
@@ -1023,7 +1029,9 @@ def test_o20_profile_exposes_complete_raw_control_and_telemetry() -> None:
         assert snapshot.device_info.serial_number == "SN-O20-0001"
         assert snapshot.angles is not None
         assert snapshot.angles.raw == tuple(range(10, 26))
-        assert snapshot.faults is not None and snapshot.faults.meta.valid
+        assert snapshot.fault_statuses is not None and (
+            snapshot.fault_statuses is not None
+        )
         assert snapshot.current_limits is not None
         assert snapshot.current_limits.raw == (400,) * 16
 
@@ -1037,16 +1045,19 @@ def test_o20_profile_exposes_complete_raw_control_and_telemetry() -> None:
         assert hand.get_speeds(timeout=0.2).raw == tuple(range(-8, 8))
         configured = hand.get_configured_speeds(timeout=0.2)
         assert configured.raw == (70,) * 16
-        assert configured.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert (
+            native_sample(configured).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        )
         limits = hand.get_current_limits(timeout=0.2)
         assert limits.raw == (500,) * 16
-        assert limits.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert native_sample(limits).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
         assert hand.get_currents(timeout=0.2).raw == tuple(range(100, 116))
         assert hand.get_temperatures(timeout=0.2).raw == tuple(range(30, 46))
 
         force = hand.get_force(timeout=0.2)
         assert len(force.tactile) == 5
-        assert all(matrix.online for matrix in force.tactile)
+        assert all(not hasattr(matrix, "online") for matrix in force.tactile)
+        assert force.fn.valid_values is None
         assert force.tactile[0].raw[0] == tuple(range(6))
 
         clear = hand.clear_faults()
@@ -1058,6 +1069,26 @@ def test_o20_profile_exposes_complete_raw_control_and_telemetry() -> None:
             for message in transport.script.command_messages
             if len(message.data) == 34
         )
+    finally:
+        hand.close()
+
+
+@pytest.mark.parametrize("leading_byte", [0, 1])
+def test_o20_tactile_zero_values_do_not_depend_on_leading_byte(leading_byte) -> None:
+    from linkerbot_hand.protocols.o20.codec import REG_TACTILE_FIRST
+
+    hand, transport = _make_o20_hand(HandSide.RIGHT)
+    for finger in range(5):
+        register = REG_TACTILE_FIRST + finger * 2
+        transport.script.readings[register] = bytes((leading_byte,)) + bytes(63)
+        transport.script.readings[register + 1] = bytes(9)
+    hand.open()
+    try:
+        sample = hand.get_force(timeout=1)
+        assert sample.fn.raw == ((0,) * 72,) * 5
+        assert sample.fn.valid_values is None
+        assert "online" not in str(sample.to_dict())
+        assert all(not hasattr(matrix, "online") for matrix in sample.tactile)
     finally:
         hand.close()
 
@@ -1078,7 +1109,7 @@ def test_o20_polling_is_atomic_and_stops_without_trailing_queries() -> None:
                 angles is not None
                 and angles.meta.sequence > initial.meta.sequence
                 and force is not None
-                and force.meta.valid
+                and (force is not None)
             )
 
         wait_until(polling_ready, timeout_s=1)
@@ -1112,7 +1143,7 @@ def test_l30_profile_exposes_side_neutral_raw_control_and_telemetry() -> None:
 
     hand.open()
     try:
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         snapshot = hand.get_snapshot()
         assert capabilities.identity.verified
         assert capabilities.side is HandSide.NOT_APPLICABLE
@@ -1121,31 +1152,33 @@ def test_l30_profile_exposes_side_neutral_raw_control_and_telemetry() -> None:
         assert snapshot.device_info.product_code == "LHT30-06-001-L-B-3-A"
         assert snapshot.angles is not None
         assert snapshot.angles.raw == tuple(range(100, 117))
-        assert snapshot.faults is not None and snapshot.faults.meta.valid
-        assert snapshot.configured_speeds is not None
-        assert not snapshot.configured_speeds.meta.valid
-        assert snapshot.current_limits is not None
-        assert not snapshot.current_limits.meta.valid
+        assert snapshot.fault_statuses is not None and (
+            snapshot.fault_statuses is not None
+        )
+        assert snapshot.configured_speeds is None
+        assert snapshot.current_limits is None
 
         angles = hand.set_angles((0,) * 17)
         assert angles.wait(timeout=1) is CommandStage.DISPATCHED
         percent = hand.set_percent_angles((100,) * 17)
         assert percent.wait(timeout=1) is CommandStage.DISPATCHED
-        assert hand.get_angles(timeout=0.2).percent == (100.0,) * 17
+        assert (
+            hand.get_angles(timeout=0.2, formats=("percent",)).percent == (100.0,) * 17
+        )
 
         speed_reads = transport.script.read_counts.copy()
         speeds = hand.set_speeds((60,) * 17)
         assert speeds.wait(timeout=1) is CommandStage.DISPATCHED
         configured = hand.get_configured_speeds(timeout=0.2)
         assert configured.raw == (60,) * 17
-        assert configured.meta.origin is DataOrigin.COMMAND_CACHE
+        assert native_sample(configured).meta.origin is DataOrigin.COMMAND_CACHE
         assert transport.script.read_counts == speed_reads
 
         limits = hand.set_current_limits((200,) * 17)
         assert limits.wait(timeout=1) is CommandStage.DISPATCHED
         current_limits = hand.get_current_limits(timeout=0.2)
         assert current_limits.raw == (200,) * 17
-        assert current_limits.meta.origin is DataOrigin.COMMAND_CACHE
+        assert native_sample(current_limits).meta.origin is DataOrigin.COMMAND_CACHE
 
         assert hand.get_speeds(timeout=0.2).raw == tuple(range(30, 47))
         assert hand.get_currents(timeout=0.2).raw == tuple(range(200, 217))
@@ -1153,7 +1186,7 @@ def test_l30_profile_exposes_side_neutral_raw_control_and_telemetry() -> None:
 
         force = hand.get_force(timeout=0.5)
         assert len(force.tactile) == 5
-        assert all(matrix.online for matrix in force.tactile)
+        assert all(not hasattr(matrix, "online") for matrix in force.tactile)
         assert force.tactile[0].raw[0] == tuple(range(6))
         assert all(
             transport.script.read_counts[(0x2, finger)] == 1 for finger in range(1, 6)
@@ -1201,7 +1234,7 @@ def test_l30_polling_is_atomic_and_stops_without_trailing_queries() -> None:
                 angles is not None
                 and angles.meta.sequence > initial.meta.sequence
                 and force is not None
-                and force.meta.valid
+                and (force is not None)
             )
 
         wait_until(polling_ready, timeout_s=1)
@@ -1238,7 +1271,7 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
 
     hand.open()
     try:
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         snapshot = hand.get_snapshot()
         assert capabilities.identity.verified
         assert capabilities.identity.firmware == "1.2.0"
@@ -1249,7 +1282,10 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
         assert snapshot.device_info.product_code == "O30"
         assert snapshot.angles is not None
         assert snapshot.angles.raw == tuple(range(20))
-        assert snapshot.faults is not None and snapshot.faults.raw == (0,) * 20
+        assert (
+            snapshot.fault_statuses is not None
+            and native_sample(snapshot.fault_statuses).raw == (0,) * 20
+        )
         assert snapshot.stall_detection_times is not None
         assert snapshot.stall_detection_times.raw == (11,) * 20
         assert snapshot.stall_thresholds is None
@@ -1266,7 +1302,7 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
 
         percent_angles = hand.set_percent_angles((100,) * 20)
         assert percent_angles.wait(timeout=1) is CommandStage.ACKNOWLEDGED
-        angles = hand.get_angles(timeout=0.2)
+        angles = hand.get_angles(timeout=0.2, formats=("percent",))
         assert angles.raw == (255,) * 6 + (0,) * 14
         assert angles.percent == (100.0,) * 20
 
@@ -1301,12 +1337,14 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
         assert hand.get_speeds(timeout=0.2).raw == tuple(range(30, 50))
         configured = hand.get_configured_speeds(timeout=0.2)
         assert configured.raw == (60,) * 20
-        assert configured.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert (
+            native_sample(configured).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        )
         assert hand.get_stall_detection_times(timeout=0.2).raw == (64,) * 20
         assert hand.get_stall_hold_currents(timeout=0.2).raw == (66,) * 20
         assert hand.get_currents(timeout=0.2).raw == tuple(range(80, 100))
         assert hand.get_temperatures(timeout=0.2).raw == tuple(range(25, 45))
-        assert hand.get_faults(timeout=0.2).raw == (0,) * 20
+        assert native_sample(hand.get_faults(timeout=0.2)).raw == (0,) * 20
         assert all(
             len(message.data) == 28 and message.data[2] == 25
             for message in transport.script.command_messages
@@ -1335,30 +1373,32 @@ def test_o30_faults_publish_decoded_per_joint_statuses() -> None:
         hand.open()
         sample = hand.get_faults(timeout=0.2)
 
-        assert sample.raw == tuple(faults)
-        assert len(sample.statuses) == 20
+        assert native_sample(sample).raw == tuple(faults)
+        assert len(native_sample(sample).statuses) == 20
         assert all(
             status.raw == raw
-            for status, raw in zip(sample.statuses, sample.raw, strict=True)
+            for status, raw in zip(
+                native_sample(sample).statuses, native_sample(sample).raw, strict=True
+            )
         )
-        assert sample.statuses[0].hand_layer_stall
-        assert not sample.statuses[0].actuator_layer_stall
-        assert sample.statuses[3].over_temperature
-        assert not sample.statuses[3].over_current
-        assert sample.statuses[7].actuator_abnormal
-        assert sample.statuses[7].actuator_offline
-        assert sample.statuses[11].reserved_bits == 0x10
-        assert not sample.statuses[11].hand_layer_stall
+        assert native_sample(sample).statuses[0].hand_layer_stall
+        assert not native_sample(sample).statuses[0].actuator_layer_stall
+        assert native_sample(sample).statuses[3].over_temperature
+        assert not native_sample(sample).statuses[3].over_current
+        assert native_sample(sample).statuses[7].actuator_abnormal
+        assert native_sample(sample).statuses[7].actuator_offline
+        assert native_sample(sample).statuses[11].reserved_bits == 0x10
+        assert not native_sample(sample).statuses[11].hand_layer_stall
         # A joint with no fault bits must decode to all-false, not be omitted.
-        assert sample.statuses[1].raw == 0
+        assert native_sample(sample).statuses[1].raw == 0
         assert not any(
             (
-                sample.statuses[1].hand_layer_stall,
-                sample.statuses[1].actuator_layer_stall,
-                sample.statuses[1].over_current,
-                sample.statuses[1].over_temperature,
-                sample.statuses[1].actuator_abnormal,
-                sample.statuses[1].actuator_offline,
+                native_sample(sample).statuses[1].hand_layer_stall,
+                native_sample(sample).statuses[1].actuator_layer_stall,
+                native_sample(sample).statuses[1].over_current,
+                native_sample(sample).statuses[1].over_temperature,
+                native_sample(sample).statuses[1].actuator_abnormal,
+                native_sample(sample).statuses[1].actuator_offline,
             )
         )
     finally:
@@ -1432,10 +1472,16 @@ def test_o30_get_normal_force_resultant_extracts_scalar_fns_per_finger() -> None
         resultant = hand.get_normal_force_resultant(timeout=1)
 
         assert isinstance(resultant, NormalForceResultantSample)
-        assert resultant.sensor_names == ("thumb", "index", "middle", "ring", "pinky")
+        assert native_sample(resultant).sensor_names == (
+            "thumb",
+            "index",
+            "middle",
+            "ring",
+            "pinky",
+        )
         assert resultant.raw == (1001, 1002, 1003, 1004, 1005)
-        assert resultant.units == ("g", "g", "g", "g", "g")
-        assert resultant.meta.valid
+        assert native_sample(resultant).units == ("g", "g", "g", "g", "g")
+        assert resultant is not None
     finally:
         hand.close()
 
@@ -1455,7 +1501,7 @@ def test_o30_left_hand_connects_and_reads_over_0x002_0x402() -> None:
     assert (transport.script.request_id, transport.script.response_id) == (0x002, 0x402)
     hand.open()
     try:
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         assert capabilities.identity.side is HandSide.LEFT
         assert capabilities.model == "O30"
         info = hand.get_device_info(1.0)
@@ -1475,7 +1521,7 @@ def test_o30_public_model_connects_with_current_and_legacy_product_codes(
     hand = HandDevice(model=model, side="right", transport=transport)
     hand.open()
     try:
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         assert capabilities.model == "O30"
         assert capabilities.identity.product_code == product_model
         assert hand.get_device_info(timeout=1.0).product_code == product_model
@@ -1513,9 +1559,9 @@ def test_o30_polling_stops_without_trailing_queries() -> None:
                 snapshot.angles is not None
                 and snapshot.angles.meta.sequence > initial.meta.sequence
                 and snapshot.measured_speeds is not None
-                and snapshot.measured_speeds.meta.valid
+                and (snapshot.measured_speeds is not None)
                 and snapshot.currents is not None
-                and snapshot.currents.meta.valid
+                and (snapshot.currents is not None)
             )
 
         wait_until(polling_ready, timeout_s=1)
@@ -1619,7 +1665,6 @@ def test_optional_query_degradation_failure_still_releases_waiters() -> None:
 
         assert isinstance(error, UnsupportedFirmwareError)
         assert semantic.value in str(error)
-        assert semantic not in actor._firmware_optional_failures
         assert hand.get_health().connected
     finally:
         hand.close()
@@ -1631,6 +1676,8 @@ def test_actor_loop_crash_publishes_a_fault_instead_of_dying_silently() -> None:
     hand, _transport = _make_hand("L6", HandSide.LEFT)
     hand.open()
     try:
+        # Enter the real main loop before replacing it for the direct fault test.
+        hand.get_angles(timeout=1)
         actor = hand._runtime._actor
         crash = RuntimeError("unhandled actor failure")
 
@@ -1667,7 +1714,7 @@ def test_stray_opcode_collision_does_not_fail_unrelated_reads() -> None:
         for _ in range(4):
             assert hand.get_angles(timeout=0.3).raw is not None
 
-        capabilities = hand.get_capabilities()
+        capabilities = hand._get_profile()
         health = hand.get_health()
         assert capabilities.firmware_unsupported_telemetry == ()
         assert health.connected

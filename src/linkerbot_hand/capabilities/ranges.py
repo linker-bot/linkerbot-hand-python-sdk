@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from ..api._readings import RawNumber
 from ..api.enums import Confidence, Quantization
 from ..api.errors import ValidationError
-from ..api.readings import RawNumber
 
 
 def is_finite_number(value: object) -> bool:

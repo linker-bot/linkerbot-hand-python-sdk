@@ -7,11 +7,12 @@ import pytest
 from linkerbot_hand import (
     HandDevice,
     HandSide,
-    L20LiteFaultStatus,
     TelemetrySemantic,
     UnsupportedOperationError,
     ValidationError,
 )
+from linkerbot_hand.api._readings import L20LiteFaultStatus
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ScriptedClassicCANTransport, make_script
 
@@ -47,15 +48,20 @@ def test_fault_queries_and_snapshot_explain_each_joint_without_clear_support(sid
         model="L20Lite", side=side, transport=ScriptedClassicCANTransport(script)
     )
     with closing(hand.open()):
-        caps = hand.get_capabilities()
+        caps = hand._get_profile()
         assert caps.telemetry_channel(TelemetrySemantic.FAULTS).decoded_statuses
-        baseline = hand.get_snapshot().faults
+        baseline = hand.get_snapshot().fault_statuses
         sample = hand.get_faults(timeout=1)
-        assert sample.raw == (0, 1, 2, 4, 8, 32, 16, 64, 128, 255)
+        assert native_sample(sample).raw == (0, 1, 2, 4, 8, 32, 16, 64, 128, 255)
         assert (
-            sample.statuses == baseline.statuses == hand.get_snapshot().faults.statuses
+            native_sample(sample).statuses
+            == native_sample(baseline).statuses
+            == native_sample(hand.get_snapshot().fault_statuses).statuses
         )
-        assert all(isinstance(status, L20LiteFaultStatus) for status in sample.statuses)
+        assert all(
+            isinstance(status, L20LiteFaultStatus)
+            for status in native_sample(sample).statuses
+        )
         count = len(script.sent_payloads)
         assert not caps.operations.clear_faults
         with pytest.raises(UnsupportedOperationError):

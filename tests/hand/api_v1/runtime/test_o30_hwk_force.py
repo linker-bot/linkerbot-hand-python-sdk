@@ -16,6 +16,7 @@ from linkerbot_hand import (
 )
 from linkerbot_hand.api.errors import ProtocolError
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 from .test_o30_yuanchu_batch_reads import make_hand as make_wire_hand
@@ -50,7 +51,9 @@ class PaddedHWKScript(O30DeviceScript):
 def test_hwk_decodes_five_fingers_and_shares_one_native_read(selectors, batch):
     script = PaddedHWKScript(sensor_variant="TSSP_HWK")
     with closing(make_hand(script, batch=batch).open()) as hand:
-        first = hand.get_force(*selectors, timeout=2)
+        selected = hand.get_force(*selectors, timeout=2)
+        assert {f.name for f in selected.fields} == set(selectors or FIELDS)
+        first = hand.get_force(*FIELDS, timeout=2)
         assert tuple(f.name for f in first.fields) == FIELDS
         for index, sensor in enumerate(first.sensors, 1):
             assert sensor.metadata.sensor_type == "TSSP_HWK"
@@ -67,15 +70,29 @@ def test_hwk_decodes_five_fingers_and_shares_one_native_read(selectors, batch):
             assert first.fns.raw[index - 1] == (1000 + index,)
             assert first.fts.raw[index - 1] == (256 + index,)
             assert first.fds.raw[index - 1] == (65535,)
-        assert first.fn.encodings == ("U8",) * 5
+        assert native_sample(first.fn).encodings == ("U8",) * 5
         for field in (first.fns, first.fts, first.fds):
-            assert field.encodings == ("U16",) * 5
-        assert first.fn.valid_values == ((True,) * 72,) * 5
-        assert first.fn.units == first.fns.units == first.fts.units == ("N",) * 5
-        assert first.fds.units == (None,) * 5  # Do not guess degrees or force units.
+            assert native_sample(field).encodings == ("U16",) * 5
+        assert first.fn.valid_values is None
+        assert (
+            native_sample(first.fn).units
+            == native_sample(first.fns).units
+            == native_sample(first.fts).units
+            == ("N",) * 5
+        )
+        assert (
+            native_sample(first.fds).units == (None,) * 5
+        )  # Do not guess degrees or force units.
         assert first.xyz is None
         assert all(f.meta is first.meta for f in first.fields)
-        assert hand.get_capabilities().force_field("fn").shared_fields == FIELDS
+        assert (
+            tuple(
+                field.name
+                for field in hand._get_profile().force_fields
+                if field.supported
+            )
+            == FIELDS
+        )
 
         script.sent_messages.clear()
         second = hand.get_force(*selectors, timeout=2)
@@ -127,7 +144,7 @@ def test_hwk_polling_combines_fields_and_updates_snapshot():
         plan = PollingPlan(
             force_fn_hz=20, force_fns_hz=10, force_fts_hz=15, force_fds_hz=5
         )
-        assert resolve_poll_rates(plan, hand.get_capabilities()) == {
+        assert resolve_poll_rates(plan, hand._get_profile()) == {
             TelemetrySemantic.FORCE: 20
         }
         hand.start_polling(plan)
@@ -139,7 +156,7 @@ def test_hwk_polling_combines_fields_and_updates_snapshot():
                     break
                 sleep(0.01)
             assert current.meta.sequence > first.meta.sequence
-            assert all(current.field(name).meta.valid for name in FIELDS)
+            assert all((current.field(name) is not None) for name in FIELDS)
         finally:
             hand.stop_polling()
 

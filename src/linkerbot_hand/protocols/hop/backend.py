@@ -4,17 +4,17 @@ from __future__ import annotations
 
 from linkerbot_transport import CANRouteKey
 
+from ...api._readings import TactileSensorMetadata
 from ...api.enums import HandSide
 from ...api.errors import ProtocolError, ValidationError
-from ...api.readings import TactileSensorMetadata
 from ...capabilities.types import (
     DeviceCapabilities,
     TelemetrySemantic,
 )
-from ..base import IdentityResult, ProtocolTransaction, SamplePayload
+from ..base import IdentityResult, ProtocolTransaction, SamplePayload, SensorInfoResult
 from .framing import HOPAddressing, response_route
 from .identity import identity_transaction
-from .sensors import tactile_transaction
+from .sensors import sensor_info_transaction, tactile_transaction
 
 _BASELINE = (
     TelemetrySemantic.ANGLES,
@@ -111,6 +111,13 @@ class HOPBackend:
                     f"HOP baseline semantic {semantic.value} is not queryable"
                 )
         return baseline
+
+    def sensor_info_transaction(
+        self, capabilities: DeviceCapabilities
+    ) -> ProtocolTransaction | SensorInfoResult:
+        return sensor_info_transaction(
+            capabilities, self._addressing, metadata_cache=self._sensor_metadata
+        )
 
     def sensor_transaction(
         self, capabilities: DeviceCapabilities

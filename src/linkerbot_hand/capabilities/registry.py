@@ -16,7 +16,7 @@ from .models import (
     o20_capabilities,
     o30_capabilities,
 )
-from .types import DeviceCapabilities
+from .types import DeviceCapabilities, TelemetrySemantic
 
 SUPPORTED_MODELS = ("L6", "O6", "L20Lite", "L20", "O20", "L30", "O30")
 
@@ -58,7 +58,7 @@ def get_declared_capabilities(
             Historical product-code prefixes are not configuration aliases.
         side: ``left`` or ``right`` for sided models. L30 requires omission.
         protocol: ``legacy`` or ``hop``. L6/O6 default to legacy; O30 to HOP.
-        transport_kind: Optional wire mode; HOP O6/O30 support ``can`` and ``can_fd``.
+        transport_kind: Optional wire mode; HOP L6/O6/O30 support ``can`` and ``can_fd``.
 
     Returns:
         An immutable, unverified declared profile.
@@ -113,19 +113,32 @@ def _with_transport(
     except (ValueError, TypeError) as error:
         raise ValidationError("transport_kind must be can or can_fd") from error
     if (
-        capabilities.model in {"O6", "O30"}
+        capabilities.model in {"L6", "O6", "O30"}
         and capabilities.protocol is ProtocolKind.HOP
         and kind is TransportKind.CAN
     ):
         return replace(
             capabilities,
+            telemetry=tuple(
+                replace(
+                    value,
+                    estimated_transaction_s=0.016
+                    if value.semantic
+                    in (TelemetrySemantic.POSITION_KP, TelemetrySemantic.POSITION_KD)
+                    else 0.008,
+                )
+                if capabilities.model in {"L6", "O6"}
+                and value.semantic is not TelemetrySemantic.FORCE
+                else value
+                for value in capabilities.telemetry
+            ),
             transport=replace(
                 capabilities.transport,
                 kind=kind,
                 data_bitrate=None,
                 addressing_note=(
                     "HOP configurable standard request ID; response=request|0x400. "
-                    "O6 defaults to request ID 1 for both sides. "
+                    "L6/O6 default to request ID 1 for both sides. "
                     "O30 defaults to right 1, left 2. Classic CAN, default 1 Mbit/s; "
                     "at most five payload bytes per frame; BRS unavailable."
                 ),

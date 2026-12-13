@@ -46,6 +46,7 @@ def stall_fields(
     stall: StallProtectionCapability,
 ) -> tuple[tuple[str, StallFieldCapability], ...]:
     """Return the three named raw field descriptions."""
+    assert stall.threshold is not None
     return (
         ("stall_thresholds", stall.threshold),
         ("stall_detection_times", stall.detection_time),

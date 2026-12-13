@@ -26,18 +26,18 @@ def test_constructor_is_zero_io_and_open_verifies_identity_and_baseline() -> Non
     hand, state, transport = make_hand()
 
     assert transport.dispatchers == []
-    assert not hand.get_capabilities().identity.verified
+    assert not hand._get_profile().identity.verified
     initial_angles = hand.get_snapshot().angles
-    assert initial_angles is not None and not initial_angles.meta.valid
+    assert initial_angles is None
 
     hand.open()
     try:
-        assert hand.get_capabilities().identity.verified
+        assert hand._get_profile().identity.verified
         snapshot = hand.get_snapshot()
         assert snapshot.connection_generation == 1
         assert snapshot.device_info is not None
         assert snapshot.device_info.serial_number == "FAKE-L6-0001"
-        assert snapshot.angles is not None and snapshot.angles.meta.valid
+        assert snapshot.angles is not None
         assert state.query_log == [TelemetrySemantic.ANGLES]
     finally:
         hand.close()
@@ -53,7 +53,7 @@ def test_one_runtime_consumes_multiple_exact_routes_from_one_subscription() -> N
         assert state.query_log == [TelemetrySemantic.ANGLES]
         assert transport.get_health().route_count == 2
         angles = hand.get_angles(timeout=0.1)
-        assert angles.meta.valid
+        assert angles is not None
         assert transport.get_health().route_count == 2
     finally:
         hand.close()
@@ -140,7 +140,7 @@ def test_identity_refresh_faults_a_replaced_device_and_invalidates_state() -> No
         assert health.recent_error is not None
         assert health.recent_error.code is ErrorCode.IDENTITY_MISMATCH
         angles = hand.get_snapshot().angles
-        assert angles is not None and not angles.meta.valid
+        assert angles is None
         with pytest.raises(DeviceNotReadyError):
             hand.set_angles((10,) * 6)
     finally:
@@ -210,7 +210,8 @@ def test_equivalent_active_reads_coalesce_and_return_post_call_sample() -> None:
 
     assert not first.is_alive() and not second.is_alive()
     assert len(results) == 2
-    assert results[0] is results[1]
+    assert results[0] == results[1]
+    assert results[0].raw is results[1].raw
     assert results[0].raw == (25,) * 6
     with state.lock:
         assert state.query_log == [TelemetrySemantic.ANGLES]
@@ -386,7 +387,7 @@ def test_closed_runtime_rejects_active_work_but_cache_remains_readable() -> None
     hand.close()
 
     angles = hand.get_snapshot().angles
-    assert angles is not None and not angles.meta.valid
+    assert angles is None
     assert not hand.get_health().connected
     with pytest.raises(ClosedError):
         hand.get_angles(timeout=0.1)

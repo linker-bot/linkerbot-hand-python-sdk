@@ -7,16 +7,16 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
+from linkerbot_hand.api._device_info import DeviceInfo, VersionField
 from linkerbot_hand.api._initial_state import make_initial_snapshot
-from linkerbot_hand.api.device_info import DeviceInfo, VersionField
-from linkerbot_hand.api.enums import Confidence, DataOrigin, HandSide
-from linkerbot_hand.api.errors import ProtocolError
-from linkerbot_hand.api.readings import (
-    ConfiguredSpeedSample,
+from linkerbot_hand.api._readings import (
     ForceSample,
     SampleMeta,
     TactileMatrix,
+    _RawVectorSample,
 )
+from linkerbot_hand.api.enums import Confidence, DataOrigin, HandSide
+from linkerbot_hand.api.errors import ProtocolError
 from linkerbot_hand.capabilities.ranges import PhysicalAngleMapping
 from linkerbot_hand.capabilities.registry import (
     SUPPORTED_MODELS,
@@ -25,11 +25,11 @@ from linkerbot_hand.capabilities.registry import (
 from linkerbot_hand.capabilities.types import DeviceCapabilities, TelemetrySemantic
 from linkerbot_hand.conversion.percent import (
     raw_angles_to_percent,
-    raw_angles_to_physical_rad,
     raw_angles_within_declared_range,
 )
 from linkerbot_hand.protocols import SamplePayload
 from linkerbot_hand.runtime.snapshot_store import SnapshotStore
+from tests.hand.api_v1.sample_contract import projected_joints
 
 
 def make_store(*, model: str = "l6") -> tuple[SnapshotStore, DeviceCapabilities]:
@@ -53,7 +53,7 @@ def test_candidate_generation_remains_hidden_until_atomic_commit() -> None:
 
     before = store.view(captured_at=101.0, monotonic_now=10.0)
     assert before.connection_generation == 0
-    assert before.angles is not None and not before.angles.meta.valid
+    assert before.angles is None
 
     store.commit_generation(generation=1)
     after = store.view(captured_at=101.0, monotonic_now=10.0)
@@ -226,7 +226,9 @@ def test_filtered_snapshot_change_preserves_query_revision_after_command_echo() 
     assert change.angles is not None
     assert change.angles.raw == (2,) * 6
     assert change.angles.meta.origin is DataOrigin.DEVICE_RESPONSE
-    assert tuple(joint.angle_raw for joint in change.joints) == (2,) * 6
+    assert (
+        tuple(joint.angle_raw for joint in projected_joints(change, store)) == (2,) * 6
+    )
     latest = store.view(captured_at=3.0, monotonic_now=3.0)
     assert latest.angles is not None
     assert latest.angles.raw == (3,) * 6
@@ -250,7 +252,10 @@ def test_snapshot_change_keeps_joint_projection_on_the_same_revision() -> None:
 
     assert change is not None
     assert change.angles is not None
-    assert tuple(joint.angle_raw for joint in change.joints) == change.angles.raw
+    assert (
+        tuple(joint.angle_raw for joint in projected_joints(change, store))
+        == change.angles.raw
+    )
 
 
 def test_aged_change_preserves_filtered_revision_and_ages_every_channel() -> None:
@@ -283,12 +288,10 @@ def test_aged_change_preserves_filtered_revision_and_ages_every_channel() -> Non
         collected_monotonic=2.01,
     )
 
-    change = store.wait_for_aged_change(
+    change = store.wait_for_change(
         connection_generation=previous.connection_generation,
         snapshot_sequence=previous.snapshot_sequence,
         timeout_s=0.01,
-        captured_at=lambda: 2.02,
-        monotonic_now=lambda: 2.02,
         wake_on_command_feedback=False,
     )
 
@@ -296,12 +299,14 @@ def test_aged_change_preserves_filtered_revision_and_ages_every_channel() -> Non
     assert change.angles is not None
     assert change.angles.raw == (2,) * 6
     assert change.angles.meta.origin is DataOrigin.DEVICE_RESPONSE
-    assert change.angles.meta.age_s == pytest.approx(0.02)
-    assert not change.angles.meta.stale
+    assert change.angles.meta.collected_at == 2.0
     assert change.currents is not None
-    assert change.currents.meta.age_s == pytest.approx(1.02)
-    assert change.currents.meta.stale
-    assert tuple(joint.angle_raw for joint in change.joints) == (2,) * 6
+    ages = store.data_ages(captured_at=2.02, monotonic_now=2.02)
+    assert ages[TelemetrySemantic.CURRENTS].age_s == pytest.approx(1.02)
+    assert ages[TelemetrySemantic.CURRENTS].stale
+    assert (
+        tuple(joint.angle_raw for joint in projected_joints(change, store)) == (2,) * 6
+    )
 
 
 def test_snapshot_change_reports_generation_device_info_and_invalidation() -> None:
@@ -361,7 +366,7 @@ def test_snapshot_change_reports_generation_device_info_and_invalidation() -> No
     assert info_change.device_info.meta.sequence == 2
 
 
-def test_angle_publication_keeps_raw_and_derives_declared_representations() -> None:
+def test_angle_publication_keeps_raw_without_deriving_representations() -> None:
     store, capabilities = make_store()
     mappings = tuple(joint.percent_mapping for joint in capabilities.joints)
     assert all(mapping is not None for mapping in mappings)
@@ -378,11 +383,14 @@ def test_angle_publication_keeps_raw_and_derives_declared_representations() -> N
     assert sample is snapshot.angles or snapshot.angles is not None
     assert snapshot.angles is not None
     assert snapshot.angles.raw == raw
-    assert snapshot.angles.percent == (0.0,) * 6
+    assert not hasattr(snapshot.angles, "percent")
+    assert raw_angles_to_percent(raw, capabilities) == (0.0,) * 6
     assert snapshot.angles.meta.sequence == 1
-    assert snapshot.angles.meta.age_s == pytest.approx(0.1)
+    assert store.data_ages(captured_at=101.1, monotonic_now=10.1)[
+        TelemetrySemantic.ANGLES
+    ].age_s == pytest.approx(0.1)
     assert snapshot.angles.meta.connection_generation == 1
-    assert tuple(joint.angle_raw for joint in snapshot.joints) == raw
+    assert tuple(joint.angle_raw for joint in projected_joints(snapshot, store)) == raw
     with pytest.raises(FrozenInstanceError):
         snapshot.snapshot_sequence = 99  # ty: ignore[invalid-assignment]
 
@@ -402,13 +410,13 @@ def test_out_of_range_feedback_is_preserved_and_marked() -> None:
     assert angles is not None
     assert angles.raw == raw
     assert not angles.meta.within_declared_range
-    assert all(value is not None for value in angles.percent)
+    assert not hasattr(angles, "percent")
 
 
 @pytest.mark.parametrize("model", SUPPORTED_MODELS)
 @pytest.mark.parametrize("as_float", [False, True])
 @pytest.mark.parametrize("declared_range", [False, True])
-def test_fused_angle_projection_matches_public_conversions(
+def test_angle_publication_preserves_range_evidence_without_derived_formats(
     model, as_float, declared_range
 ):
     capabilities = get_declared_capabilities(
@@ -460,8 +468,8 @@ def test_fused_angle_projection_matches_public_conversions(
             collected_monotonic=10.0,
         )
         assert sample.raw == raw
-        assert sample.percent == raw_angles_to_percent(raw, capabilities)
-        assert sample.physical_rad == raw_angles_to_physical_rad(raw, capabilities)
+        assert not hasattr(sample, "percent")
+        assert not hasattr(sample, "physical_rad")
         assert sample.meta.within_declared_range is (
             declared_range and raw_angles_within_declared_range(raw, capabilities)
         )
@@ -485,10 +493,11 @@ def test_each_channel_has_independent_sequence_age_and_staleness() -> None:
 
     snapshot = store.view(captured_at=2.0, monotonic_now=2.0)
 
-    assert snapshot.angles is not None and snapshot.angles.meta.stale
-    assert snapshot.currents is not None and snapshot.currents.meta.stale
-    assert snapshot.angles.meta.age_s == 1.0
-    assert snapshot.currents.meta.age_s == pytest.approx(0.8)
+    ages = store.data_ages(captured_at=2.0, monotonic_now=2.0)
+    assert ages[TelemetrySemantic.ANGLES].stale
+    assert ages[TelemetrySemantic.CURRENTS].stale
+    assert ages[TelemetrySemantic.ANGLES].age_s == 1.0
+    assert ages[TelemetrySemantic.CURRENTS].age_s == pytest.approx(0.8)
     assert snapshot.angles.meta.sequence == snapshot.currents.meta.sequence == 1
 
 
@@ -505,7 +514,8 @@ def test_command_cache_origin_is_not_presented_as_device_measurement() -> None:
         collected_monotonic=1.0,
     )
 
-    assert isinstance(configured, ConfiguredSpeedSample)
+    assert isinstance(configured, _RawVectorSample)
+    assert configured.sample_name == "ConfiguredSpeedSample"
     assert configured.meta.origin is DataOrigin.COMMAND_CACHE
     snapshot = store.view(captured_at=1.0, monotonic_now=1.0)
     assert snapshot.configured_speeds is not None
@@ -520,7 +530,6 @@ def test_complete_tactile_transaction_is_published_atomically() -> None:
             rows=12,
             columns=6,
             raw=tuple(tuple(index for _ in range(6)) for _ in range(12)),
-            online=True,
         )
         for index, name in enumerate(("thumb", "index", "middle", "ring", "pinky"))
     )
@@ -570,9 +579,9 @@ def test_identity_is_sequenced_and_generation_loss_invalidates_every_sample() ->
     store.invalidate(generation=1, captured_at=2.0)
     snapshot = store.view(captured_at=2.0, monotonic_now=2.0)
 
-    assert snapshot.device_info is not None and not snapshot.device_info.meta.valid
-    assert snapshot.angles is not None and not snapshot.angles.meta.valid
-    assert all(joint.angle_raw is None for joint in snapshot.joints)
+    assert snapshot.device_info is None
+    assert snapshot.angles is None
+    assert all(joint.angle_raw is None for joint in projected_joints(snapshot, store))
     with pytest.raises(ProtocolError, match="stale"):
         store.publish(
             SamplePayload(semantic=TelemetrySemantic.ANGLES, raw=(2,) * 6),
@@ -617,8 +626,8 @@ def test_identical_angles_reuse_views_but_publish_each_real_reply():
         collected_monotonic=2.0,
     )
     assert second is not first
-    assert second.percent is first.percent
-    assert second.physical_rad is first.physical_rad
+    assert second.raw is first.raw
+    assert not hasattr(second, "percent") and not hasattr(second, "physical_rad")
     assert second.meta.sequence == first.meta.sequence + 1
     assert second.meta.collected_at == 102.0
     assert second.meta.origin is DataOrigin.DEVICE_COMMAND_FEEDBACK
@@ -630,7 +639,7 @@ def test_identical_angles_reuse_views_but_publish_each_real_reply():
         collected_monotonic=3.0,
     )
     assert changed.raw == (101,) * 20
-    assert changed.percent != first.percent
+    assert not hasattr(changed, "percent")
 
 
 @pytest.mark.parametrize("raw", [(100.0,) * 20, (-0.0,) * 20])
@@ -662,3 +671,27 @@ def test_angle_reuse_does_not_keep_a_previous_range_flag():
     )
     assert not first.meta.within_declared_range
     assert second.meta.within_declared_range
+
+
+@pytest.mark.parametrize("wake_on_command_feedback", [False, True])
+def test_reset_invalid_is_a_monotonic_visible_change(wake_on_command_feedback):
+    store, capabilities = make_store()
+    for index in range(3):
+        store.publish(
+            SamplePayload(TelemetrySemantic.ANGLES, raw=(index,) * 6),
+            generation=1,
+            collected_at=100 + index,
+            collected_monotonic=10 + index,
+        )
+    previous = store.view(captured_at=104, monotonic_now=14)
+    store.reset_invalid(capabilities, generation=1, captured_at=105)
+    changed = store.wait_for_change(
+        connection_generation=1,
+        snapshot_sequence=previous.snapshot_sequence,
+        timeout_s=0.01,
+        wake_on_command_feedback=wake_on_command_feedback,
+    )
+    assert changed is not None
+    assert changed.snapshot_sequence > previous.snapshot_sequence
+    assert changed.connection_generation == previous.connection_generation
+    assert changed.angles is None

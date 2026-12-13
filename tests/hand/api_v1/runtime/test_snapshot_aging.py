@@ -1,211 +1,102 @@
-"""Fast immutable aging matches validated construction for every sample type."""
+"""Freshness has one owner; immutable business samples are never aged copies."""
 
-from dataclasses import FrozenInstanceError, dataclass, fields, replace
+from dataclasses import FrozenInstanceError, fields, replace
 
 import pytest
 
-from linkerbot_hand.api.device_info import DeviceInfo
-from linkerbot_hand.api.enums import DataOrigin, HandSide
+from linkerbot_hand.api import readings, stall
+from linkerbot_hand.api._initial_state import make_initial_snapshot
+from linkerbot_hand.api._projections import project_snapshot
+from linkerbot_hand.api.enums import DataOrigin
 from linkerbot_hand.api.errors import ValidationError
-from linkerbot_hand.api.readings import (
-    AngleSample,
-    ForceFieldSample,
-    ForceSample,
-    SampleMeta,
-    TactileMatrix,
-)
+from linkerbot_hand.api.readings import AngleSample, SampleMeta
+from linkerbot_hand.api.time import SampleTimestamp
 from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.capabilities.types import TelemetrySemantic
-from linkerbot_hand.runtime._snapshot_samples import (
-    _VECTOR_TYPES,
-    age_device_info,
-    age_sample,
-)
+from linkerbot_hand.protocols.base import SamplePayload
+from linkerbot_hand.runtime._snapshot_samples import _VECTOR_NAMES
+from linkerbot_hand.runtime.snapshot_store import SnapshotStore
 
 
-def valid_meta():
-    return SampleMeta(
-        sequence=2,
-        collected_at=100,
-        age_s=0,
-        valid=True,
-        stale=False,
-        connection_generation=3,
-        origin=DataOrigin.DEVICE_RESPONSE,
-        within_declared_range=False,
-    )
-
-
-def samples():
-    meta = valid_meta()
-    result = [
-        (semantic, cls(raw=(1, 2), meta=meta))
-        for semantic, cls in _VECTOR_TYPES.items()
-    ]
-    result.extend(
-        [
-            (
-                TelemetrySemantic.ANGLES,
-                AngleSample(
-                    raw=(10, 20),
-                    percent=(1.0, None),
-                    physical_rad=(None, 0.2),
-                    meta=meta,
-                ),
-            ),
-            (TelemetrySemantic.FORCE, ForceSample(raw=(1, 2), tactile=(), meta=meta)),
-            (
-                TelemetrySemantic.FORCE,
-                ForceSample(
-                    raw=(),
-                    meta=meta,
-                    tactile=(
-                        TactileMatrix(
-                            name="finger", rows=2, columns=2, raw=((1, 2), (3, 4))
-                        ),
-                    ),
-                ),
-            ),
-        ]
-    )
-    return result
-
-
-@pytest.mark.parametrize("semantic,sample", samples())
-@pytest.mark.parametrize("collected", [10.0, None])
-def test_all_builtin_samples_match_replace_and_share_only_immutable_data(
-    semantic, sample, collected
+@pytest.mark.parametrize("semantic,name", _VECTOR_NAMES.items())
+@pytest.mark.parametrize("age", [0, 10])
+def test_all_vector_semantics_keep_their_public_class_and_share_raw(
+    semantic, name, age
 ):
-    caps = get_declared_capabilities("l6", side="left")
-    aged = age_sample(
-        semantic,
-        sample,
-        monotonic_now=20,
-        collected_monotonic=collected,
-        capabilities=caps,
-        generation=3,
+    # L6 covers most vectors; L20Lite adds acceleration and stall settings.
+    profiles = tuple(
+        get_declared_capabilities(model, side=None if model == "l30" else "left")
+        for model in ("l6", "l20lite", "l30", "l20", "o30")
     )
-    meta = (
-        replace(sample.meta, age_s=10, stale=True)
-        if collected is not None
-        else SampleMeta.unavailable(connection_generation=3)
+    caps = next(
+        (caps for caps in profiles if caps.telemetry_channel(semantic) is not None),
+        None,
     )
-    assert aged == replace(sample, meta=meta)
-    assert aged is not sample and type(aged) is type(sample)
-    for field in fields(sample):
-        if field.name != "meta":
-            if (
-                isinstance(sample, ForceSample)
-                and field.name == "fields"
-                and not meta.valid
-            ):
-                # Invalidation rebuilds child metadata; empty tuple identity is
-                # an implementation detail that differs between Python versions.
-                assert aged.fields == sample.fields
-                continue
-            assert getattr(aged, field.name) is getattr(sample, field.name)
-    assert sample.meta.age_s == 0 and sample.meta.valid
-    with pytest.raises(FrozenInstanceError):
-        aged.meta = sample.meta
-
-
-def test_force_sample_invalidation_rebuilds_child_meta_and_shares_raw_data():
-    original_meta = valid_meta()
-    original_field = ForceFieldSample(
-        name="fn",
-        sensor_names=("finger",),
-        raw=((1, 2),),
-        units=(None,),
-        encodings=(None,),
-        valid_values=((True, True),),
-        meta=original_meta,
-    )
-    sample = ForceSample(
-        raw=(1, 2), tactile=(), meta=original_meta, fields=(original_field,)
-    )
-    aged = age_sample(
-        TelemetrySemantic.FORCE,
-        sample,
-        monotonic_now=20,
-        collected_monotonic=None,
-        capabilities=get_declared_capabilities("l6", side="left"),
-        generation=3,
-    )
-    unavailable = SampleMeta.unavailable(connection_generation=3)
-    assert aged.meta == unavailable
-    assert len(aged.fields) == 1
-    assert aged.fields[0] == replace(original_field, meta=unavailable)
-    assert aged.fields[0] is not original_field
-    assert aged.raw is sample.raw and aged.tactile is sample.tactile
-    for field in fields(original_field):
-        if field.name != "meta":
-            assert getattr(aged.fields[0], field.name) is getattr(
-                original_field, field.name
-            )
-    assert sample.meta is original_meta and original_field.meta is original_meta
-    assert sample.meta.valid and original_field.meta.valid
-    assert sample.status("fn") == "available"
-    assert aged.status("fn") == "invalidated"
-
-
-def test_device_info_preserves_all_optional_identity_fields():
-    original = DeviceInfo(
-        model="l6",
-        serial_number="SN",
-        pcb_version=None,
-        firmware_version=None,
-        mechanical_version=None,
-        product_code="P",
-        sensor_variant=None,
-        side=HandSide.LEFT,
-        raw_identity=b"id",
-        meta=valid_meta(),
-        protocol_name="test",
-        microcontroller_uid="uid",
-        build_time="today",
-    )
-    for collected in (None, 10):
-        aged = age_device_info(
-            original, monotonic_now=20, collected_monotonic=collected, generation=3
+    if caps is None:
+        # Some public vector types are reserved for profiles not enabled by default.
+        # Exercise their cache representation with an explicit synthetic declaration.
+        base = profiles[0]
+        channel = replace(
+            base.telemetry_channel(TelemetrySemantic.ANGLES), semantic=semantic
         )
-        meta = (
-            SampleMeta.unavailable(connection_generation=3)
-            if collected is None
-            else replace(original.meta, age_s=10, stale=False)
-        )
-        assert aged == replace(original, meta=meta)
-
-
-def test_custom_sample_subclass_still_runs_its_validator_on_aging():
-    calls = []
-
-    @dataclass(frozen=True)
-    class CustomAngle(AngleSample):
-        def __post_init__(self):
-            super().__post_init__()
-            calls.append(self.meta.age_s)
-
-    sample = CustomAngle(
-        raw=(1,), percent=(1.0,), physical_rad=(None,), meta=valid_meta()
-    )
-    aged = age_sample(
-        TelemetrySemantic.ANGLES,
-        sample,
-        monotonic_now=11,
+        caps = replace(base, telemetry=(*base.telemetry, channel))
+    store = SnapshotStore(caps, make_initial_snapshot(caps))
+    telemetry = caps.telemetry_channel(semantic)
+    raw = (1,) * telemetry.shape[0]
+    sample = store.publish(
+        SamplePayload(semantic, raw=raw),
+        generation=0,
+        collected_at=100,
         collected_monotonic=10,
-        capabilities=get_declared_capabilities("l6", side="left"),
-        generation=3,
     )
-    assert type(aged) is CustomAngle and calls == [0, 1]
+    snapshot = store.view(captured_at=100, monotonic_now=10)
+    first = project_snapshot(snapshot, caps)
+    later = project_snapshot(
+        store.view(captured_at=100 + age, monotonic_now=10 + age), caps, previous=first
+    )
+    attribute = (
+        "fault_statuses" if semantic is TelemetrySemantic.FAULTS else semantic.value
+    )
+    value = getattr(first, attribute)
+    expected = getattr(readings, name, None) or getattr(stall, name)
+    assert type(value) is expected
+    assert getattr(later, attribute) is value
+    assert sample.meta.origin is DataOrigin.DEVICE_RESPONSE
+    if semantic is not TelemetrySemantic.FAULTS:
+        assert value.raw is raw
+    health = store.data_ages(captured_at=100 + age, monotonic_now=10 + age)[semantic]
+    assert health.valid and health.age_s == age and health.sequence == 1
+    assert health.stale == (age > telemetry.stale_after_s)
+    assert {field.name for field in fields(value.meta)} == {"sequence", "collected_at"}
+    assert not hasattr(sample.meta, "age_s") and not hasattr(sample.meta, "stale")
+    with pytest.raises(FrozenInstanceError):
+        value.meta = None
+
+
+def test_unavailable_channels_are_none_and_have_unavailable_health():
+    caps = get_declared_capabilities("l6", side="left")
+    store = SnapshotStore(caps, make_initial_snapshot(caps))
+    assert not project_snapshot(
+        store.view(captured_at=100, monotonic_now=10), caps
+    ).to_dict()
+    ages = store.data_ages(captured_at=100, monotonic_now=10)
+    for telemetry in caps.telemetry:
+        age = ages[telemetry.semantic]
+        assert not age.valid and age.stale and age.age_s is None and age.sequence == 0
 
 
 def test_public_constructors_and_replace_still_reject_invalid_data():
-    sample = AngleSample(
-        raw=(1,), percent=(1.0,), physical_rad=(None,), meta=valid_meta()
-    )
+    meta = SampleMeta(1, SampleTimestamp(100, 123))
+    sample = AngleSample(raw=(1,), percent=(1.0,), meta=meta)
     with pytest.raises(ValidationError):
         replace(sample, raw=(float("nan"),))
     with pytest.raises(ValidationError):
-        AngleSample(raw=(1,), percent=(), physical_rad=(), meta=valid_meta())
+        replace(sample, percent=(1.0, 2.0))
     with pytest.raises(ValidationError):
-        replace(sample.meta, age_s=-1)
+        replace(meta, sequence=0)
+
+
+@pytest.mark.parametrize("raw", [(True,), (float("nan"),), (float("inf"),)])
+def test_untrusted_protocol_payloads_still_validate_numeric_data(raw):
+    with pytest.raises(ValidationError):
+        SamplePayload(TelemetrySemantic.ANGLES, raw=raw)

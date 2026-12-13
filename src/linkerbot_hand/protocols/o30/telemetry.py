@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ...api._readings import JointFaultStatus
 from ...api.enums import DataOrigin
 from ...api.errors import UnsupportedOperationError
-from ...api.readings import JointFaultStatus
 from ...capabilities.types import DeviceCapabilities, TelemetrySemantic
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from ..hop.response import serialize_classic_read
@@ -118,12 +118,7 @@ def read_transaction(
                     if profile.decode_statuses is None
                     else profile.decode_statuses(raw)
                 ),
-                within_declared_range=_within_declared_range(
-                    raw,
-                    semantic,
-                    capabilities,
-                ),
-            ),
+            )._with_checked_range(capabilities),
         )
 
     transaction = ProtocolTransaction(
@@ -146,24 +141,6 @@ def read_transaction(
         late_response_guard_s=0.01,
     )
     return serialize_classic_read(transaction, addressing)
-
-
-def _within_declared_range(
-    raw: tuple[int, ...],
-    semantic: TelemetrySemantic,
-    capabilities: DeviceCapabilities,
-) -> bool:
-    if semantic is TelemetrySemantic.ANGLES:
-        return all(
-            joint.raw_angle_range.contains(value)
-            for joint, value in zip(capabilities.joints, raw, strict=True)
-        )
-    telemetry = capabilities.telemetry_channel(semantic)
-    return (
-        telemetry is None
-        or telemetry.raw_range is None
-        or all(telemetry.raw_range.contains(value) for value in raw)
-    )
 
 
 __all__ = ["read_transaction"]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ...api.readings import RawNumber
+from ...api._readings import RawNumber
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,

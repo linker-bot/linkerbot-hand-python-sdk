@@ -50,6 +50,8 @@ WRITE_BACK = (
 
 
 def encode(value):
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
     if isinstance(value, Enum):
         return value.value
     if is_dataclass(value) and not isinstance(value, type):
@@ -202,7 +204,7 @@ def exercise(hand, args, report, *, target_reader=None):
     for name in READS:
         sample = getattr(hand, "get_" + name)(timeout=3)
         report["reads"][name] = encode(sample)
-        print(f"{name}: {sample.raw}")
+        print(f"{name}: {sample.fault_statuses if name == 'faults' else sample.raw}")
     try:
         report["force"] = encode(hand.get_force("fn", timeout=5))
         print("force: received (see report for supported fields and validity)")
@@ -238,7 +240,7 @@ def exercise(hand, args, report, *, target_reader=None):
     try:
         while time.monotonic() - start < args.duration:
             sample = hand.get_snapshot().angles
-            if sample.meta.valid and sample.meta.sequence > start_sequence:
+            if sample is not None and sample.meta.sequence > start_sequence:
                 sequences.add(sample.meta.sequence)
             time.sleep(0.002)
     finally:

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from ...api._readings import RawNumber
 from ...api.errors import DeviceFaultError, ProtocolError
-from ...api.readings import RawNumber
 
 JOINT_COUNT = 17
 PARENT_CONTROL = 0x1

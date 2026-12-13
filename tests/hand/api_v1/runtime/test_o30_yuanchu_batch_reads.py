@@ -117,7 +117,7 @@ def test_selector_failure_never_sends_data_or_publishes_partial_sample(mode):
         reads = [m for m in script.sent_messages if m.data[0] == 0x32]
         assert len(reads) == 4
         script.enabled = False
-        assert hand.get_angles(timeout=2).meta.valid
+        assert hand.get_angles(timeout=2) is not None
         assert hand.get_force(timeout=2).meta.sequence == good.meta.sequence + 1
 
 
@@ -200,3 +200,31 @@ def test_angle_reservations_are_bounded_per_complete_tactile_read(monkeypatch):
             sample = hand.get_force(timeout=2)
             assert len(reservations) == 2
             assert all(len(sensor.raw_data) == 241 for sensor in sample.sensors)
+
+
+def test_ack_handoffs_share_the_complete_tactile_reads_reservation_budget(monkeypatch):
+    with closing(make_hand(YuanChuScript()).open()) as hand:
+        hand.get_force(timeout=2)
+        actor = hand._runtime._actor
+        permitted = []
+        query_considerations = []
+
+        def dispatch(_runner, *, allow_handoff, **kwargs):
+            permitted.append(allow_handoff)
+            return allow_handoff  # Model one reservation used by an ACK handoff.
+
+        def query_reservation(*args, **kwargs):
+            query_considerations.append(True)
+            return False
+
+        monkeypatch.setattr(actor, "_dispatch_interstage_angle_work", dispatch)
+        # The query reservation can still be considered after the first handoff.
+        # It must not be considered after the shared second reservation is spent.
+        monkeypatch.setattr(actor, "_wait_for_interstage_angle_poll", query_reservation)
+        for _ in range(2):
+            permitted.clear()
+            query_considerations.clear()
+            assert len(hand.get_force(timeout=2).sensors) == 5
+            assert permitted[:2] == [True, True]
+            assert permitted[2:] and not any(permitted[2:])
+            assert len(query_considerations) == 1

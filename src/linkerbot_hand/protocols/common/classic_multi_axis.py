@@ -6,19 +6,18 @@ from collections.abc import Callable, Mapping
 
 from linkerbot_transport import CANRouteKey
 
-from ...api.enums import DataOrigin
-from ...api.errors import ProtocolError, UnsupportedOperationError
-from ...api.readings import (
+from ...api._readings import (
     JointFaultStatus,
     L20FaultStatus,
     L20LiteFaultStatus,
     RawNumber,
 )
+from ...api.enums import DataOrigin
+from ...api.errors import ProtocolError, UnsupportedOperationError
 from ...capabilities.types import (
     CommandCapability,
     CommandSemantic,
     DeviceCapabilities,
-    NumericRange,
     TelemetrySemantic,
 )
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
@@ -133,13 +132,7 @@ class ClassicMultiAxisBackend:
                         semantic=TelemetrySemantic.ANGLES,
                         raw=echoed,
                         origin=DataOrigin.DEVICE_COMMAND_FEEDBACK,
-                        within_declared_range=_within_declared_range(
-                            echoed,
-                            TelemetrySemantic.ANGLES,
-                            telemetry.raw_range,
-                            capabilities,
-                        ),
-                    ),
+                    )._with_checked_range(capabilities),
                 )
 
             response_consumer = consume
@@ -197,10 +190,7 @@ class ClassicMultiAxisBackend:
                         and self._decode_fault_statuses is not None
                         else ()
                     ),
-                    within_declared_range=_within_declared_range(
-                        raw, semantic, telemetry.raw_range, capabilities
-                    ),
-                ),
+                )._with_checked_range(capabilities),
             )
 
         return ProtocolTransaction(
@@ -278,22 +268,6 @@ def _validated_u8(
     ):
         raise ProtocolError(f"{label} values are outside the declared u8 ranges")
     return raw
-
-
-def _within_declared_range(
-    raw: tuple[int, ...],
-    semantic: TelemetrySemantic,
-    raw_range: NumericRange | None,
-    capabilities: DeviceCapabilities,
-) -> bool:
-    if raw_range is not None:
-        return all(raw_range.contains(value) for value in raw)
-    if semantic is TelemetrySemantic.ANGLES:
-        return len(raw) == len(capabilities.joints) and all(
-            joint.raw_angle_range.contains(value)
-            for joint, value in zip(capabilities.joints, raw, strict=True)
-        )
-    return True
 
 
 def _batch_duration(frame_count: int, interval_s: float) -> float:

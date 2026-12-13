@@ -20,10 +20,11 @@ from linkerbot_hand import (
     TelemetrySemantic,
     UnsupportedOperationError,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.l20lite.transactions import L20LiteProtocolBackend
 from linkerbot_hand.runtime._transaction_runner import TransactionRunner
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ScriptedClassicCANTransport, make_script, wait_until
 
@@ -55,8 +56,8 @@ def test_echo_and_measurement_have_separate_values_sources_and_queries(
     with closing(hand.open()):
         get_cache = getattr(hand, "get_" + cached)
         get_measured = getattr(hand, "get_" + measured)
-        command = hand.get_capabilities().command(CommandSemantic(setting))
-        channel = hand.get_capabilities().telemetry_channel(TelemetrySemantic(cached))
+        command = hand._get_profile().command(CommandSemantic(setting))
+        channel = hand._get_profile().telemetry_channel(TelemetrySemantic(cached))
         assert command.ack_support is AckSupport.SUPPORTED
         assert not command.returns_current_state
         assert channel.read_mode is ReadMode.COMMAND_RESPONSE
@@ -78,14 +79,14 @@ def test_echo_and_measurement_have_separate_values_sources_and_queries(
         before = len(script.sent_payloads)
         feedback = get_cache(timeout=1)
         assert feedback.raw == reported
-        assert feedback.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
-        assert feedback.meta.valid
+        assert native_sample(feedback).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert feedback is not None
         assert len(script.sent_payloads) == before
         assert script.settings[opcodes[0]] == (200,) * 5
 
         actual = get_measured(timeout=1)
         assert actual.raw == (3,) * 10
-        assert actual.meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert native_sample(actual).meta.origin is DataOrigin.DEVICE_RESPONSE
         assert script.sent_payloads[before:] == [bytes((opcode,)) for opcode in opcodes]
         hand.recover(timeout=1)
         with pytest.raises(UnsupportedOperationError):
@@ -109,7 +110,7 @@ def test_delayed_echoes_complete_write_before_the_live_query(
         assert getattr(hand, "get_" + cached)(timeout=1).raw == (190,) * 10
         measured_sample = getattr(hand, "get_" + measured)(timeout=1)
         assert measured_sample.raw == (3,) * 10
-        assert measured_sample.meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert native_sample(measured_sample).meta.origin is DataOrigin.DEVICE_RESPONSE
 
 
 @pytest.mark.parametrize("setting,cached,measured,attribute,opcodes", CASES)
@@ -192,7 +193,7 @@ def test_failed_setting_quarantines_late_groups_before_same_opcode_read(
                 transport.emit(script.frame(bytes((opcode,)) + bytes((201,)) * 5))
             actual = future.result(timeout=1)
         assert actual.raw == (3,) * 10
-        assert actual.meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert native_sample(actual).meta.origin is DataOrigin.DEVICE_RESPONSE
         assert hand.get_health().connected
 
 
@@ -208,7 +209,7 @@ def test_missing_first_echo_leaves_configuration_unavailable(
         )
         with pytest.raises(UnsupportedOperationError):
             getattr(hand, "get_" + cached)(timeout=1)
-        assert not getattr(hand.get_snapshot(), cached).meta.valid
+        assert getattr(hand.get_snapshot(), cached) is None
         assert getattr(hand, "get_" + measured)(timeout=1).raw == (3,) * 10
 
 

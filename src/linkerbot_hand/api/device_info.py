@@ -1,61 +1,56 @@
-"""Immutable device identity and version samples."""
+"""Readable device identity; original wire evidence stays private."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
+from ._device_info import VersionRaw
+from ._sample_view import SampleView
 from .enums import HandSide
 from .errors import ValidationError
 from .readings import SampleMeta
 
-VersionRaw = bytes | str | tuple[int, ...]
-
 
 @dataclass(frozen=True, slots=True)
-class VersionField:
-    """One version field preserving both wire data and readable text."""
+class VersionField(SampleView):
+    """The readable version; native components are an explicit diagnostic view."""
 
-    raw: VersionRaw
     text: str
-    major: int | None = None
-    minor: int | None = None
-    patch: int | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.raw, (bytes, str, tuple)):
-            raise ValidationError("version raw has an unsupported type")
-        if isinstance(self.raw, tuple) and any(
-            type(value) is not int or not 0 <= value <= 255 for value in self.raw
-        ):
-            raise ValidationError("version raw tuple must contain bytes")
         if not isinstance(self.text, str) or not self.text:
             raise ValidationError("version text must be a non-empty str")
-        parts = (self.major, self.minor, self.patch)
-        if any(
-            value is not None and (type(value) is not int or value < 0)
-            for value in parts
-        ):
-            raise ValidationError("semantic version parts must be non-negative ints")
-        if self.minor is not None and self.major is None:
-            raise ValidationError("minor version requires major")
-        if self.patch is not None and self.minor is None:
-            raise ValidationError("patch version requires minor")
+
+    @property
+    def raw(self) -> VersionRaw | None:
+        return self._native("raw")
+
+    @property
+    def major(self) -> int | None:
+        return self._native("major")
+
+    @property
+    def minor(self) -> int | None:
+        return self._native("minor")
+
+    @property
+    def patch(self) -> int | None:
+        return self._native("patch")
 
 
 @dataclass(frozen=True, slots=True)
-class DeviceInfo:
-    """Verified device identity; unsupported protocol fields remain ``None``."""
+class DeviceInfo(SampleView):
+    """Low-frequency identity without repeated raw identity representations."""
 
     model: str
-    serial_number: str | None
-    pcb_version: VersionField | None
-    firmware_version: VersionField | None
-    mechanical_version: VersionField | None
-    product_code: str | None
-    sensor_variant: str | None
     side: HandSide
-    raw_identity: bytes | tuple[int, ...] | None
     meta: SampleMeta
+    serial_number: str | None = None
+    pcb_version: VersionField | None = None
+    firmware_version: VersionField | None = None
+    mechanical_version: VersionField | None = None
+    product_code: str | None = None
+    sensor_variant: str | None = None
     adapter_board_version: VersionField | None = None
     control_board_version: VersionField | None = None
     bootloader_version: VersionField | None = None
@@ -70,53 +65,28 @@ class DeviceInfo:
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model:
             raise ValidationError("device model must be a non-empty str")
-        for name in (
-            "serial_number",
-            "product_code",
-            "sensor_variant",
-        ):
-            value = getattr(self, name)
-            if value is not None and (not isinstance(value, str) or not value):
-                raise ValidationError(f"{name} must be a non-empty str or None")
-        for name in (
-            "pcb_version",
-            "firmware_version",
-            "mechanical_version",
-            "adapter_board_version",
-            "control_board_version",
-            "bootloader_version",
-        ):
-            value = getattr(self, name)
-            if value is not None and not isinstance(value, VersionField):
-                raise ValidationError(f"{name} must be VersionField or None")
-        for name in (
-            "build_time",
-            "supported_interfaces",
-            "protocol_name",
-            "protocol_version",
-            "power_supply_range",
-            "microcontroller_uid",
-        ):
-            value = getattr(self, name)
-            if value is not None and (not isinstance(value, str) or not value):
-                raise ValidationError(f"{name} must be a non-empty str or None")
         if not isinstance(self.side, HandSide):
             raise ValidationError("side must be HandSide")
+        if not isinstance(self.meta, SampleMeta):
+            raise ValidationError("meta must be SampleMeta")
         if self.reported_side is not None and not isinstance(
             self.reported_side, HandSide
         ):
             raise ValidationError("reported_side must be HandSide or None")
-        if isinstance(self.raw_identity, tuple) and any(
-            type(value) is not int or not 0 <= value <= 255
-            for value in self.raw_identity
-        ):
-            raise ValidationError("raw_identity tuple must contain bytes")
-        if self.raw_identity is not None and not isinstance(
-            self.raw_identity, (bytes, tuple)
-        ):
-            raise ValidationError("raw_identity must be bytes, tuple, or None")
-        if not isinstance(self.meta, SampleMeta):
-            raise ValidationError("meta must be SampleMeta")
+        for field in fields(self):
+            name, value = field.name, getattr(self, field.name)
+            if value is None or name in {"model", "side", "meta", "reported_side"}:
+                continue
+            if name.endswith("_version") and name != "protocol_version":
+                if not isinstance(value, VersionField):
+                    raise ValidationError(f"{name} must be VersionField or None")
+            elif not isinstance(value, str) or not value:
+                raise ValidationError(f"{name} must be a non-empty str or None")
+
+    @property
+    def raw_identity(self) -> bytes | tuple[int, ...] | None:
+        """Explicit verification evidence, excluded from default serialization."""
+        return self._native("raw_identity")
 
 
 __all__ = ["DeviceInfo", "VersionField", "VersionRaw"]

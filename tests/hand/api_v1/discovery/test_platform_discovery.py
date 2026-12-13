@@ -33,6 +33,15 @@ from .test_discovery import _FAST, _empty_transport, _fd_channel, _Source
 from .test_platform_sources import enumerators  # noqa: F401 - shared pytest fixture
 
 
+class CollectionClock:
+    from linkerbot_hand.runtime._clock import SystemClock
+
+    monotonic = staticmethod(SystemClock.monotonic)
+    wait = staticmethod(SystemClock.wait)
+    time_ns = staticmethod(lambda: 1_234_567_890)
+    time = staticmethod(lambda: 1.23456789)
+
+
 class PeerDispatcher(FakeDispatcher):
     def __init__(self, on_error, script):
         super().__init__(on_error)
@@ -83,11 +92,13 @@ def test_all_classic_models_discover_and_reconstruct_through_pcan(monkeypatch, m
     assert candidate.transport.connection_key.interface_type == "pcan"
     assert all(d.stop_count == 1 for d in dispatchers)
     count = len(dispatchers)
-    hand = candidate.create_hand_device()
+    hand = candidate.create_hand_device(clock=CollectionClock())
     assert len(dispatchers) == count
     hand.open()
     try:
         assert len(dispatchers) == count + 1
+        stamp = hand.get_angles(timeout=1).meta.collected_at
+        assert (stamp.sec, stamp.nanosec) == (1, 234_567_890)
     finally:
         hand.close()
 
@@ -114,11 +125,13 @@ def test_all_fd_models_discover_and_reconstruct_through_usb_sources(
     key = candidate.transport.connection_key
     assert candidate.transport.create_transport().pool_key == key
     count = len(dispatchers)
-    hand = candidate.create_hand_device()
+    hand = candidate.create_hand_device(clock=CollectionClock())
     assert len(dispatchers) == count
     hand.open()
     try:
         assert len(dispatchers) == count + 1
+        stamp = hand.get_angles(timeout=1).meta.collected_at
+        assert (stamp.sec, stamp.nanosec) == (1, 234_567_890)
     finally:
         hand.close()
 
@@ -206,7 +219,7 @@ def test_socketcan_identity_discovery_without_minicanfd_library(monkeypatch, sel
     candidate = report.require_one()
     assert candidate.model == "O6" and candidate.side is HandSide.RIGHT
     assert candidate.channel.name == "can0"
-    assert candidate.capabilities.identity.firmware == "3.1.2"
+    assert candidate.device_info.firmware_version.text == "3.1.2"
     assert all(
         transport.get_health().state is TransportState.CLOSED
         for transport in transports
@@ -259,7 +272,7 @@ def test_down_socketcan_link_keeps_active_hand_discovery_and_reads(
     assert report.failures[0].native_channel == "can1"
     assert all(t.get_health().state is TransportState.CLOSED for t in transports)
 
-    hand = candidate.create_hand_device()
+    hand = candidate.create_hand_device(clock=CollectionClock())
     try:
         hand.open()
         assert hand.get_angles(timeout=1).raw == (10, 20, 30, 40, 50, 60)

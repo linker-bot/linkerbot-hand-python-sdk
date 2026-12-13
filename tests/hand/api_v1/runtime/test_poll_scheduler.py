@@ -33,6 +33,87 @@ def data_ages_for_l6() -> dict[TelemetrySemantic, DataAge]:
     }
 
 
+def test_repeated_failures_pause_only_one_channel_and_keep_intent_and_counters():
+    scheduler = PollScheduler(get_declared_capabilities("l6", side="left"))
+    plan = PollingPlan(angles_hz=50, temperature_hz=10)
+    scheduler.replace(plan, now=0)
+    for index in range(3):
+        assert scheduler.mark_timeout(
+            TelemetrySemantic.TEMPERATURES, pause_after_failures=True
+        ) is (index == 2)
+    metrics = {
+        m.channel: m for m in scheduler.metrics(now=1, data_ages=data_ages_for_l6())
+    }
+    assert metrics["temperatures"].paused
+    assert metrics["temperatures"].requested_hz == 10
+    assert metrics["temperatures"].timeouts == 3
+    assert scheduler.active
+    assert not scheduler.begin_poll(TelemetrySemantic.TEMPERATURES)
+    assert not scheduler.is_due(TelemetrySemantic.TEMPERATURES, now=100)
+    assert scheduler.take_due_channel(TelemetrySemantic.TEMPERATURES, now=100) is None
+    assert scheduler.take_due(now=100) is TelemetrySemantic.ANGLES
+    assert scheduler.replace(plan, now=100)
+    assert scheduler.take_due_channel(TelemetrySemantic.TEMPERATURES, now=100) is None
+    assert scheduler.is_due(TelemetrySemantic.TEMPERATURES, now=100.1)
+    metrics = {
+        m.channel: m for m in scheduler.metrics(now=100, data_ages=data_ages_for_l6())
+    }
+    assert not metrics["temperatures"].paused and metrics["temperatures"].timeouts == 3
+    assert metrics["angles"].missed_deadlines > 0
+    assert not scheduler.replace(plan, now=100)
+
+
+def test_active_success_resumes_paused_channel_without_backlog_and_stop_wins():
+    scheduler = PollScheduler(get_declared_capabilities("l6", side="left"))
+    scheduler.replace(PollingPlan(angles_hz=10), now=0)
+    for _ in range(3):
+        scheduler.mark_timeout(TelemetrySemantic.ANGLES, pause_after_failures=True)
+    assert not scheduler.active and scheduler.next_deadline() is None
+    assert scheduler.angle_poll_delay_before_stage(now=10, duration_s=1) is None
+    scheduler.mark_completed(TelemetrySemantic.ANGLES, now=10, requested_by_poll=False)
+    assert scheduler.active and scheduler.next_deadline() == 10.1
+    assert not scheduler.mark_timeout(
+        TelemetrySemantic.ANGLES, pause_after_failures=True
+    )
+    scheduler.stop()
+    scheduler.mark_completed(TelemetrySemantic.ANGLES, now=11, requested_by_poll=False)
+    assert not scheduler.active and scheduler.plan is None
+
+
+def test_success_breaks_consecutive_failures_and_manual_failures_do_not_pause():
+    scheduler = PollScheduler(get_declared_capabilities("l6", side="left"))
+    scheduler.replace(PollingPlan(angles_hz=10), now=0)
+    for _ in range(4):
+        scheduler.mark_timeout(TelemetrySemantic.ANGLES)
+    for _ in range(2):
+        scheduler.mark_timeout(TelemetrySemantic.ANGLES, pause_after_failures=True)
+    scheduler.mark_completed(TelemetrySemantic.ANGLES, now=1, requested_by_poll=True)
+    for _ in range(2):
+        assert not scheduler.mark_timeout(
+            TelemetrySemantic.ANGLES, pause_after_failures=True
+        )
+    assert scheduler.active
+
+
+def test_explicit_firmware_rejection_is_distinct_from_a_paused_poll():
+    caps = get_declared_capabilities("l6", side="left")
+    scheduler = PollScheduler(caps)
+    scheduler.replace(PollingPlan(angles_hz=10), now=0)
+    for _ in range(3):
+        scheduler.mark_timeout(TelemetrySemantic.ANGLES, pause_after_failures=True)
+    caps = replace(caps, firmware_unsupported_telemetry=(TelemetrySemantic.ANGLES,))
+    scheduler.disable_firmware_unsupported(TelemetrySemantic.ANGLES, caps)
+    assert not scheduler.mark_timeout(
+        TelemetrySemantic.ANGLES, pause_after_failures=True
+    )
+    metrics = next(
+        m
+        for m in scheduler.metrics(now=1, data_ages=data_ages_for_l6())
+        if m.channel == "angles"
+    )
+    assert metrics.requested_hz == 0 and not metrics.paused
+
+
 def test_disabled_channels_never_create_poll_work() -> None:
     scheduler = PollScheduler(get_declared_capabilities("l6", side="left"))
 
@@ -174,6 +255,8 @@ def test_stage_reservation_waits_until_due_and_does_not_chase_a_new_plan(change)
     actor._clock = SimpleNamespace(monotonic=lambda: now[0], wait=wait)
     actor._wake = Event()
     actor._polling = scheduler
+    actor._commands = SimpleNamespace(has_pending=lambda _: False)
+    actor._next_command_at = 0.0
     runner = SimpleNamespace(raise_if_interrupted=lambda: None)
     assert actor._wait_for_interstage_angle_poll(runner, stage_duration_s=0.0013) is (
         change is None
@@ -199,6 +282,8 @@ def test_close_interrupts_a_stage_reservation_before_it_can_dispatch():
     actor._clock = SimpleNamespace(monotonic=lambda: 0.0009, wait=wait)
     actor._wake = Event()
     actor._polling = scheduler
+    actor._commands = SimpleNamespace(has_pending=lambda _: False)
+    actor._next_command_at = 0.0
     with pytest.raises(ClosedError, match="test close"):
         actor._wait_for_interstage_angle_poll(
             SimpleNamespace(raise_if_interrupted=interrupted),
@@ -210,6 +295,7 @@ def test_close_interrupts_a_stage_reservation_before_it_can_dispatch():
 def test_interstage_targets_cannot_keep_outer_read_waiting(monkeypatch, ready):
     actor = object.__new__(DeviceActor)
     actor._commands = SimpleNamespace(has_pending=lambda family: True)
+    actor._next_command_at = 0.0
     dispatched = []
     outcomes = iter(ready)
 
@@ -236,6 +322,7 @@ def test_interstage_targets_cannot_keep_outer_read_waiting(monkeypatch, ready):
 def test_query_only_boundaries_keep_their_existing_allowance(monkeypatch):
     actor = object.__new__(DeviceActor)
     actor._commands = SimpleNamespace(has_pending=lambda family: False)
+    actor._next_command_at = 0.0
     dispatched = []
 
     def dispatch(_runner):
@@ -458,3 +545,139 @@ def test_stop_prevents_new_poll_claims_and_idle_tracks_started_work() -> None:
 
     scheduler.finish_poll()
     assert scheduler.wait_idle(clock=clock, timeout_s=0)
+
+
+def test_single_inflight_producer_gets_one_bounded_handoff_after_ack(monkeypatch):
+    actor = object.__new__(DeviceActor)
+    actor._commands = SimpleNamespace(has_pending=lambda _: True)
+    actor._polling = SimpleNamespace(angle_command_can_fulfill_feedback=True)
+    actor._next_command_at = 0.0
+    outcomes = iter((True, False, True))
+    dispatched = []
+    waits = []
+
+    def dispatch(_runner):
+        result = next(outcomes)
+        if result:
+            actor._next_command_at += 0.001
+            dispatched.append(True)
+        return result
+
+    def handoff(_runner, **kwargs):
+        waits.append(kwargs)
+        return True
+
+    monkeypatch.setattr(actor, "_dispatch_one_interstage_angle_transaction", dispatch)
+    monkeypatch.setattr(actor, "_raise_if_generation_ended", lambda: None)
+    monkeypatch.setattr(actor, "_wait_for_imminent_interstage_angle_command", handoff)
+    assert actor._dispatch_interstage_angle_work(None, next_stage_duration_s=0.001)
+    assert len(dispatched) == 2
+    assert waits == [{"next_stage_duration_s": 0.001, "handoff_s": 0.00015}]
+
+
+@pytest.mark.parametrize("mode", ["arrival", "timeout", "stop", "close"])
+def test_ack_handoff_has_one_fixed_deadline_and_is_interruptible(mode):
+    actor = object.__new__(DeviceActor)
+    now = [0.0]
+    pending = [False]
+    running = [True]
+    closed = [False]
+    waits = []
+    actor._commands = SimpleNamespace(has_pending=lambda _: pending[0])
+    actor._polling = SimpleNamespace()
+
+    class Polling:
+        @property
+        def angle_command_can_fulfill_feedback(self):
+            return running[0]
+
+    actor._polling = Polling()
+    actor._next_command_at = 0.0001
+    actor._wake = Event()
+
+    def wait(event, delay):
+        waits.append(delay)
+        # Model an unrelated wake-up; it must not extend the original horizon.
+        now[0] += min(0.00008, delay)
+        if mode == "arrival":
+            pending[0] = True
+        elif mode == "stop":
+            running[0] = False
+        elif mode == "close":
+            closed[0] = True
+        event.set()
+
+    def interrupted():
+        if closed[0]:
+            raise ClosedError("handoff interrupted")
+
+    actor._clock = SimpleNamespace(monotonic=lambda: now[0], wait=wait)
+    runner = SimpleNamespace(raise_if_interrupted=interrupted)
+    if mode == "close":
+        with pytest.raises(ClosedError, match="handoff interrupted"):
+            actor._wait_for_imminent_interstage_angle_command(
+                runner, next_stage_duration_s=0.001, handoff_s=0.00015
+            )
+    else:
+        assert actor._wait_for_imminent_interstage_angle_command(
+            runner, next_stage_duration_s=0.001, handoff_s=0.00015
+        ) is (mode == "arrival")
+        assert now[0] == pytest.approx(
+            {"arrival": 0.0001, "timeout": 0.00015, "stop": 0.00008}[mode]
+        )
+    assert len(waits) <= 2
+
+
+def test_ack_handoff_never_waits_past_a_shorter_tactile_stage():
+    actor = object.__new__(DeviceActor)
+    actor._commands = SimpleNamespace(has_pending=lambda _: False)
+    actor._polling = SimpleNamespace(angle_command_can_fulfill_feedback=True)
+    actor._wake = Event()
+    actor._next_command_at = 0.0
+    now = [0.0]
+    waits = []
+
+    def wait(event, delay):
+        waits.append(delay)
+        now[0] += delay
+
+    actor._clock = SimpleNamespace(monotonic=lambda: now[0], wait=wait)
+    assert not actor._wait_for_imminent_interstage_angle_command(
+        SimpleNamespace(raise_if_interrupted=lambda: None),
+        next_stage_duration_s=0.00005,
+        handoff_s=0.00015,
+    )
+    assert waits == pytest.approx([0.00005])
+
+
+@pytest.mark.parametrize(
+    "policy", [AngleFeedbackPolicy.ADAPTIVE, AngleFeedbackPolicy.QUERY_ONLY]
+)
+def test_fallback_reservation_wakes_for_new_command_without_delaying_its_ack(policy):
+    scheduler = PollScheduler(get_declared_capabilities("l6", side="left"))
+    scheduler.replace(PollingPlan(angles_hz=1000, angle_feedback=policy), now=0)
+    scheduler.take_due(now=0)
+    actor = object.__new__(DeviceActor)
+    now = [0.0009]
+    pending = [False]
+    waits = []
+    actor._polling = scheduler
+    actor._commands = SimpleNamespace(has_pending=lambda _: pending[0])
+    actor._next_command_at = 0.00098
+    actor._wake = Event()
+
+    def wait(event, delay):
+        waits.append(delay)
+        now[0] += min(delay, 0.00005)
+        pending[0] = True
+        event.set()
+
+    actor._clock = SimpleNamespace(monotonic=lambda: now[0], wait=wait)
+    assert actor._wait_for_interstage_angle_poll(
+        SimpleNamespace(raise_if_interrupted=lambda: None), stage_duration_s=0.0013
+    )
+    assert now[0] == pytest.approx(
+        0.00098 if policy is AngleFeedbackPolicy.ADAPTIVE else 0.001
+    )
+    # Considering a reservation never advances the automatic query deadline.
+    assert scheduler.next_deadline() == pytest.approx(0.001)

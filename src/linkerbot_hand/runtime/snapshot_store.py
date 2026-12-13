@@ -4,26 +4,27 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
+from ..api._device_info import DeviceInfo
 from ..api._force import merge_force_samples
 from ..api._initial_state import make_initial_snapshot
-from ..api.device_info import DeviceInfo
+from ..api._readings import (
+    AngleSample,
+    FaultSample,
+    ForceSample,
+    SampleMeta,
+    _RawVectorSample,
+)
+from ..api._snapshot import HandSnapshot
 from ..api.enums import DataOrigin
 from ..api.errors import ProtocolError, ValidationError
 from ..api.health import DataAge
-from ..api.readings import AngleSample, ForceSample, SampleMeta, _RawVectorSample
-from ..api.snapshot import HandSnapshot
-from ..capabilities.force import FORCE_QUERIES
 from ..capabilities.types import DeviceCapabilities, TelemetrySemantic
 from ..protocols.base import SamplePayload
+from ._force_samples import ForceSampleBuilder
 from ._snapshot_samples import (
     SAMPLE_ATTRIBUTES,
-    JointProjection,
-    _with_meta,
-    age_device_info,
-    age_sample,
     build_sample,
     invalidate_snapshot,
     payload_within_range,
@@ -38,15 +39,10 @@ class _GenerationState:
     generation: int
     snapshot: HandSnapshot
     collected_monotonic: dict[TelemetrySemantic, float]
-    device_info_collected_monotonic: float | None
     sequences: dict[TelemetrySemantic, int]
     device_info_sequence: int
-    last_change: HandSnapshot
-    last_change_collected_monotonic: dict[TelemetrySemantic, float]
-    last_change_device_info_collected_monotonic: float | None
     last_non_command_feedback_change: HandSnapshot
-    last_non_command_feedback_collected_monotonic: dict[TelemetrySemantic, float]
-    last_non_command_feedback_device_info_collected_monotonic: float | None
+    force_builder: ForceSampleBuilder = field(default_factory=ForceSampleBuilder)
 
 
 class SnapshotStore:
@@ -66,7 +62,6 @@ class SnapshotStore:
         self._changed_without_command_feedback = threading.Condition(self._lock)
         self._current = _generation_state(capabilities, initial_snapshot)
         self._candidate: _GenerationState | None = None
-        self._joint_projection = JointProjection()
 
     def begin_generation(
         self,
@@ -118,9 +113,14 @@ class SnapshotStore:
         if type(generation) is not int or generation < 0:
             raise ValidationError("generation must be a non-negative int")
         _validate_time(captured_at)
-        initial = make_initial_snapshot(capabilities)
-        invalid = snapshot_with_generation(initial, generation, captured_at)
         with self._lock:
+            prior = self._current.snapshot
+            initial = (
+                prior
+                if prior.connection_generation == generation
+                else make_initial_snapshot(capabilities)
+            )
+            invalid = snapshot_with_generation(initial, generation, captured_at)
             self._current = _generation_state(capabilities, invalid)
             self._candidate = None
             self._changed.notify_all()
@@ -134,22 +134,34 @@ class SnapshotStore:
             state = self._state_for_generation_locked(generation)
             if state.capabilities is capabilities:
                 return
+            prior_capabilities = state.capabilities
             state.capabilities = capabilities
             force = state.snapshot.force
-            if force is None:
-                return
-            available = {field.name for field in force.fields}
+            available = (
+                set() if force is None else {field.name for field in force.fields}
+            )
             unsupported = tuple(
                 field.name
                 for field in capabilities.force_fields
                 if field.supported is False and field.name not in available
             )
-            if force.unsupported_fields == unsupported:
+            prior_unsupported = (
+                force.unsupported_fields
+                if force is not None
+                else tuple(
+                    field.name
+                    for field in prior_capabilities.force_fields
+                    if field.supported is False
+                )
+            )
+            if prior_unsupported == unsupported:
                 return
             state.snapshot = replace(
                 state.snapshot,
                 snapshot_sequence=state.snapshot.snapshot_sequence + 1,
-                force=replace(force, unsupported_fields=unsupported),
+                force=None
+                if force is None
+                else replace(force, unsupported_fields=unsupported),
             )
             _record_visible_change(state, command_feedback=False)
             if state is self._current:
@@ -163,6 +175,7 @@ class SnapshotStore:
         generation: int,
         collected_at: float,
         collected_monotonic: float,
+        collected_at_ns: int | None = None,
     ) -> AngleSample | ForceSample | _RawVectorSample:
         """Validate, sequence, and atomically publish one decoded payload."""
 
@@ -170,6 +183,8 @@ class SnapshotStore:
             raise ValidationError("payload must be SamplePayload")
         _validate_time(collected_at)
         _validate_time(collected_monotonic)
+        if collected_at_ns is not None and type(collected_at_ns) is not int:
+            raise ValidationError("collected_at_ns must be int or None")
         with self._lock:
             state = self._state_for_generation_locked(generation)
             telemetry = state.capabilities.telemetry_channel(payload.semantic)
@@ -181,44 +196,16 @@ class SnapshotStore:
             sequence = state.sequences[payload.semantic] + 1
             meta = SampleMeta(
                 sequence=sequence,
-                collected_at=collected_at,
-                age_s=0.0,
-                valid=True,
-                stale=False,
+                collected_at_ns=collected_at_ns
+                if collected_at_ns is not None
+                else round(collected_at * 1e9),
                 connection_generation=generation,
                 origin=payload.origin,
-                # Angle projection derives range and both numeric views together.
-                within_declared_range=(
-                    payload.within_declared_range
-                    if payload.semantic is TelemetrySemantic.ANGLES
-                    else payload_within_range(payload, state.capabilities)
-                ),
+                within_declared_range=payload_within_range(payload, state.capabilities),
             )
-            previous = state.snapshot.angles
-            if (
-                payload.semantic is TelemetrySemantic.ANGLES
-                and previous is not None
-                and previous.meta.valid
-                and previous.raw == payload.raw
-                and previous.meta.within_declared_range == meta.within_declared_range
-                # Numeric equality alone loses int/float and signed-zero
-                # distinctions. Reuse only the exact protocol representation.
-                and all(
-                    type(old) is type(new)
-                    and (
-                        type(new) is int
-                        or new != 0
-                        or math.copysign(1, old) == math.copysign(1, new)
-                    )
-                    for old, new in zip(previous.raw, payload.raw, strict=True)
-                )
-            ):
-                # This generation's immutable capability profile has already
-                # projected these exact values. Every reply still publishes
-                # fresh, validated metadata and wakes snapshot observers.
-                sample = _with_meta(previous, meta)
-            else:
-                sample = build_sample(payload, meta, state.capabilities)
+            sample = build_sample(
+                payload, meta, state.capabilities, force_builder=state.force_builder
+            )
             attribute = SAMPLE_ATTRIBUTES[payload.semantic]
             cached = (
                 merge_force_samples(state.snapshot.force, sample)
@@ -248,6 +235,7 @@ class SnapshotStore:
         generation: int,
         collected_at: float,
         collected_monotonic: float,
+        collected_at_ns: int | None = None,
     ) -> DeviceInfo:
         """Publish one verified identity sample in the current generation."""
 
@@ -255,6 +243,8 @@ class SnapshotStore:
             raise ValidationError("device_info must be DeviceInfo")
         _validate_time(collected_at)
         _validate_time(collected_monotonic)
+        if collected_at_ns is not None and type(collected_at_ns) is not int:
+            raise ValidationError("collected_at_ns must be int or None")
         with self._lock:
             state = self._state_for_generation_locked(generation)
             if (
@@ -267,10 +257,9 @@ class SnapshotStore:
                 device_info,
                 meta=SampleMeta(
                     sequence=state.device_info_sequence,
-                    collected_at=collected_at,
-                    age_s=0.0,
-                    valid=True,
-                    stale=False,
+                    collected_at_ns=collected_at_ns
+                    if collected_at_ns is not None
+                    else round(collected_at * 1e9),
                     connection_generation=generation,
                     origin=DataOrigin.DEVICE_RESPONSE,
                     within_declared_range=True,
@@ -282,7 +271,6 @@ class SnapshotStore:
                 snapshot_sequence=state.snapshot.snapshot_sequence + 1,
                 device_info=published,
             )
-            state.device_info_collected_monotonic = collected_monotonic
             _record_visible_change(state, command_feedback=False)
             if state is self._current:
                 self._changed.notify_all()
@@ -302,7 +290,6 @@ class SnapshotStore:
                 captured_at=captured_at,
             )
             self._current.collected_monotonic.clear()
-            self._current.device_info_collected_monotonic = None
             _record_visible_change(self._current, command_feedback=False)
             self._candidate = None
             self._changed.notify_all()
@@ -318,91 +305,14 @@ class SnapshotStore:
     ) -> bool:
         """Wait boundedly for a visible snapshot revision, without device I/O."""
 
-        _validate_wait_arguments(
-            connection_generation=connection_generation,
-            snapshot_sequence=snapshot_sequence,
-            timeout_s=timeout_s,
-            wake_on_command_feedback=wake_on_command_feedback,
-        )
-        condition = (
-            self._changed
-            if wake_on_command_feedback
-            else self._changed_without_command_feedback
-        )
-        with condition:
-            return condition.wait_for(
-                lambda: self._has_visible_update_locked(
-                    connection_generation=connection_generation,
-                    snapshot_sequence=snapshot_sequence,
-                    wake_on_command_feedback=wake_on_command_feedback,
-                ),
-                timeout=float(timeout_s),
+        return (
+            self.wait_for_change(
+                connection_generation=connection_generation,
+                snapshot_sequence=snapshot_sequence,
+                timeout_s=timeout_s,
+                wake_on_command_feedback=wake_on_command_feedback,
             )
-
-    def wait_for_aged_change(
-        self,
-        *,
-        connection_generation: int,
-        snapshot_sequence: int,
-        timeout_s: float,
-        captured_at: Callable[[], float],
-        monotonic_now: Callable[[], float],
-        wake_on_command_feedback: bool = True,
-    ) -> HandSnapshot | None:
-        """Return one exact revision with coherent current age and stale flags."""
-
-        _validate_wait_arguments(
-            connection_generation=connection_generation,
-            snapshot_sequence=snapshot_sequence,
-            timeout_s=timeout_s,
-            wake_on_command_feedback=wake_on_command_feedback,
-        )
-        if not callable(captured_at):
-            raise ValidationError("captured_at must be callable")
-        if not callable(monotonic_now):
-            raise ValidationError("monotonic_now must be callable")
-        condition = (
-            self._changed
-            if wake_on_command_feedback
-            else self._changed_without_command_feedback
-        )
-        with condition:
-            changed = condition.wait_for(
-                lambda: self._has_visible_update_locked(
-                    connection_generation=connection_generation,
-                    snapshot_sequence=snapshot_sequence,
-                    wake_on_command_feedback=wake_on_command_feedback,
-                ),
-                timeout=float(timeout_s),
-            )
-            if not changed:
-                return None
-            state = self._current
-            if wake_on_command_feedback:
-                snapshot = state.last_change
-                collected_monotonic = state.last_change_collected_monotonic
-                device_info_collected_monotonic = (
-                    state.last_change_device_info_collected_monotonic
-                )
-            else:
-                snapshot = state.last_non_command_feedback_change
-                collected_monotonic = (
-                    state.last_non_command_feedback_collected_monotonic
-                )
-                device_info_collected_monotonic = (
-                    state.last_non_command_feedback_device_info_collected_monotonic
-                )
-            capabilities = state.capabilities
-            generation = state.generation
-        return _build_view(
-            snapshot,
-            joint_projection=self._joint_projection,
-            capabilities=capabilities,
-            generation=generation,
-            collected_monotonic=collected_monotonic,
-            device_info_collected_monotonic=device_info_collected_monotonic,
-            captured_at=captured_at(),
-            monotonic_now=monotonic_now(),
+            is not None
         )
 
     def wait_for_change(
@@ -440,72 +350,25 @@ class SnapshotStore:
                 return None
             state = self._current
             if wake_on_command_feedback:
-                snapshot = state.last_change
+                snapshot = state.snapshot
             else:
                 snapshot = state.last_non_command_feedback_change
-            capabilities = state.capabilities
-        return replace(
-            snapshot,
-            joints=self._joint_projection.get(snapshot, capabilities),
-        )
+        return snapshot
 
     def view(self, *, captured_at: float, monotonic_now: float) -> HandSnapshot:
-        """Return an immutable cache-only view with current age and stale flags."""
-
+        """Read the latest immutable values; elapsed age is a health concern."""
         _validate_time(captured_at)
         _validate_time(monotonic_now)
         with self._lock:
-            state = self._current
-            snapshot = state.snapshot
-            capabilities = state.capabilities
-            generation = state.generation
-            collected_monotonic = dict(state.collected_monotonic)
-            device_info_collected_monotonic = state.device_info_collected_monotonic
-
-        return _build_view(
-            snapshot,
-            joint_projection=self._joint_projection,
-            capabilities=capabilities,
-            generation=generation,
-            collected_monotonic=collected_monotonic,
-            device_info_collected_monotonic=device_info_collected_monotonic,
-            captured_at=captured_at,
-            monotonic_now=monotonic_now,
-        )
+            return replace(self._current.snapshot, captured_at=captured_at)
 
     def sample(
-        self,
-        semantic: TelemetrySemantic,
-        *,
-        captured_at: float,
-        monotonic_now: float,
-    ) -> object | None:
-        """Return one aged cache sample without protocol access."""
-
-        if not isinstance(semantic, TelemetrySemantic):
-            raise ValidationError("semantic must be TelemetrySemantic")
+        self, semantic: TelemetrySemantic, *, captured_at: float, monotonic_now: float
+    ) -> _RawVectorSample | ForceSample | FaultSample | None:
         _validate_time(captured_at)
         _validate_time(monotonic_now)
         with self._lock:
-            state = self._current
-            sample = getattr(state.snapshot, SAMPLE_ATTRIBUTES[semantic])
-            capabilities = state.capabilities
-            generation = state.generation
-            collected_monotonic = state.collected_monotonic.get(semantic)
-            force_collected = (
-                dict(state.collected_monotonic) if semantic in FORCE_QUERIES else None
-            )
-        if sample is None:
-            return None
-        return age_sample(
-            semantic,
-            sample,
-            monotonic_now=monotonic_now,
-            collected_monotonic=collected_monotonic,
-            capabilities=capabilities,
-            generation=generation,
-            force_collected=force_collected,
-        )
+            return getattr(self._current.snapshot, SAMPLE_ATTRIBUTES[semantic])
 
     def sequence(self, semantic: TelemetrySemantic) -> int:
         """Return the current generation's channel sequence."""
@@ -538,9 +401,11 @@ class SnapshotStore:
             if capabilities.telemetry_channel(semantic) is None:
                 continue
             sample = getattr(snapshot, attribute)
-            if sample is None:
-                continue
-            meta = sample.meta
+            meta = (
+                SampleMeta.unavailable(connection_generation=generation)
+                if sample is None
+                else sample.meta
+            )
             if (
                 isinstance(sample, ForceSample)
                 and sample.query_channel != semantic.value
@@ -599,15 +464,9 @@ def _generation_state(
         generation=snapshot.connection_generation,
         snapshot=snapshot,
         collected_monotonic={},
-        device_info_collected_monotonic=None,
         sequences={semantic: 0 for semantic in SAMPLE_ATTRIBUTES},
         device_info_sequence=0,
-        last_change=snapshot,
-        last_change_collected_monotonic={},
-        last_change_device_info_collected_monotonic=None,
         last_non_command_feedback_change=snapshot,
-        last_non_command_feedback_collected_monotonic={},
-        last_non_command_feedback_device_info_collected_monotonic=None,
     )
 
 
@@ -616,63 +475,8 @@ def _record_visible_change(
     *,
     command_feedback: bool,
 ) -> None:
-    collected_monotonic = dict(state.collected_monotonic)
-    state.last_change = state.snapshot
-    state.last_change_collected_monotonic = collected_monotonic
-    state.last_change_device_info_collected_monotonic = (
-        state.device_info_collected_monotonic
-    )
-    if command_feedback:
-        return
-    state.last_non_command_feedback_change = state.snapshot
-    state.last_non_command_feedback_collected_monotonic = collected_monotonic
-    state.last_non_command_feedback_device_info_collected_monotonic = (
-        state.device_info_collected_monotonic
-    )
-
-
-def _build_view(
-    snapshot: HandSnapshot,
-    *,
-    joint_projection: JointProjection,
-    capabilities: DeviceCapabilities,
-    generation: int,
-    collected_monotonic: dict[TelemetrySemantic, float],
-    device_info_collected_monotonic: float | None,
-    captured_at: float,
-    monotonic_now: float,
-) -> HandSnapshot:
-    _validate_time(captured_at)
-    _validate_time(monotonic_now)
-    updates: dict[str, object] = {"captured_at": captured_at}
-    for semantic, attribute in SAMPLE_ATTRIBUTES.items():
-        if attribute in updates:
-            continue
-        sample = getattr(snapshot, attribute)
-        if sample is not None:
-            updates[attribute] = age_sample(
-                semantic,
-                sample,
-                monotonic_now=monotonic_now,
-                collected_monotonic=collected_monotonic.get(semantic),
-                capabilities=capabilities,
-                generation=generation,
-                force_collected=collected_monotonic
-                if semantic in FORCE_QUERIES
-                else None,
-            )
-        else:
-            updates[attribute] = None
-    device_info = snapshot.device_info
-    if device_info is not None:
-        updates["device_info"] = age_device_info(
-            device_info,
-            monotonic_now=monotonic_now,
-            collected_monotonic=device_info_collected_monotonic,
-            generation=generation,
-        )
-    updates["joints"] = joint_projection.get(snapshot, capabilities, samples=updates)
-    return replace(snapshot, **updates)
+    if not command_feedback:
+        state.last_non_command_feedback_change = state.snapshot
 
 
 def _validate_wait_arguments(
@@ -729,6 +533,7 @@ def _data_age(
         sequence=metadata.sequence,
         connection_generation=generation,
         origin=metadata.origin,
+        within_declared_range=metadata.within_declared_range,
     )
 
 

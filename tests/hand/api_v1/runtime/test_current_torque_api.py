@@ -1,4 +1,4 @@
-"""Public current and torque APIs preserve separate O30 objects and samples."""
+"""O30 current values and limits stay separate without torque support."""
 
 from contextlib import closing
 
@@ -10,6 +10,7 @@ from linkerbot_hand import (
     DataOrigin,
     HandDevice,
 )
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 
@@ -48,7 +49,9 @@ def test_o30_actual_and_limit_objects_never_overwrite_each_other():
             ),
         ):
             assert isinstance(sample, sample_type)
-            assert sample.raw == expected and sample.meta.origin is origin
+            assert (
+                sample.raw == expected and native_sample(sample).meta.origin is origin
+            )
         state = hand.get_snapshot()
         assert state.currents.raw == currents.raw
         assert state.current_limits.raw == current_limits.raw

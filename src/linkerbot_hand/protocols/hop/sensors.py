@@ -7,20 +7,25 @@ import struct
 from collections.abc import Callable
 from dataclasses import replace
 
+from ...api._readings import (
+    TactileFieldDescriptor,
+    TactileFieldSample,
+    TactileSensorMetadata,
+    TactileSensorSample,
+)
 from ...api.enums import DataOrigin
 from ...api.errors import (
     ProtocolError,
     UnsupportedFirmwareError,
     UnsupportedOperationError,
 )
-from ...api.readings import (
-    TactileFieldDescriptor,
-    TactileFieldSample,
-    TactileSensorMetadata,
-    TactileSensorSample,
-)
 from ...capabilities.types import DeviceCapabilities, TelemetrySemantic
-from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
+from ..base import (
+    ProtocolTransaction,
+    ResponseProgress,
+    SamplePayload,
+    SensorInfoResult,
+)
 from .framing import (
     MAX_FRAGMENT_LENGTH,
     HOPAddressing,
@@ -203,11 +208,7 @@ def decode_tactile_fields(
         )
         samples.append(
             TactileFieldSample(
-                semantic=descriptor.semantic,
-                data_type=descriptor.data_type,
-                element_count=descriptor.element_count,
-                byte_offset=descriptor.byte_offset,
-                byte_length=descriptor.byte_length,
+                descriptor=descriptor,
                 values=decoded_values,
             )
         )
@@ -250,12 +251,27 @@ def sensor_data_chunks(
     return tuple(chunks)
 
 
+def sensor_info_transaction(
+    capabilities: DeviceCapabilities,
+    addressing: HOPAddressing,
+    *,
+    metadata_cache: dict[int, TactileSensorMetadata],
+) -> ProtocolTransaction | SensorInfoResult:
+    """Read only 0x31 metadata; force acquisition reuses this exact cache."""
+    if set(metadata_cache) == set(range(1, len(SENSOR_NAMES) + 1)):
+        return SensorInfoResult(tuple(metadata_cache.values()))
+    return tactile_transaction(
+        capabilities, addressing, metadata_cache=metadata_cache, metadata_only=True
+    )
+
+
 def tactile_transaction(
     capabilities: DeviceCapabilities,
     addressing: HOPAddressing,
     *,
     metadata_cache: dict[int, TactileSensorMetadata],
     batch_reads: bool = False,
+    metadata_only: bool = False,
 ) -> ProtocolTransaction:
     """Read all five HOP fingertip sensors as one atomic force sample."""
 
@@ -286,6 +302,7 @@ def tactile_transaction(
                 addressing=addressing,
                 metadata_cache=metadata_cache,
                 batch_reads=batch_reads,
+                metadata_only=metadata_only,
             )
             if not no_sensor or capabilities.identity.firmware != "1.0.0":
                 return transaction
@@ -336,6 +353,7 @@ def tactile_transaction(
         addressing=addressing,
         metadata_cache=metadata_cache,
         batch_reads=batch_reads,
+        metadata_only=metadata_only,
     )
     return replace(first, firmware_optional=True)
 
@@ -347,6 +365,7 @@ def _metadata_select_transaction(
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
     batch_reads: bool = False,
+    metadata_only: bool = False,
 ) -> ProtocolTransaction:
     payload = bytes((selected_sensor,))
 
@@ -357,6 +376,7 @@ def _metadata_select_transaction(
             addressing=addressing,
             metadata_cache=metadata_cache,
             batch_reads=batch_reads,
+            metadata_only=metadata_only,
         )
 
     return _write_stage(
@@ -375,6 +395,7 @@ def _metadata_prefix_transaction(
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
     batch_reads: bool = False,
+    metadata_only: bool = False,
 ) -> ProtocolTransaction:
     values: dict[str, bytes] = {}
 
@@ -397,6 +418,7 @@ def _metadata_prefix_transaction(
                 addressing=addressing,
                 metadata_cache=metadata_cache,
                 batch_reads=batch_reads,
+                metadata_only=metadata_only,
             )
         return _metadata_descriptor_transaction(
             selected_sensor,
@@ -406,6 +428,7 @@ def _metadata_prefix_transaction(
             addressing=addressing,
             metadata_cache=metadata_cache,
             batch_reads=batch_reads,
+            metadata_only=metadata_only,
         )
 
     return _read_stage(
@@ -428,6 +451,7 @@ def _metadata_descriptor_transaction(
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
     batch_reads: bool = False,
+    metadata_only: bool = False,
 ) -> ProtocolTransaction:
     def consume_descriptor(data: bytes) -> None:
         values["descriptor"] = data
@@ -440,6 +464,7 @@ def _metadata_descriptor_transaction(
             addressing=addressing,
             metadata_cache=metadata_cache,
             batch_reads=batch_reads,
+            metadata_only=metadata_only,
         )
 
     return _read_stage(
@@ -461,6 +486,7 @@ def _metadata_total_length_transaction(
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
     batch_reads: bool = False,
+    metadata_only: bool = False,
 ) -> ProtocolTransaction:
     def consume_total_length(data: bytes) -> None:
         values["total_data_length"] = data
@@ -473,6 +499,7 @@ def _metadata_total_length_transaction(
             addressing=addressing,
             metadata_cache=metadata_cache,
             batch_reads=batch_reads,
+            metadata_only=metadata_only,
         )
 
     return _read_stage(
@@ -494,15 +521,19 @@ def _metadata_controls_transaction(
     addressing: HOPAddressing,
     metadata_cache: dict[int, TactileSensorMetadata],
     batch_reads: bool = False,
+    metadata_only: bool = False,
 ) -> ProtocolTransaction:
     final_sensor = selected_sensor == len(SENSOR_NAMES)
 
-    def consume_controls(data: bytes) -> None:
+    def consume_controls(data: bytes) -> SensorInfoResult | None:
         parsed = _build_metadata(selected_sensor, values, data)
         metadata[selected_sensor] = parsed
         if final_sensor:
             metadata_cache.clear()
             metadata_cache.update(metadata)
+            if metadata_only:
+                return SensorInfoResult(tuple(metadata.values()))
+        return None
 
     def next_stage() -> ProtocolTransaction:
         if not final_sensor:
@@ -512,6 +543,7 @@ def _metadata_controls_transaction(
                 addressing=addressing,
                 metadata_cache=metadata_cache,
                 batch_reads=batch_reads,
+                metadata_only=metadata_only,
             )
         return _data_transaction(
             metadata, addressing=addressing, batch_reads=batch_reads
@@ -524,7 +556,7 @@ def _metadata_controls_transaction(
         length=_SENSOR_CONTROL_LENGTH,
         on_data=consume_controls,
         addressing=addressing,
-        next_factory=next_stage,
+        next_factory=None if metadata_only and final_sensor else next_stage,
     )
 
 
@@ -759,7 +791,7 @@ def _read_stage(
     main_index: int,
     sub_index: int,
     length: int,
-    on_data: Callable[[bytes], SamplePayload | None] | Callable[[bytes], None],
+    on_data: Callable[[bytes], SamplePayload | SensorInfoResult | None],
     addressing: HOPAddressing,
     next_factory: _NextFactory | None,
 ) -> ProtocolTransaction:

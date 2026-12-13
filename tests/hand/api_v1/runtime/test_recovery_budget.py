@@ -29,7 +29,7 @@ def test_recovery_budget_stops_baseline_and_keeps_old_generation_invalid() -> No
         assert hand.get_health().connection_generation == 1
         assert not hand.get_health().connected
         angles = hand.get_snapshot().angles
-        assert angles is not None and not angles.meta.valid
+        assert angles is None
     finally:
         hand.close()
 
@@ -100,7 +100,7 @@ def test_blocking_transport_return_after_budget_cannot_publish_success() -> None
         assert not hand.get_health().connected
         assert hand.get_health().connection_generation == 1
         angles = hand.get_snapshot().angles
-        assert angles is not None and not angles.meta.valid
+        assert angles is None
     finally:
         transport.recover_gate.set()
         hand.close()

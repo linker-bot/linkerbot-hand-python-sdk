@@ -6,14 +6,14 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from ...api.device_info import DeviceInfo, VersionField
+from ...api._device_info import DeviceInfo, VersionField
+from ...api._readings import SampleMeta
 from ...api.enums import HandSide
 from ...api.errors import (
     IdentityMismatchError,
     ProtocolError,
     UnsupportedFirmwareError,
 )
-from ...api.readings import SampleMeta
 from ...capabilities.types import DeviceCapabilities
 from ..base import IdentityResult, ProtocolTransaction, ResponseProgress
 from .framing import HOPAddressing, build_read_message

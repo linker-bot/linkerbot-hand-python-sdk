@@ -38,3 +38,70 @@ Linux SocketCAN users should [prepare the communication interface](./connection/
 
 - [Troubleshooting](./troubleshooting/README.md): resolve installation, connection, reading, and control issues.
 - [Updating the SDK](./sdk-update.md): update your SDK installation.
+
+## Sensor information and live tactile values
+
+After opening `hand`, call `information = hand.get_sensor_info(timeout=1.0)`.
+The result maps sensor slot names to immutable `SensorInfo` objects with `sensor_type`, `layout`, `fields` and `units`. Unknown type/layout is `None`; `NO_SENSOR`
+means explicit device-reported absence. Layout is a static 0/1 occupancy matrix:
+ones describe physical touchpoints, regardless of pressure, validity or online state.
+Regular grids contain ones. Verified TSSP_YC 19-point values follow row-major ones;
+`get_force()` keeps packed values and their original order without zero padding.
+Unknown geometry is never inferred from point count alone.
+
+HOP discovers descriptors through 0x31; classic L20V10 discovers types through B0.
+Other classic models use their existing documented fixed layouts with unknown type
+when no type query exists. Information requests never acquire tactile values.
+`get_force()` still discovers missing information before its first acquisition;
+both APIs share the same connection-local cache. Reconnection invalidates it;
+failed discovery can be retried. Unverified L20 large-matrix response framing
+remains unsupported, even when its sensor type can be read.
+
+```python
+from dataclasses import asdict
+information = hand.get_sensor_info(timeout=1.0)
+print({name: asdict(info) for name, info in information.items()})
+force = hand.get_force(timeout=1.0)  # Reuses information; values are unchanged.
+```
+
+Tactile samples on all models, including O20, omit sensor `online` or `valid` flags. The common
+`TactileMatrix` contains only the name, dimensions and raw values. Zero remains
+valid; missing fields and invalid points keep their existing representations.
+O20 no longer derives a whole-finger invalid mask from the leading tactile
+protocol byte; that byte remains excluded from the touchpoint values.
+
+## Temperature units and optional formats
+
+`get_temperatures()` returns `raw`, `meta` and the known `unit` by default.
+`unit` always describes `raw`. Legacy L6, O6, L20Lite, L20 and L30 use
+`degree_celsius`; no duplicate Celsius array is generated.
+
+```python
+sample = hand.get_temperatures(timeout=1.0)
+print(sample.raw, sample.unit)  # Original Celsius values, degree_celsius
+
+sample = hand.get_temperatures(timeout=1.0, formats=("fahrenheit",))
+print(sample.raw, sample.unit)  # Unchanged raw values and unit
+print(sample.fahrenheit)       # Converted from the same device reply
+```
+
+`formats` accepts `raw` and `fahrenheit`. Conversion runs only when requested
+and is never stored in the canonical cache or subsequent snapshots. Joint
+temperature units for O20, O30 and HOP L6/O6 remain unverified: their existing
+count/unknown units are preserved and Fahrenheit requests raise
+`UnsupportedOperationError` before I/O. This does not change tactile sensor
+temperature returned by `get_force("t")`.
+
+## Unit fields
+
+Numeric samples expose `sample.unit`, describing `raw`. Existing protocol metadata is reused; unknown units are `None` and omitted by `to_dict()` as usual. `count` denotes unconverted protocol counts. Unit metadata is projected without adding it to the canonical raw cache.
+
+`ForceFieldSample.units[i]` corresponds to sensor slot `raw[i]` and is included in serialization. Low-frequency `SensorInfo.units[j]` corresponds to `fields[j]`. Both use the same SDK unit definitions; unknown entries remain `None` without shifting indices. Units are not repeated per touchpoint.
+
+This change defines and connects the fields only. It adds no model scales, physical conversions or device requests. Raw values and ordering remain unchanged; callers reading `.raw` continue to work, while strict serialized-key checks must accept the new unit fields.
+
+Discovery's `candidate.device_info` and `hand.get_device_info()` share the public `DeviceInfo` type and support `to_dict()`. Version fields serialize only `text` by default. Discovery timestamps record completed identity verification, independently of the later connection; opening still verifies the device again. Raw verification frames and fingerprints stay outside the default identity output.
+
+Both `get_normal_force_resultant()` and `NormalForceResultantSample.from_force_sample()` serialize per-sensor `units`, aligned with `raw`. Unknown units remain `None`, and heterogeneous sensor units are not collapsed into one unit.
+
+Independent tactile axis descriptors retain their `x/y/z` names. Read them through `get_force("x", "y", "z")` or default `get_force()`; units come from sensor metadata. `force_x_hz`, `force_y_hz` and `force_z_hz` share the complete tactile query at the highest requested rate. Axes are neither renamed to `fn/fd` nor combined into a fabricated `xyz` field.

@@ -49,7 +49,7 @@ def test_discovery_preserves_classic_mode_custom_endpoint_and_actual_side(
     hand = c.create_hand_device(side="right" if side is None else None)
     try:
         hand.open()
-        assert hand.get_capabilities().transport.kind is TransportKind.CAN
+        assert hand._get_profile().transport.kind is TransportKind.CAN
         assert hand.get_angles(timeout=1).raw == tuple(range(20))
     finally:
         hand.close()

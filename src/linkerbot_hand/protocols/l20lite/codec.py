@@ -1,6 +1,6 @@
 """L20Lite multi-frame opcode layouts."""
 
-from ...api.readings import L20LiteFaultStatus
+from ...api._readings import L20LiteFaultStatus
 from ...capabilities.types import CommandSemantic, TelemetrySemantic
 from ..common.classic_layout import ClassicFrameLayout, ClassicObjectLayout
 

@@ -7,10 +7,11 @@ import pytest
 from linkerbot_hand import (
     HandDevice,
     HandSide,
-    L6FaultStatus,
     TelemetrySemantic,
     ValidationError,
 )
+from linkerbot_hand.api._readings import L6FaultStatus
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ScriptedClassicCANTransport, make_script, wait_until
 
@@ -49,18 +50,26 @@ def test_baseline_query_and_unsolicited_faults_share_the_typed_contract():
     hand = HandDevice(model="L6", side="left", transport=transport)
     with closing(hand.open()):
         assert (
-            hand.get_capabilities()
+            hand._get_profile()
             .telemetry_channel(TelemetrySemantic.FAULTS)
             .decoded_statuses
         )
-        baseline = hand.get_snapshot().faults
+        baseline = hand.get_snapshot().fault_statuses
         queried = hand.get_faults(timeout=1)
-        assert queried.statuses == baseline.statuses
-        assert tuple(status.raw for status in queried.statuses) == queried.raw
-        assert all(isinstance(status, L6FaultStatus) for status in queried.statuses)
+        assert native_sample(queried).statuses == native_sample(baseline).statuses
+        assert (
+            tuple(status.raw for status in native_sample(queried).statuses)
+            == native_sample(queried).raw
+        )
+        assert all(
+            isinstance(status, L6FaultStatus)
+            for status in native_sample(queried).statuses
+        )
         transport.emit(script.frame(bytes([0x35] + [0xFF] * 6)))
-        wait_until(lambda: hand.get_snapshot().faults.raw == (0xFF,) * 6)
+        wait_until(
+            lambda: native_sample(hand.get_snapshot().fault_statuses).raw == (0xFF,) * 6
+        )
         assert all(
             len(status.descriptions) == 8
-            for status in hand.get_snapshot().faults.statuses
+            for status in native_sample(hand.get_snapshot().fault_statuses).statuses
         )
