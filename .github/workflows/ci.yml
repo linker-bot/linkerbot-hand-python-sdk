@@ -19,11 +19,11 @@ on:
         type: boolean
         default: false
       transport_ref:
-        description: linkerbot-transport branch, tag or commit (empty uses dependency_ref/main)
+        description: Transport ref (empty uses snapshot; schedule uses main)
         type: string
         default: ""
       arm_ref:
-        description: linkerbot-arm-python-sdk branch, tag or commit (empty uses dependency_ref/main)
+        description: Arm ref (empty uses snapshot; schedule uses main)
         type: string
         default: ""
       ros_ref:
@@ -226,7 +226,7 @@ jobs:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-python-sdk
           path: .ci/arm
-          ref: ${{ inputs.arm_ref || env.CI_DEPENDENCY_REF }}
+          ref: ${{ inputs.arm_ref || inputs.dependency_ref || (github.event_name == 'schedule' && 'main') || fromJSON(needs.dependencies.outputs.refs).arm }}
       - name: Pin dependency revisions for all integration jobs
         id: revisions
         run: |
