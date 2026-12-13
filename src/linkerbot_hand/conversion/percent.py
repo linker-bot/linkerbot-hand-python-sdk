@@ -3,24 +3,28 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
+from ..api._readings import RawNumber
 from ..api.errors import UnsupportedOperationError, ValidationError
-from ..api.readings import RawNumber
 from ..capabilities.ranges import is_finite_number
 from ..capabilities.types import DeviceCapabilities
 from ..capabilities.values import CommandSemantic
 from .values import percent_to_raw_values, validate_command_values
 
+if TYPE_CHECKING:
+    from ..api.device import HandDevice
+
 
 def percent_to_raw_angles(
     values: Iterable[RawNumber],
-    capabilities: DeviceCapabilities,
+    capabilities: DeviceCapabilities | HandDevice,
 ) -> tuple[RawNumber, ...]:
     """Convert strict ``0..100`` joint values to exact protocol values.
 
     Args:
         values: One finite percent value per joint in capability order.
-        capabilities: Selected immutable device capability profile.
+        capabilities: HandDevice; the internal profile is resolved without I/O.
 
     Returns:
         Quantized protocol values in capability order.
@@ -29,6 +33,8 @@ def percent_to_raw_angles(
         ValidationError: If values have invalid count, type, or range.
         UnsupportedOperationError: If any joint lacks a percent mapping.
     """
+
+    capabilities = _device_profile(capabilities)
 
     command = capabilities.command(CommandSemantic.ANGLES)
     if command is None:
@@ -48,9 +54,11 @@ def percent_to_raw_angles(
 
 def validate_raw_angles(
     values: Iterable[RawNumber],
-    capabilities: DeviceCapabilities,
+    capabilities: DeviceCapabilities | HandDevice,
 ) -> tuple[RawNumber, ...]:
     """Validate exact protocol angle values without conversion or clamping."""
+
+    capabilities = _device_profile(capabilities)
 
     command = capabilities.command(CommandSemantic.ANGLES)
     if command is None:
@@ -64,11 +72,19 @@ def validate_raw_angles(
 
 def raw_angles_to_percent(
     values: Iterable[RawNumber],
-    capabilities: DeviceCapabilities,
+    capabilities: DeviceCapabilities | HandDevice,
 ) -> tuple[float | None, ...]:
     """Map device feedback to percent without rejecting or clamping evidence."""
 
-    raw = _coerce_values(values, len(capabilities.joints), "raw angles")
+    capabilities = _device_profile(capabilities)
+
+    return _raw_angles_to_percent(
+        _coerce_values(values, len(capabilities.joints), "raw angles"), capabilities
+    )
+
+
+def _raw_angles_to_percent(raw, capabilities) -> tuple[float | None, ...]:
+    """Convert a validated cache tuple; public callers validate above."""
     result: list[float | None] = []
     for joint, value in zip(capabilities.joints, raw, strict=True):
         mapping = joint.percent_mapping
@@ -85,11 +101,19 @@ def raw_angles_to_percent(
 
 def raw_angles_to_physical_rad(
     values: Iterable[RawNumber],
-    capabilities: DeviceCapabilities,
+    capabilities: DeviceCapabilities | HandDevice,
 ) -> tuple[float | None, ...]:
     """Map feedback only where a profile provides calibrated radians."""
 
-    raw = _coerce_values(values, len(capabilities.joints), "raw angles")
+    capabilities = _device_profile(capabilities)
+
+    return _raw_angles_to_physical_rad(
+        _coerce_values(values, len(capabilities.joints), "raw angles"), capabilities
+    )
+
+
+def _raw_angles_to_physical_rad(raw, capabilities) -> tuple[float | None, ...]:
+    """Convert a validated cache tuple; missing mappings stay unavailable."""
     result: list[float | None] = []
     for joint, value in zip(capabilities.joints, raw, strict=True):
         mapping = joint.physical_angle_mapping
@@ -107,9 +131,11 @@ def raw_angles_to_physical_rad(
 
 def raw_angles_within_declared_range(
     values: Iterable[RawNumber],
-    capabilities: DeviceCapabilities,
+    capabilities: DeviceCapabilities | HandDevice,
 ) -> bool:
     """Return whether all feedback values fall inside declared raw ranges."""
+
+    capabilities = _device_profile(capabilities)
 
     raw = _coerce_values(values, len(capabilities.joints), "raw angles")
     return all(
@@ -146,3 +172,13 @@ __all__ = [
     "raw_angles_within_declared_range",
     "validate_raw_angles",
 ]
+
+
+def _device_profile(source: DeviceCapabilities | HandDevice) -> DeviceCapabilities:
+    if isinstance(source, DeviceCapabilities):
+        return source
+    from ..api.device import HandDevice
+
+    if isinstance(source, HandDevice):
+        return source._get_profile()
+    raise ValidationError("angle conversion requires a HandDevice")

@@ -149,7 +149,11 @@ class ErrorInfo:
             return cls(
                 code=error.code,
                 message=str(error),
-                error_type=type(error).__name__,
+                error_type=type(
+                    error.cause
+                    if error.code is ErrorCode.INTERNAL and error.cause is not None
+                    else error
+                ).__name__,
                 operation=error.operation,
                 model=error.model,
                 generation=error.generation,

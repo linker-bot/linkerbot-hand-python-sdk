@@ -1,4 +1,4 @@
-"""Raw stall-protection configuration samples."""
+"""Minimal stall-protection configuration samples."""
 
 from dataclasses import dataclass
 
@@ -7,22 +7,22 @@ from .readings import _RawVectorSample
 
 @dataclass(frozen=True, slots=True)
 class StallDetectionTimeSample(_RawVectorSample):
-    """Protocol values used by the device's stall-time configuration."""
+    """Configured stall detection times."""
 
 
 @dataclass(frozen=True, slots=True)
 class StallThresholdSample(_RawVectorSample):
-    """Protocol values used by the device's stall-threshold configuration."""
+    """Configured stall thresholds."""
 
 
 @dataclass(frozen=True, slots=True)
 class StallHoldCurrentSample(_RawVectorSample):
-    """Protocol values used for current maintained after a detected stall."""
+    """Configured current held after stall detection."""
 
 
 @dataclass(frozen=True, slots=True)
 class LimitCompensationSample(_RawVectorSample):
-    """Raw joint-limit compensation values returned by the device."""
+    """Configured angle-limit compensation."""
 
 
 __all__ = [

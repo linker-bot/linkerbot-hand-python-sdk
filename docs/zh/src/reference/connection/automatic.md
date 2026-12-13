@@ -10,6 +10,17 @@ SDK 支持自动识别一个或多个设备，并根据识别结果创建连接�
 
 `discover_hands()` 默认在 Linux 扫描 SocketCAN 和 MiniCANFD，在 Windows 扫描 PCAN、SLCAN 和 MiniCANFD。Linux 的 CAN / CAN FD 接口统一按 SocketCAN 使用，接口需先由驱动或固件提供并启用。
 
+未指定 `backends` 而通过 `DiscoveryConfig(channels=("can0",))` 限定通道时，SDK
+只枚举对应的 SocketCAN 后端，不加载 MiniCANFD 厂商库。默认扫描时，一个后端不可用
+会保留在 `report.failures`，不会丢弃其他后端已发现的设备。只有使用 MiniCANFD
+才需要安装其厂商库；库在系统路径中时无需设置 `LINKERBOT_CANFD_LIB`。
+
+存在但未启用（没有 `UP` 标志）的 SocketCAN 接口不会被探测，
+`report.failures` 会保留 `interface_down`、接口名及先启用接口的提示；
+这不表示手没有响应或不存在。指定通道时，仅报告所选范围内的 DOWN 接口。
+例如 `can0` 已 UP、`can1` 为 DOWN 时，仍可识别和使用 `can0` 上的手，
+同时在报告中提示 `can1` 未激活；该提示不会使已识别的手失效。
+
 
 ### 自动发现一个设备
 

@@ -42,6 +42,7 @@ class DataAge:
     sequence: int
     connection_generation: int
     origin: DataOrigin
+    within_declared_range: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +72,7 @@ class ChannelMetrics:
     feedback_samples: int
     feedback_policy: AngleFeedbackPolicy | None
     data_age: DataAge
+    paused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +103,11 @@ class LatencyMetrics:
 
 @dataclass(frozen=True, slots=True)
 class TransportMetrics:
-    """Cached counters for the complete shared physical transport channel."""
+    """Cached counters for the complete shared physical transport channel.
+
+    bus_errors is the optional kernel-interface counter reported by Transport;
+    it can reset independently of SDK generations and is None when unavailable.
+    """
 
     tx_frames: int = 0
     rx_frames: int = 0
@@ -109,7 +115,7 @@ class TransportMetrics:
     rx_bytes: int = 0
     dropped_frames: int = 0
     route_misses: int = 0
-    bus_errors: int = 0
+    bus_errors: int | None = None
     pending_tx: int = 0
     pending_rx: int = 0
     estimated_utilization: float | None = None

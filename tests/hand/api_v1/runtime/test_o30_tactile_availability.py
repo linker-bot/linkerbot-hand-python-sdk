@@ -87,7 +87,7 @@ def test_partial_sensor_absence_preserves_identities_and_reuses_metadata():
             msg.data[3] for msg in warm_requests if msg.data[:3] == b"\x31\x6e\x01"
         ]
         assert selected == [1, 3, 5]
-        assert hand.get_capabilities().telemetry_supported(TelemetrySemantic.FORCE)
+        assert hand._get_profile().telemetry_supported(TelemetrySemantic.FORCE)
     finally:
         hand.close()
 
@@ -138,7 +138,7 @@ def test_all_absent_is_unsupported_without_fabricating_a_force_sample():
         with pytest.raises(UnsupportedFirmwareError, match="does not support force"):
             hand.get_force(timeout=1)
         assert hand.get_health().connected
-        assert not hand.get_capabilities().telemetry_supported(TelemetrySemantic.FORCE)
+        assert not hand._get_profile().telemetry_supported(TelemetrySemantic.FORCE)
     finally:
         hand.close()
 

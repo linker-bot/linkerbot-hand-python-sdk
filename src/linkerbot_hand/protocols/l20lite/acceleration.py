@@ -1,8 +1,8 @@
 """LHT10 acceleration writes retain both five-joint responses."""
 
+from ...api._readings import RawNumber
 from ...api.enums import DataOrigin
 from ...api.errors import UnsupportedOperationError
-from ...api.readings import RawNumber
 from ...capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from ..common.classic_can import classic_route

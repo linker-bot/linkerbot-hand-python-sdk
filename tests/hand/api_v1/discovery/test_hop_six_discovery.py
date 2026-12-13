@@ -43,7 +43,8 @@ def test_discovery_preserves_hop_protocol_and_endpoint(model, side, request_id, 
     candidate = report.require_one()
     assert candidate.model == model
     assert candidate.side is side
-    assert candidate.capabilities.protocol is ProtocolKind.HOP
+    assert candidate.address.scheme == "hop_endpoint"
+    assert not hasattr(candidate, "capabilities")
     assert candidate.hop_brs is brs
     assert not script.command_messages
     from unittest.mock import patch
@@ -56,7 +57,7 @@ def test_discovery_preserves_hop_protocol_and_endpoint(model, side, request_id, 
         named = report.create_hand_devices()
     hand = named[f"{model.lower()}{'l' if side is HandSide.LEFT else 'r'}"]
     count = len(script.sent_messages)
-    assert hand.get_capabilities().protocol is ProtocolKind.HOP
+    assert hand._get_profile().protocol is ProtocolKind.HOP
     assert len(script.sent_messages) == count
     with closing(hand.open()):
         assert hand.get_angles(timeout=1).raw == (10, 5, 11, 12, 13, 14)
@@ -67,7 +68,7 @@ def test_discovery_preserves_hop_protocol_and_endpoint(model, side, request_id, 
     script.device_uid = "DIFFERENT-DEVICE"
     with pytest.raises(IdentityMismatchError):
         hand.open()
-    assert not hand.get_snapshot().angles.meta.valid
+    assert hand.get_snapshot().angles is None
 
 
 @pytest.mark.parametrize("model", ["L6", "O6"])

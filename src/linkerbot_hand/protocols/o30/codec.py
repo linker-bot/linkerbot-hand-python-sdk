@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from ...api._readings import JointFaultStatus, RawNumber
 from ...api.errors import ProtocolError
-from ...api.readings import JointFaultStatus, RawNumber
 
 PUBLIC_JOINT_COUNT = 20
 WIRE_SLOT_COUNT = 25
@@ -87,7 +87,6 @@ MI_SPEED = 0x02
 MI_ACCELERATION = 0x03
 MI_CURRENT = 0x04
 MI_VOLTAGE = 0x05
-MI_TORQUE = 0x06
 MI_TEMPERATURE = 0x07
 MI_MOTION_TIME = 0x08
 MI_STALL_TIME = 0x09
@@ -179,7 +178,6 @@ __all__ = [
     "MI_STALL_THRESHOLD",
     "MI_STALL_TIME",
     "MI_TEMPERATURE",
-    "MI_TORQUE",
     "MI_VALID_JOINT",
     "MI_VOLTAGE",
     "PUBLIC_JOINT_COUNT",

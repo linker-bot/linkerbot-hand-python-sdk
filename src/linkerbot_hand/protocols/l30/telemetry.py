@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ...api._readings import L30FaultStatus
 from ...api.enums import DataOrigin
 from ...api.errors import UnsupportedOperationError
 from ...capabilities.types import DeviceCapabilities, TelemetrySemantic
@@ -89,13 +90,11 @@ def read_transaction(
             result=SamplePayload(
                 semantic=semantic,
                 raw=raw,
+                fault_statuses=tuple(L30FaultStatus(value) for value in raw)
+                if semantic is TelemetrySemantic.FAULTS
+                else (),
                 origin=DataOrigin.DEVICE_RESPONSE,
-                within_declared_range=_within_declared_range(
-                    raw,
-                    semantic,
-                    capabilities,
-                ),
-            ),
+            )._with_checked_range(capabilities),
         )
 
     return ProtocolTransaction(
@@ -114,24 +113,6 @@ def read_transaction(
         estimated_duration_s=telemetry.estimated_transaction_s,
         response_consumer=consume,
         late_response_guard_s=0.01,
-    )
-
-
-def _within_declared_range(
-    raw: tuple[int, ...],
-    semantic: TelemetrySemantic,
-    capabilities: DeviceCapabilities,
-) -> bool:
-    if semantic is TelemetrySemantic.ANGLES:
-        return all(
-            joint.raw_angle_range.contains(value)
-            for joint, value in zip(capabilities.joints, raw, strict=True)
-        )
-    telemetry = capabilities.telemetry_channel(semantic)
-    return (
-        telemetry is None
-        or telemetry.raw_range is None
-        or all(telemetry.raw_range.contains(value) for value in raw)
     )
 
 

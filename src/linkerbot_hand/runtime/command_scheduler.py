@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
+from ..api._readings import RawNumber
 from ..api.commands import AckSupport, CommandFamily, CommandHandle, CommandStage
 from ..api.errors import (
     ClosedError,
@@ -17,8 +18,8 @@ from ..api.errors import (
     ValidationError,
 )
 from ..api.health import CommandFamilyMetrics
-from ..api.readings import RawNumber
 from ..capabilities.types import CommandSemantic
+from ._errors import fresh_error
 
 
 class SchedulingPolicy(str, Enum):
@@ -133,7 +134,6 @@ class CommandIngress:
         self._accepting = False
         self._admission_error: HandError = ClosedError("device is closed")
         self._generation = 0
-        self._next_command_id = 0
         self._next_sequence = 0
         self._latest: dict[CommandFamily, ScheduledCommand] = {}
         self._fifo: deque[ScheduledCommand] = deque()
@@ -214,17 +214,16 @@ class CommandIngress:
         replaced: ScheduledCommand | None = None
         with self._lock:
             if not self._accepting:
-                raise self._admission_error
+                raise fresh_error(self._admission_error)
             if policy is SchedulingPolicy.FIFO and len(self._fifo) >= self._capacity:
                 raise QueueFullError(
                     "device configuration and operation queue is full",
                     generation=self._generation,
                 )
-            self._next_command_id += 1
             self._next_sequence += 1
             now = self._monotonic()
             handle = CommandHandle(
-                command_id=self._next_command_id,
+                command_id=self._next_sequence,
                 family=family,
                 ack_support=ack_support,
                 accepted_at=now,

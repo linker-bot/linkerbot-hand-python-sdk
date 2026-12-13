@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Hashable
+from dataclasses import replace
 from typing import cast
 
+from ..api._device_info import DeviceInfo
+from ..api._snapshot import HandSnapshot
 from ..api.can_configuration import CANConfiguration
 from ..api.commands import AckSupport, CommandHandle
 from ..api.config import DeviceConfig, PollingPlan
-from ..api.device_info import DeviceInfo
 from ..api.enums import ReadMode
 from ..api.errors import (
     ClosedError,
@@ -21,7 +23,7 @@ from ..api.errors import (
     ValidationError,
 )
 from ..api.health import HealthStatus
-from ..api.snapshot import HandSnapshot
+from ..api.sensor_info import SensorInfo
 from ..capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
@@ -36,7 +38,7 @@ from ._can_configuration import (
 )
 from ._clock import resolve_clock
 from ._device_actor import DeviceActor
-from ._errors import as_hand_error
+from ._errors import as_hand_error, fresh_error
 from ._operation_ticket import OperationTicket
 from ._runtime_state import RuntimeState
 from ._transport_binding import TransportBinding
@@ -44,7 +46,7 @@ from .command_scheduler import CommandIngress
 from .metrics import RuntimeMetrics
 from .poll_scheduler import PollScheduler
 from .snapshot_store import SnapshotStore
-from .transactions import DEVICE_INFO_KEY, TransactionCoordinator
+from .transactions import DEVICE_INFO_KEY, SENSOR_INFO_KEY, TransactionCoordinator
 
 
 class DeviceRuntime:
@@ -118,7 +120,7 @@ class DeviceRuntime:
 
         with self._operation_lock:
             if self._opened:
-                if self._state.ready():
+                if self._state.admitting():
                     return
                 raise DeviceNotReadyError(
                     "device runtime is open but faulted; call recover() or close()",
@@ -132,6 +134,7 @@ class DeviceRuntime:
                     operation="open",
                     model=self._state.declared.model,
                 )
+            self._state.begin_open()
             self._metrics.opening()
             # Even acquiring the physical lease can leave cleanup pending.
             # Keep close retryable until initialization or rollback completes.
@@ -158,6 +161,7 @@ class DeviceRuntime:
         with self._operation_lock:
             if not self._opened and not self._close_incomplete:
                 return
+            self._state.begin_close()
             generation = self._state.generation()
             closed = ClosedError(
                 "device runtime is closing",
@@ -166,7 +170,6 @@ class DeviceRuntime:
                 generation=generation,
             )
             self._metrics.closing()
-            self._state.mark_not_ready()
             self._commands.reject_new(closed)
             self._commands.fail_pending(closed)
             self._transactions.reject_new(closed)
@@ -182,11 +185,16 @@ class DeviceRuntime:
             except Exception as actor_error:  # noqa: BLE001 - shutdown boundary
                 if error is None:
                     error = actor_error
+            generation = self._state.generation()
             if generation > 0:
-                self._snapshot_store.invalidate(
-                    generation=generation,
-                    captured_at=self._clock.time(),
-                )
+                try:
+                    self._snapshot_store.invalidate(
+                        generation=generation,
+                        captured_at=self._clock.time(),
+                    )
+                except Exception as snapshot_error:  # noqa: BLE001 - cleanup must continue
+                    if error is None:
+                        error = snapshot_error
             try:
                 self._binding.close()
             except Exception as binding_error:  # noqa: BLE001 - shutdown boundary
@@ -301,7 +309,7 @@ class DeviceRuntime:
                 telemetry.read_mode
                 in {ReadMode.COMMAND_CACHE, ReadMode.COMMAND_RESPONSE}
                 and sample is not None
-                and sample.meta.valid  # ty: ignore[unresolved-attribute]
+                and sample.meta.valid
             ):
                 return sample
             raise UnsupportedOperationError(
@@ -330,6 +338,17 @@ class DeviceRuntime:
         if not isinstance(result, DeviceInfo):
             raise LifecycleError("identity transaction returned an invalid type")
         return result
+
+    def read_sensor_info(self, timeout: float) -> dict[str, SensorInfo]:
+        self._require_ready("get_sensor_info")
+        result = self._transactions.request(
+            SENSOR_INFO_KEY,
+            start_sequence=0,
+            deadline_s=self._clock.monotonic() + timeout,
+        ).wait()
+        if not isinstance(result, dict):
+            raise LifecycleError("sensor information returned an invalid type")
+        return cast(dict[str, SensorInfo], result)
 
     def read_can_configuration(self, timeout: float) -> CANConfiguration:
         self._require_ready("get_can_configuration")
@@ -429,7 +448,7 @@ class DeviceRuntime:
             ticket, max(0.0, deadline - self._clock.monotonic()), "recover"
         )
 
-    def get_capabilities(self) -> DeviceCapabilities:
+    def _get_profile(self) -> DeviceCapabilities:
         """Return declared or verified capabilities without I/O."""
 
         return self._state.capabilities()
@@ -451,15 +470,17 @@ class DeviceRuntime:
     ) -> HandSnapshot:
         """Wait for a visible cache revision without accessing the transport."""
 
-        changed = self._snapshot_store.wait_for_aged_change(
+        changed = self._snapshot_store.wait_for_change(
             connection_generation=previous.connection_generation,
             snapshot_sequence=previous.snapshot_sequence,
             timeout_s=timeout,
-            captured_at=self._clock.time,
-            monotonic_now=self._clock.monotonic,
             wake_on_command_feedback=wake_on_command_feedback,
         )
-        return self.get_snapshot() if changed is None else changed
+        return (
+            self.get_snapshot()
+            if changed is None
+            else replace(changed, captured_at=self._clock.time())
+        )
 
     def get_health(self) -> HealthStatus:
         """Return cached runtime/transport metrics without device traffic."""
@@ -493,7 +514,8 @@ class DeviceRuntime:
                 operation=operation,
                 model=self._state.declared.model,
             )
-        if not self._state.ready():
+        if not self._state.admitting():
+            self._transactions.raise_if_rejected()
             raise DeviceNotReadyError(
                 f"{operation} requires a verified connection",
                 operation=operation,
@@ -521,7 +543,7 @@ class DeviceRuntime:
                 )
             self._clock.wait(ticket.event, remaining)
         if ticket.error is not None:
-            raise ticket.error
+            raise fresh_error(ticket.error)
 
     def _cleanup_failed_open(self) -> None:
         self.close()

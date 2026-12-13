@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from ...api.device_info import DeviceInfo, VersionField
+from ...api._device_info import DeviceInfo, VersionField
+from ...api._readings import SampleMeta
 from ...api.enums import HandSide
 from ...api.errors import IdentityMismatchError, ProtocolError
-from ...api.readings import SampleMeta
 from ...capabilities.types import DeviceCapabilities
 from ..base import IdentityResult, ProtocolTransaction, ResponseProgress
 from .codec import (

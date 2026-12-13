@@ -5,9 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..api._force_names import validate_force_field
+from ..api._readings import TactileSensorMetadata
 from ..api.enums import HandSide, JointMotionType, ProtocolKind, TransportKind
 from ..api.errors import ValidationError
-from ..api.readings import TactileSensorMetadata
 from .force import ForceFieldCapability, force_field_capabilities
 from .ranges import NumericRange, PercentMapping, PhysicalAngleMapping
 from .values import (
@@ -214,8 +214,12 @@ class OperationCapabilities:
             )
 
 
+class _CapabilityViews:
+    __slots__ = ("_force_fields",)
+
+
 @dataclass(frozen=True, slots=True)
-class DeviceCapabilities:
+class DeviceCapabilities(_CapabilityViews):
     """Complete immutable capability profile selected for one hand endpoint."""
 
     identity: IdentityCapability
@@ -354,7 +358,11 @@ class DeviceCapabilities:
     @property
     def force_fields(self) -> tuple[ForceFieldCapability, ...]:
         """Describe field support and shared queries without device I/O."""
-        return force_field_capabilities(self)
+        cached = getattr(self, "_force_fields", None)
+        if cached is None:
+            cached = force_field_capabilities(self)
+            object.__setattr__(self, "_force_fields", cached)
+        return cached
 
     def force_field(self, name: str) -> ForceFieldCapability:
         """Return one field, including an explicit unsupported declaration."""

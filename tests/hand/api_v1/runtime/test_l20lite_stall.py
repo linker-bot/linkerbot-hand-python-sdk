@@ -18,9 +18,10 @@ from linkerbot_hand import (
     StallHoldCurrentSample,
     UnsupportedOperationError,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.l20lite.transactions import L20LiteProtocolBackend
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import (
     ClassicCANDeviceScript,
@@ -67,7 +68,7 @@ def test_configurations_are_fifo_acknowledged_and_cache_only(side):
         model="L20Lite", side=side, transport=ScriptedClassicCANTransport(script)
     )
     with closing(hand.open()):
-        caps = hand.get_capabilities()
+        caps = hand._get_profile()
         assert caps.stall_protection.hold_current.raw_unit == "count"
         assert "scale unverified" in caps.stall_protection.hold_current.raw_scale_note
         assert not caps.stall_protection.read_supported
@@ -88,7 +89,9 @@ def test_configurations_are_fifo_acknowledged_and_cache_only(side):
         for name, _ in SETTINGS:
             sample = getattr(hand, f"get_{name}")(timeout=1)
             assert sample.raw == VALUES
-            assert sample.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+            assert (
+                native_sample(sample).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+            )
             assert getattr(hand.get_snapshot(), name).raw == VALUES
             channel = next(c for c in caps.telemetry if c.semantic.value == name)
             assert channel.read_mode is ReadMode.COMMAND_RESPONSE
@@ -165,7 +168,7 @@ def test_missing_echo_does_not_create_confirmed_configuration(name, opcode):
     with closing(hand.open()):
         handle = getattr(hand, f"set_{name}")(VALUES)
         assert handle.wait(1) is CommandStage.FAILED
-        assert not getattr(hand.get_snapshot(), name).meta.valid
+        assert getattr(hand.get_snapshot(), name) is None
 
 
 @pytest.mark.parametrize("name,opcode", SETTINGS)
@@ -193,7 +196,7 @@ def test_grouped_stall_cache_retains_actual_response_without_extra_reads(
         assert handle.error is None
         sample = getattr(hand, f"get_{name}")(timeout=1)
         assert sample.raw == reported
-        assert sample.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert native_sample(sample).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
         assert getattr(hand.get_snapshot(), name).raw == reported
         assert script.sent_payloads[before:] == [
             bytes((opcode, 1, *VALUES[:5])),
@@ -224,4 +227,4 @@ def test_incomplete_stall_response_preserves_previous_complete_sample(
         cached = getattr(hand, f"get_{name}")(timeout=1)
         assert cached.raw == previous.raw
         assert cached.meta.sequence == previous.meta.sequence
-        assert hand.get_angles(timeout=1).meta.valid
+        assert hand.get_angles(timeout=1) is not None

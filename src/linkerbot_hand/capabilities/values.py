@@ -264,7 +264,7 @@ class StallProtectionCapability:
 
     channels: tuple[str, ...]
     detection_time: StallFieldCapability
-    threshold: StallFieldCapability
+    threshold: StallFieldCapability | None
     hold_current: StallFieldCapability
     physical_semantics_confidence: Confidence
     safety_range_verified: bool
@@ -274,6 +274,8 @@ class StallProtectionCapability:
     def __post_init__(self) -> None:
         _validate_channels(self.channels)
         for name in ("detection_time", "threshold", "hold_current"):
+            if name == "threshold" and self.threshold is None:
+                continue
             if not isinstance(getattr(self, name), StallFieldCapability):
                 raise ValidationError(f"{name} must be StallFieldCapability")
         if not isinstance(self.physical_semantics_confidence, Confidence):

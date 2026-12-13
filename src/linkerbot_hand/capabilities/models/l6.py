@@ -4,7 +4,6 @@ from ...api.commands import AckSupport
 from ...api.enums import (
     Confidence,
     HandSide,
-    JointMotionType,
     ReadMode,
     SampleProjection,
     TransportKind,
@@ -18,18 +17,18 @@ from ..types import (
     StallProtectionCapability,
     TelemetrySemantic,
 )
+from ._common import SIX_AXIS_JOINT_NAMES as _JOINT_NAMES
 from ._common import (
     U8_RANGE,
     angle_command,
     angle_telemetry,
     command,
     identity,
-    joint,
+    six_axis_joints,
     telemetry,
     transport,
 )
 
-_JOINT_NAMES = ("thumb_flex", "thumb_abd", "index", "middle", "ring", "pinky")
 _FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 _NONZERO_U8_RANGE = NumericRange(1, 255, integer_only=True, step=1)
 _POSITION_KP_RANGE = NumericRange(0, 200, integer_only=True, step=1)
@@ -88,19 +87,7 @@ _CONTROL_FIELDS = (
 def declared_capabilities(side: HandSide) -> DeviceCapabilities:
     """Return immutable, unverified L6 metadata for ``side``."""
 
-    joints = tuple(
-        joint(
-            index,
-            name,
-            JointMotionType.ABDUCTION if index == 1 else JointMotionType.FLEXION,
-            U8_RANGE,
-            raw_at_zero=0,
-            raw_at_hundred=255,
-            zero_label="toward_thumb_web" if index == 1 else "flexed",
-            hundred_label="away_from_thumb_web" if index == 1 else "extended",
-        )
-        for index, name in enumerate(_JOINT_NAMES)
-    )
+    joints = six_axis_joints()
     stall = StallProtectionCapability(
         channels=_JOINT_NAMES,
         detection_time=StallFieldCapability(
@@ -138,7 +125,7 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
         read_supported=True,
         write_supported=True,
     )
-    assert stall.hold_current is not None
+    assert stall.threshold is not None
     return DeviceCapabilities(
         identity=identity(
             "L6",

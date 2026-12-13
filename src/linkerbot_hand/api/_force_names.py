@@ -5,7 +5,21 @@ from typing import Literal, TypeAlias
 from .errors import ValidationError
 
 ForceField: TypeAlias = Literal[
-    "fn", "fns", "ft", "fts", "fd", "fds", "px", "xyz", "xs", "ys", "zs", "t"
+    "fn",
+    "fns",
+    "ft",
+    "fts",
+    "fd",
+    "fds",
+    "px",
+    "xyz",
+    "xs",
+    "ys",
+    "zs",
+    "t",
+    "x",
+    "y",
+    "z",
 ]
 FORCE_FIELDS: tuple[ForceField, ...] = (
     "fn",
@@ -20,8 +34,22 @@ FORCE_FIELDS: tuple[ForceField, ...] = (
     "ys",
     "zs",
     "t",
+    "x",
+    "y",
+    "z",
 )
 DEFAULT_FORCE_FIELDS: tuple[ForceField, ...] = ("fn", "fns")
+
+
+def _force_field_unit(name: str, data_unit: str | None) -> str | None:
+    """Share existing descriptor units without inventing direction/proximity units."""
+    if name == "t":
+        return "degC"
+    return (
+        data_unit
+        if name in {"fn", "fns", "ft", "fts", "xyz", "xs", "ys", "zs", "x", "y", "z"}
+        else None
+    )
 
 
 def validate_force_field(name: str) -> None:

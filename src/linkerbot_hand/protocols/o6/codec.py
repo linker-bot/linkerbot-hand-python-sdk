@@ -1,6 +1,6 @@
 """O6 opcode and semantic mappings."""
 
-from ...api.readings import O6FaultStatus
+from ...api._readings import O6FaultStatus
 from ...capabilities.types import CommandSemantic, TelemetrySemantic
 
 

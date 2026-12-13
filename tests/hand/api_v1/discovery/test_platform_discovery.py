@@ -1,5 +1,6 @@
 """Cross-backend identity, reconstruction, deadline and cleanup integration."""
 
+import json
 from dataclasses import replace
 
 import can
@@ -7,6 +8,7 @@ import pytest
 
 from linkerbot_hand import (
     DiscoveryChannel,
+    DiscoveryEnumeration,
     HandSide,
     MiniCANFDDiscoverySource,
     PCANDiscoverySource,
@@ -14,18 +16,30 @@ from linkerbot_hand import (
     TransportKind,
     discover_hands,
 )
-from linkerbot_hand.discovery import sources
+from linkerbot_hand.discovery import socketcan, sources
 from linkerbot_transport import TransportState
 from linkerbot_transport.can import CANTransport
 from linkerbot_transport.canfd import CANFDTransport, PythonCANFDTransport
 from linkerbot_transport.testing import FakeDispatcher
-from tests.hand.api_v1.runtime.classic_can_fake import make_script
+from tests.hand.api_v1.runtime.classic_can_fake import (
+    ScriptedClassicCANTransport,
+    make_script,
+)
 from tests.hand.api_v1.runtime.l30_canfd_fake import L30DeviceScript
 from tests.hand.api_v1.runtime.o20_canfd_fake import O20DeviceScript
 from tests.hand.api_v1.runtime.o30_canfd_fake import O30DeviceScript
 
 from .test_discovery import _FAST, _empty_transport, _fd_channel, _Source
 from .test_platform_sources import enumerators  # noqa: F401 - shared pytest fixture
+
+
+class CollectionClock:
+    from linkerbot_hand.runtime._clock import SystemClock
+
+    monotonic = staticmethod(SystemClock.monotonic)
+    wait = staticmethod(SystemClock.wait)
+    time_ns = staticmethod(lambda: 1_234_567_890)
+    time = staticmethod(lambda: 1.23456789)
 
 
 class PeerDispatcher(FakeDispatcher):
@@ -78,11 +92,13 @@ def test_all_classic_models_discover_and_reconstruct_through_pcan(monkeypatch, m
     assert candidate.transport.connection_key.interface_type == "pcan"
     assert all(d.stop_count == 1 for d in dispatchers)
     count = len(dispatchers)
-    hand = candidate.create_hand_device()
+    hand = candidate.create_hand_device(clock=CollectionClock())
     assert len(dispatchers) == count
     hand.open()
     try:
         assert len(dispatchers) == count + 1
+        stamp = hand.get_angles(timeout=1).meta.collected_at
+        assert (stamp.sec, stamp.nanosec) == (1, 234_567_890)
     finally:
         hand.close()
 
@@ -109,11 +125,13 @@ def test_all_fd_models_discover_and_reconstruct_through_usb_sources(
     key = candidate.transport.connection_key
     assert candidate.transport.create_transport().pool_key == key
     count = len(dispatchers)
-    hand = candidate.create_hand_device()
+    hand = candidate.create_hand_device(clock=CollectionClock())
     assert len(dispatchers) == count
     hand.open()
     try:
         assert len(dispatchers) == count + 1
+        stamp = hand.get_angles(timeout=1).meta.collected_at
+        assert (stamp.sec, stamp.nanosec) == (1, 234_567_890)
     finally:
         hand.close()
 
@@ -162,6 +180,105 @@ def test_default_entry_keeps_one_backend_failure_and_probes_another(monkeypatch)
     report = discover_hands(replace(_FAST, backends=("pcan", "slcan")))
     assert report.require_one().model == "O30"
     assert report.failures[0].backend == "pcan"
+
+
+@pytest.mark.parametrize("selection", ["default", "channel", "backend"])
+def test_socketcan_identity_discovery_without_minicanfd_library(monkeypatch, selection):
+    from unittest.mock import Mock
+
+    from linkerbot_transport.canfd import ctypes_backend
+    from linkerbot_transport.errors import TransportError
+
+    monkeypatch.delenv("LINKERBOT_CANFD_LIB", raising=False)
+    monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
+    channel = DiscoveryChannel("socketcan", "can0", TransportKind.CAN)
+    monkeypatch.setattr(
+        sources.SocketCANDiscoverySource,
+        "enumerate_channels",
+        lambda self, config: DiscoveryEnumeration((channel,)),
+    )
+    transports = []
+
+    def create_transport(self, found, wire):
+        assert found is channel and wire is TransportKind.CAN
+        transport = ScriptedClassicCANTransport(make_script("O6", HandSide.RIGHT))
+        transports.append(transport)
+        return transport
+
+    monkeypatch.setattr(
+        sources.SocketCANDiscoverySource, "create_transport", create_transport
+    )
+    loader = Mock(side_effect=TransportError("libcanbus.so unavailable"))
+    monkeypatch.setattr(ctypes_backend, "_load_library", loader)
+    config = replace(
+        _FAST,
+        channels=("can0",) if selection == "channel" else None,
+        backends=("socketcan",) if selection == "backend" else None,
+    )
+    report = discover_hands(config)
+    candidate = report.require_one()
+    assert candidate.model == "O6" and candidate.side is HandSide.RIGHT
+    assert candidate.channel.name == "can0"
+    assert candidate.device_info.firmware_version.text == "3.1.2"
+    assert all(
+        transport.get_health().state is TransportState.CLOSED
+        for transport in transports
+    )
+    if selection == "default":
+        loader.assert_called_once_with(None)
+        assert report.failures[0].code == "library"
+    else:
+        loader.assert_not_called()
+        assert not report.failures
+
+
+@pytest.mark.parametrize("channels", [None, ("can0", "can1")])
+def test_down_socketcan_link_keeps_active_hand_discovery_and_reads(
+    monkeypatch, channels
+):
+    monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
+    payload = json.dumps(
+        [
+            {
+                "ifname": name,
+                "mtu": 16,
+                "flags": ["UP", "LOWER_UP"] if name == "can0" else ["NOARP"],
+                "linkinfo": {
+                    "info_kind": "can",
+                    "info_data": {"bittiming": {"bitrate": 1_000_000}},
+                },
+            }
+            for name in ("can0", "can1")
+        ]
+    )
+    monkeypatch.setattr(socketcan, "_run_command", lambda command: payload)
+    script = make_script("O6", HandSide.RIGHT)
+    transports = []
+
+    def create_transport(self, channel, wire):
+        assert channel.name == "can0" and wire is TransportKind.CAN
+        transport = ScriptedClassicCANTransport(script)
+        transports.append(transport)
+        return transport
+
+    monkeypatch.setattr(
+        sources.SocketCANDiscoverySource, "create_transport", create_transport
+    )
+    report = discover_hands(replace(_FAST, backends=("socketcan",), channels=channels))
+    candidate = report.require_one()
+    assert candidate.channel.name == "can0" and candidate.model == "O6"
+    assert len(report.failures) == 1
+    assert report.failures[0].code == "interface_down"
+    assert report.failures[0].native_channel == "can1"
+    assert all(t.get_health().state is TransportState.CLOSED for t in transports)
+
+    hand = candidate.create_hand_device(clock=CollectionClock())
+    try:
+        hand.open()
+        assert hand.get_angles(timeout=1).raw == (10, 20, 30, 40, 50, 60)
+    finally:
+        hand.close()
+    assert all(t.get_health().state is TransportState.CLOSED for t in transports)
 
 
 def test_exhausted_enumeration_budget_never_opens_transport():

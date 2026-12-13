@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -148,7 +148,10 @@ def test_o20_commands_use_17_slots_and_never_claim_device_ack() -> None:
     assert not angles.terminal_acknowledges_command
 
 
-def test_o20_complete_tactile_transaction_accepts_out_of_order_and_padding() -> None:
+@pytest.mark.parametrize("leading_byte", [0, 1])
+def test_o20_complete_tactile_transaction_accepts_out_of_order_and_padding(
+    leading_byte: int,
+) -> None:
     capabilities = _capabilities()
     transaction = O20ProtocolBackend(HandSide.RIGHT).read_transaction(
         TelemetrySemantic.FORCE,
@@ -160,7 +163,7 @@ def test_o20_complete_tactile_transaction_accepts_out_of_order_and_padding() -> 
         matrix = bytes((finger * 20 + index) & 0xFF for index in range(72))
         responses.extend(
             (
-                _response(1, first, b"\x01" + matrix[:63]),
+                _response(1, first, bytes((leading_byte,)) + matrix[:63]),
                 _response(1, first + 1, matrix[63:] + b"\x00\x00\x00"),
             )
         )
@@ -172,7 +175,10 @@ def test_o20_complete_tactile_transaction_accepts_out_of_order_and_padding() -> 
     assert progress is not None and progress.complete
     assert isinstance(progress.result, SamplePayload)
     assert len(progress.result.tactile) == 5
-    assert progress.result.tactile[0].online is True
+    assert all(
+        set(asdict(matrix)) == {"name", "rows", "columns", "raw"}
+        for matrix in progress.result.tactile
+    )
     assert progress.result.tactile[0].raw[0] == tuple(range(6))
     assert progress.result.tactile[4].raw[-1][-1] == (80 + 71) & 0xFF
 

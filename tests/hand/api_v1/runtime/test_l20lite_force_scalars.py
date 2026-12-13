@@ -13,12 +13,12 @@ from linkerbot_hand import (
     ProtocolError,
     TelemetrySemantic,
     TimeoutError,
-    UnsupportedFirmwareError,
     UnsupportedOperationError,
-    get_declared_capabilities,
 )
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.l20lite.transactions import L20LiteProtocolBackend
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ScriptedClassicCANTransport, make_script, wait_until
 
@@ -42,14 +42,14 @@ def test_single_category_has_exactly_one_request_and_five_raw_values(
     count = len(script.sent_payloads)
     sample = hand.get_force(name)
     assert script.sent_payloads[count:] == [bytes((opcode,))]
-    assert sample.fn is None and sample.status("fn") == "not_read"
+    assert sample.fn is None and native_sample(sample).status("fn") == "not_read"
     assert tuple(field.name for field in sample.fields) == (name,)
     assert sample.field(name).raw == tuple(
         (value,) for value in script.readings[opcode]
     )
-    assert sample.field(name).units == ("count",) * 5
-    assert sample.field(name).encodings == ("u8",) * 5
-    assert sample.field(name).sensor_names == (
+    assert native_sample(sample.field(name)).units == ("count",) * 5
+    assert native_sample(sample.field(name)).encodings == ("u8",) * 5
+    assert native_sample(sample.field(name)).sensor_names == (
         "thumb",
         "index",
         "middle",
@@ -80,7 +80,10 @@ def test_direction_sentinel_and_reserved_codes_are_preserved_but_invalid(device)
     field = hand.get_force("fds").fds
     assert field.raw == ((0,), (127,), (128,), (254,), (255,))
     assert field.valid_values == ((True,), (True,), (False,), (False,), (False,))
-    assert "359" in field.scale_note and "360" in field.scale_note
+    assert (
+        "359" in native_sample(field).scale_note
+        and "360" in native_sample(field).scale_note
+    )
 
 
 @pytest.mark.parametrize("name,opcode", CATEGORIES)
@@ -106,33 +109,43 @@ def test_wrong_length_and_unrelated_response_never_produce_a_sample(
         transaction.consume(response)
 
 
-def test_unsupported_scalar_stops_itself_only_and_reconnect_reprobes(device):
+def test_missing_scalar_pauses_itself_and_manual_retry_resumes(device):
     hand, script = device
     script.unsupported_queries.add(0x20)
     hand.start_polling(
         PollingPlan(force_fn_hz=5, force_fns_hz=20, force_px_hz=10, angles_hz=20)
     )
     wait_until(
-        lambda: hand.get_capabilities().force_field("fns").firmware_unsupported,
+        lambda: (
+            next(
+                c for c in hand.get_health().channels if c.channel == "force_fns"
+            ).paused
+        ),
         timeout_s=2,
     )
     assert script.read_counts[0x20] == 3
     assert hand.get_health().connected
-    assert hand.get_snapshot().force.status("fns") == "unsupported"
+    assert native_sample(hand.get_snapshot().force).status("fns") == "not_read"
     old_sequence = hand.get_snapshot().force.px.meta.sequence
     wait_until(lambda: hand.get_snapshot().force.px.meta.sequence > old_sequence)
     assert script.read_counts[0x20] == 3
     assert hand.get_snapshot().force.fn is not None
-    with pytest.raises(UnsupportedFirmwareError):
+    with pytest.raises(TimeoutError):
         hand.get_force("fns")
-    # Defaults tolerate the already identified absent scalar.
-    sample = hand.get_force()
-    assert sample.fn is not None and sample.status("fns") == "unsupported"
-    hand.stop_polling()
+    assert (
+        TelemetrySemantic.FORCE_FNS
+        not in hand._get_profile().firmware_unsupported_telemetry
+    )
     script.unsupported_queries.clear()
-    hand.recover(timeout=1)
-    assert hand.get_capabilities().force_field("fns").supported
-    assert hand.get_force("fns").fns.meta.valid
+    assert hand.get_force("fns").fns is not None
+    wait_until(
+        lambda: (
+            not next(
+                c for c in hand.get_health().channels if c.channel == "force_fns"
+            ).paused
+        )
+    )
+    hand.stop_polling()
 
 
 def test_successful_scalar_timeout_preserves_original_complete_sample(device):
@@ -142,12 +155,15 @@ def test_successful_scalar_timeout_preserves_original_complete_sample(device):
     for _ in range(3):
         with pytest.raises(TimeoutError):
             hand.get_force("px", timeout=0.3)
-    assert hand.get_capabilities().force_field("px").supported
+    assert hand._get_profile().force_field("px").supported
     last = hand.get_snapshot().force.px
     assert last.raw is first.raw
     assert last.meta.collected_at == first.meta.collected_at
     assert last.meta.sequence == first.meta.sequence
-    assert last.meta.stale and hand.get_health().connected
+    assert next(
+        c for c in hand.get_health().channels if c.channel == "force_px"
+    ).data_age.stale
+    assert hand.get_health().connected
 
 
 def test_total_timeout_does_not_restart_for_next_category(device):
@@ -166,7 +182,7 @@ def test_total_timeout_does_not_restart_for_next_category(device):
 def test_l20lite_rates_are_independent_and_never_use_per_finger_scalar_codes(device):
     hand, script = device
     rates = resolve_poll_rates(
-        PollingPlan(force_hz=20, force_px_hz=5), hand.get_capabilities()
+        PollingPlan(force_hz=20, force_px_hz=5), hand._get_profile()
     )
     assert rates == {
         TelemetrySemantic.FORCE: 20,

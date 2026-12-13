@@ -13,6 +13,7 @@ from linkerbot_hand.api import (
     UnsupportedOperationError,
 )
 from linkerbot_hand.api.errors import ValidationError
+from linkerbot_hand.capabilities.ranges import NumericRange
 from linkerbot_hand.capabilities.registry import (
     SUPPORTED_MODELS,
     get_declared_capabilities,
@@ -27,6 +28,24 @@ from linkerbot_hand.conversion.percent import (
     raw_angles_within_declared_range,
     validate_raw_angles,
 )
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (0, True),
+        (255, True),
+        (-1, False),
+        (256, False),
+        (1.0, False),
+        (True, False),
+        (float("nan"), False),
+        (float("inf"), False),
+        (10**400, False),
+    ],
+)
+def test_integer_range_retains_exact_type_and_boundaries(value, expected):
+    assert NumericRange(0, 255, integer_only=True).contains(value) is expected
 
 
 @pytest.mark.parametrize(
@@ -251,7 +270,6 @@ def test_decoded_statuses_matches_the_o30_read_table() -> None:
     ("model", "side"),
     [
         ("o20", "right"),
-        ("l30", None),
     ],
 )
 def test_models_without_fault_bit_decoder_do_not_advertise_one(
@@ -268,7 +286,7 @@ def test_models_without_fault_bit_decoder_do_not_advertise_one(
         ("l6", "right", SampleProjection.TACTILE_MATRIX),
         ("o6", "right", SampleProjection.TACTILE_MATRIX),
         ("l20lite", "right", SampleProjection.TACTILE_MATRIX),
-        ("l20", "right", SampleProjection.TACTILE_MATRIX),
+        ("l20", "right", SampleProjection.TACTILE_DESCRIPTOR),
         ("o20", "right", SampleProjection.TACTILE_MATRIX),
         ("l30", None, SampleProjection.TACTILE_MATRIX),
         ("o30", "right", SampleProjection.TACTILE_DESCRIPTOR),
@@ -311,7 +329,7 @@ def test_force_projection_is_declared_not_inferred(
         ("l6", "left", False),
         ("o6", "left", False),
         ("l20lite", "left", False),
-        ("l20", "left", False),
+        ("l20", "left", True),
         ("o20", "left", False),
         ("l30", None, False),
         ("o30", "left", True),
@@ -404,7 +422,7 @@ def test_o30_stall_contract_maps_only_installed_channels() -> None:
     assert capabilities.operations.read_stall_protection
     assert capabilities.operations.write_stall_protection
     assert stall.detection_time.raw_encoding == "u8_v25_object"
-    assert stall.threshold.raw_encoding == "u8_v25_object"
+    assert stall.threshold is None
     assert stall.hold_current.raw_encoding == "u8_v25_object"
 
 

@@ -173,9 +173,10 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
             telemetry(
                 TelemetrySemantic.FORCE,
                 _FINGERS,
-                "u8",
-                shape=(5, 12, 6),
-                raw_range=U8_RANGE,
+                "descriptor",
+                shape=(5,),
+                force_fields=("fn", "fns"),
+                raw_range=None,
                 raw_unit="count",
                 raw_scale_note=(
                     "raw tactile sensor count; physical calibration unknown; "
@@ -185,7 +186,7 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
                 recommended_hz=30,
                 stale_after_s=0.1,
                 estimated_transaction_s=0.02,
-                payload_projection=SampleProjection.TACTILE_MATRIX,
+                payload_projection=SampleProjection.TACTILE_DESCRIPTOR,
             ),
             telemetry(
                 TelemetrySemantic.TEMPERATURES,

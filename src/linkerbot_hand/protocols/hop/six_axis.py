@@ -1,10 +1,10 @@
-"""Six-axis HOP backend, using installed V36 positions without hole writes."""
+"""Six-axis HOP backend with one FD range or bounded classic CAN ranges."""
 
 from __future__ import annotations
 
+from ...api._readings import RawNumber
 from ...api.enums import DataOrigin, HandSide
 from ...api.errors import ProtocolError, UnsupportedOperationError
-from ...api.readings import RawNumber
 from ...capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from .backend import HOPBackend
@@ -63,10 +63,18 @@ def vector_transaction(
     semantic: TelemetrySemantic | None = None,
     values: tuple[RawNumber, ...] | None = None,
 ) -> ProtocolTransaction:
-    """Publish/ACK only after both ranges; writes are not mechanically atomic."""
+    """Use one FD range, or classic ranges fitting whole values in five bytes."""
     width = 2 if main_index in (0x21, 0x23) else 1
     received: dict[int, int] = {}
-    spans = ((5, 1), (10, 5))
+    if addressing.can_fd:
+        spans = ((5, 10),)
+    else:
+        per_frame = 5 // width
+        spans = tuple(
+            (offset, min(per_frame, start + count - offset))
+            for start, count in ((5, 1), (10, 5))
+            for offset in range(start, start + count, per_frame)
+        )
 
     def stage(index: int) -> ProtocolTransaction:
         start, count = spans[index]
@@ -89,7 +97,9 @@ def vector_transaction(
             )
         else:
             payload = b"".join(
-                int(values[POSITIONS.index(pos)]).to_bytes(width, "little")
+                int(values[POSITIONS.index(pos)] if pos in POSITIONS else 0).to_bytes(
+                    width, "little"
+                )
                 for pos in range(start, start + count)
             )
             message = build_write_message(
@@ -116,7 +126,6 @@ def vector_transaction(
             result = None
             if index == len(spans) - 1 and semantic is not None:
                 raw = tuple(received[pos] for pos in POSITIONS)
-                telemetry = capabilities.telemetry_channel(semantic)
                 result = SamplePayload(
                     semantic=semantic,
                     raw=raw,
@@ -127,15 +136,10 @@ def vector_transaction(
                         if rts
                         else DataOrigin.DEVICE_RESPONSE
                     ),
-                    within_declared_range=(
-                        telemetry is None
-                        or telemetry.raw_range is None
-                        or all(telemetry.raw_range.contains(v) for v in raw)
-                    ),
                     fault_statuses=decode_fault_statuses(raw)
                     if semantic is TelemetrySemantic.FAULTS
                     else (),
-                )
+                )._with_checked_range(capabilities)
             return ResponseProgress(
                 matched=True,
                 complete=True,
@@ -152,7 +156,9 @@ def vector_transaction(
             response_consumer=consume,
             response_acknowledges_command=values is not None,
             late_response_guard_s=0.01,
-            next_transaction_factory=(lambda: stage(index + 1)) if index == 0 else None,
+            next_transaction_factory=(lambda: stage(index + 1))
+            if index + 1 < len(spans)
+            else None,
         )
 
     return stage(0)

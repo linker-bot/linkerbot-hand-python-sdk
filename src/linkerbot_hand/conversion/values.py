@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 
+from ..api._readings import RawNumber
 from ..api.enums import Quantization
 from ..api.errors import UnsupportedOperationError, ValidationError
-from ..api.readings import RawNumber
 from ..capabilities.ranges import is_finite_number
 from ..capabilities.values import CommandCapability
 

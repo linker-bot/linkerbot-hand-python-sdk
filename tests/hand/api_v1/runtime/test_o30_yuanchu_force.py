@@ -23,6 +23,7 @@ from linkerbot_hand import (
 from linkerbot_hand.api.errors import ProtocolError
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
 from linkerbot_hand.protocols.hop.sensors import parse_tactile_descriptor
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport, SensorFinger
 from .o30_classic_fake import ClassicO30Transport
@@ -51,6 +52,23 @@ class YuanChuScript(O30DeviceScript):
                 -selected_sensor,
             ),
         )
+
+
+def test_projection_preserves_duplicate_descriptor_fields_in_source_order():
+    class RepeatedFieldsScript(YuanChuScript):
+        def _sensor_finger(self, selected_sensor):
+            return replace(
+                super()._sensor_finger(selected_sensor),
+                descriptor_text="Fn_U8_1;Fn_U8_2;Rsv_U8_1;FnS_U16_1",
+                data=struct.pack("<4BH", selected_sensor, 2, 3, 99, 4097),
+            )
+
+    with closing(make_hand(RepeatedFieldsScript()).open()) as hand:
+        sample = hand.get_force("fn", "fns", timeout=3)
+        assert sample.fn.raw == tuple((i, 2, 3) for i in range(1, 6))
+        assert sample.fns.raw == ((4097,),) * 5
+        assert tuple(field.name for field in sample.fields) == ("fn", "fns")
+        assert all(sensor.fields[2].values == (99,) for sensor in sample.sensors)
 
 
 def make_hand(script, classic=False, side=HandSide.RIGHT):
@@ -97,16 +115,29 @@ def test_yuanchu_fields_repeated_reads_and_control(classic, side):
             assert sample.ys.raw[index - 1] == (2**31 - 1,)
             assert sample.zs.raw[index - 1] == (-100 * index,)
             assert sample.t.raw[index - 1] == (-index,)
-        assert sample.xyz.valid_values == ((True,) * 19,) * 5
-        assert sample.xyz.units == sample.xs.units == ("0.01N",) * 5
-        assert sample.t.units == ("degC",) * 5
-        assert sample.xyz.encodings == ("I32",) * 5
-        assert sample.t.encodings == ("I8",) * 5
-        assert all(sample.status(name) == "available" for name in SELECTORS)
-        assert hand.get_capabilities().force_field("xyz").shared_fields == SELECTORS
+        assert sample.xyz.valid_values is None
+        assert (
+            native_sample(sample.xyz).units
+            == native_sample(sample.xs).units
+            == ("0.01N",) * 5
+        )
+        assert native_sample(sample.t).units == ("degC",) * 5
+        assert native_sample(sample.xyz).encodings == ("I32",) * 5
+        assert native_sample(sample.t).encodings == ("I8",) * 5
+        assert all(
+            native_sample(sample).status(name) == "available" for name in SELECTORS
+        )
+        assert (
+            tuple(
+                field.name
+                for field in hand._get_profile().force_fields
+                if field.supported
+            )
+            == SELECTORS
+        )
         second = hand.get_force("t", timeout=3)
         assert second.meta.sequence > sample.meta.sequence
-        assert second.xyz.raw == sample.xyz.raw  # same native read returns all fields
+        assert second.xyz is None  # public result contains only selected temperature
         assert hand.get_snapshot().force.xyz.raw == sample.xyz.raw
         automatic = hand.get_force(timeout=3)
         assert automatic.requested_fields == SELECTORS
@@ -122,7 +153,7 @@ def test_yuanchu_fields_repeated_reads_and_control(classic, side):
                 tactile = pool.submit(hand.get_force, "xyz", timeout=3)
                 angles = pool.submit(hand.get_angles, timeout=3)
                 assert tactile.result().xyz.raw == sample.xyz.raw
-                assert angles.result().meta.valid
+                assert angles.result() is not None
             assert (
                 hand.set_angles((30,) * 20).wait(timeout=3) is CommandStage.ACKNOWLEDGED
             )
@@ -151,7 +182,7 @@ def test_legacy_force_fields_and_defaults_are_unchanged(variant, classic):
         )
         assert sample.requested_fields == expected
         assert tuple(field.name for field in sample.fields) == expected
-        assert sample.fn.units == (
+        assert native_sample(sample.fn).units == (
             ("N",) * 5 if variant == "TASHAN_GATHER" else ("g",) * 5
         )
         assert sample.fn.raw[1] == (
@@ -172,12 +203,12 @@ def test_mixed_sensors_preserve_absence_and_per_sensor_units():
             return super()._sensor_finger(selected_sensor)
 
     with closing(make_hand(Mixed()).open()) as hand:
-        sample = hand.get_force("xyz", "fn", timeout=3)
+        sample = hand.get_force("xyz", "fn", "t", timeout=3)
         assert sample.xyz.raw[1:3] == (None, None)
-        assert sample.xyz.valid_values[1:3] == (None, None)
-        assert sample.t.units == ("degC", None, None, "degC", "degC")
+        assert sample.xyz.valid_values is None
+        assert native_sample(sample.t).units == ("degC", None, None, "degC", "degC")
         assert sample.fn.raw[0] is None
-        assert sample.fn.units[1] == "g"
+        assert native_sample(sample.fn).units[1] == "g"
 
 
 def test_length_error_does_not_publish_partial_sample():
@@ -189,8 +220,8 @@ def test_length_error_does_not_publish_partial_sample():
     with closing(make_hand(BadLength()).open()) as hand:
         with pytest.raises(ProtocolError, match="device reports"):
             hand.get_force("xyz", timeout=1)
-        assert not hand.get_snapshot().force.meta.valid
-        assert hand.get_angles(timeout=1).meta.valid
+        assert hand.get_snapshot().force is None
+        assert hand.get_angles(timeout=1) is not None
 
 
 def test_no_sensor_is_still_unsupported():
@@ -204,7 +235,7 @@ def test_no_sensor_is_still_unsupported():
 def test_rates_share_one_physical_query_including_automatic_force_rate():
     with closing(make_hand(YuanChuScript()).open()) as hand:
         hand.get_force("xyz", timeout=1)
-        caps = hand.get_capabilities()
+        caps = hand._get_profile()
         plan = PollingPlan(force_xyz_hz=10, force_xs_hz=20, force_t_hz=5)
         assert resolve_poll_rates(plan, caps) == {TelemetrySemantic.FORCE: 20}
         assert resolve_poll_rates(PollingPlan(force_hz=10), caps) == {
@@ -251,3 +282,36 @@ def test_captured_left_hand_press_decodes_through_public_api():
         assert sample.xs.raw[0] == (52,)
         assert sample.ys.raw[0] == sample.zs.raw[0] == (0,)
         assert sample.t.raw[0] == (38,)
+
+
+@pytest.mark.parametrize("classic", [False, True])
+def test_independent_xyz_axes_keep_native_fields_and_share_the_query(classic):
+    class SeparateAxes(YuanChuScript):
+        def _sensor_finger(self, selected_sensor):
+            return replace(
+                super()._sensor_finger(selected_sensor),
+                descriptor_text="x_I16_19;y_I16_19;z_I16_19",
+                data=struct.pack("<57h", *range(-28, 29)),
+            )
+
+    with closing(make_hand(SeparateAxes(), classic).open()) as hand:
+        info = hand.get_sensor_info()["thumb"]
+        assert info.fields == ("x", "y", "z")
+        assert info.units == ("0.01N",) * 3
+        assert sum(map(sum, info.layout)) == 19
+        sample = hand.get_force(timeout=3)
+        assert tuple(field.name for field in sample.fields) == ("x", "y", "z")
+        assert sample.xyz is None and sample.fn is None
+        for name, start in zip(("x", "y", "z"), (-28, -9, 10), strict=True):
+            field = getattr(sample, name)
+            assert field.raw == (tuple(range(start, start + 19)),) * 5
+            assert field.units == ("0.01N",) * 5
+        selected = hand.get_force("y", timeout=3)
+        assert selected.y.raw == sample.y.raw and selected.x is None
+        caps = hand._get_profile()
+        assert resolve_poll_rates(PollingPlan(force_hz=30), caps) == {
+            TelemetrySemantic.FORCE: 30
+        }
+        assert resolve_poll_rates(
+            PollingPlan(force_x_hz=10, force_y_hz=20, force_z_hz=30), caps
+        ) == {TelemetrySemantic.FORCE: 30}

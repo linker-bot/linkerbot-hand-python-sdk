@@ -20,6 +20,7 @@ from linkerbot_transport.errors import (
     ClosedError,
     DeviceNotReadyError,
     TransportError,
+    normalize_error,
 )
 
 
@@ -62,6 +63,7 @@ class BatchDispatchError(TransportError):
 
     def __init__(self, message: str, *, sent_frames: int, cause: BaseException) -> None:
         super().__init__(message, cause=cause)
+        self.code = normalize_error(cause).code
         self.sent_frames = sent_frames
 
 
@@ -416,7 +418,7 @@ class SharedArbiterRegistry:
                         wait_interval(batch.request_interval_s)
             except Exception as error:
                 raise BatchDispatchError(
-                    "message batch did not dispatch completely",
+                    f"message batch did not dispatch completely: {error}",
                     sent_frames=sent_frames,
                     cause=error,
                 ) from error

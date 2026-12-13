@@ -37,6 +37,23 @@ Check the interface, model, and hand side, and close other programs using the sa
 
 The `timeout` parameter in read methods is measured in seconds. You may increase it for a slow response; persistent timeouts indicate that communication settings should be checked.
 
+## Paused Polling and Error Diagnostics
+
+Three consecutive automatic read failures pause only that channel. Other channels and explicit reads remain available.
+`get_health().channels` exposes `paused=True`, retaining the requested rate, error category and failure counters.
+After fixing communication, a successful explicit getter resumes the channel, or reapply the same `start_polling(plan)` to retry.
+Resumption starts at the next period without replaying missed requests. Explicit reads after `stop_polling()` do not restart a cancelled plan.
+Timeouts and malformed responses do not establish firmware support; only an explicit protocol rejection changes that capability.
+
+Unknown software exceptions use `internal`, preserving the original `cause` and runtime traceback.
+Known transport, timeout, validation and protocol errors retain their categories.
+
+`get_health().transport.bus_errors` uses Transport's cache. Linux SocketCAN samples the kernel interface's
+cumulative `bus_error` about once per second, without sending CAN requests or creating a thread.
+The counter may reset independently of SDK connection generations and includes all devices sharing the interface.
+A driver-reported zero does not prove that the driver records every bus error. MiniCANFD and other backends without
+an equivalent source, initial sampling and failed sampling return `None`, never an invented zero.
+
 ## Control Failures
 
 Make sure `hand.open()` has been called. Check the control mode, parameter ranges, and value order against the [feature guide for your model](../README.md#models).

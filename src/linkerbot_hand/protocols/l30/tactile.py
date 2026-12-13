@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from ...api._readings import TactileMatrix
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError
-from ...api.readings import TactileMatrix
 from ...capabilities.types import DeviceCapabilities, TelemetrySemantic
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from .codec import (
@@ -125,7 +125,6 @@ def _matrix(name: str, raw: bytes) -> TactileMatrix:
         rows=TACTILE_ROWS,
         columns=TACTILE_COLUMNS,
         raw=rows,
-        online=True,
     )
 
 

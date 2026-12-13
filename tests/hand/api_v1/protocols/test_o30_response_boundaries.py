@@ -66,3 +66,37 @@ def test_unrelated_ranges_remain_ignored_and_cannot_complete_request():
     assert value.consume(response(0x32, 0, bytes(10))) == (False, None)
     assert value.consume(response(0x32, 20, bytes(10))) == (False, None)
     assert value.consume(response(0x32, 10, bytes(10))) == (True, bytes(10))
+
+
+def test_duplicate_and_partial_overlap_do_not_fill_an_unreceived_hole():
+    value = assembler()
+    data = bytes(range(10))
+    tail = response(0x32, 14, data[4:])
+    assert value.consume(tail) == (True, None)
+    assert value.consume(tail) == (True, None)
+    assert value.consume(response(0x32, 12, data[2:6])) == (True, None)
+    assert value.consume(response(0x32, 10, data[:2])) == (True, data)
+
+
+def test_conflicting_overlap_cannot_complete_or_corrupt_the_original_range():
+    value = assembler()
+    assert value.consume(response(0x32, 10, b"abcd")) == (True, None)
+    with pytest.raises(ProtocolError, match="conflicts"):
+        value.consume(response(0x32, 12, b"cXef"))
+    assert value.consume(response(0x32, 14, b"efghij")) == (True, b"abcdefghij")
+
+
+@pytest.mark.parametrize("fragment_size", [5, 61])
+def test_full_page_out_of_order_with_repeated_fragments_keeps_exact_bytes(
+    fragment_size,
+):
+    data = bytes(range(255))
+    value = HOPRangeAssembler(
+        0x32, sub_index=0, length=255, rts=False, response_id=0x401
+    )
+    offsets = list(range(0, 255, fragment_size))
+    for offset in reversed(offsets[1:]):
+        frame = response(0x32, offset, data[offset : offset + fragment_size])
+        assert value.consume(frame) == (True, None)
+        assert value.consume(frame) == (True, None)
+    assert value.consume(response(0x32, 0, data[:fragment_size])) == (True, data)

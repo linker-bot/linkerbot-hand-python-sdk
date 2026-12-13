@@ -1,43 +1,6 @@
-"""Model-specific capability declarations and lookup."""
+"""Internal device rules; ordinary SDK use does not inspect a capability tree."""
 
-from .registry import (
-    SUPPORTED_MODELS,
-    get_declared_capabilities,
-)
-from .types import (
-    CommandCapability,
-    CommandSemantic,
-    DeviceCapabilities,
-    ForceFieldCapability,
-    IdentityCapability,
-    JointCapability,
-    NumericRange,
-    OperationCapabilities,
-    PercentMapping,
-    PhysicalAngleMapping,
-    StallFieldCapability,
-    StallProtectionCapability,
-    TelemetryCapability,
-    TelemetrySemantic,
-    TransportCapability,
-)
+from .registry import SUPPORTED_MODELS
+from .values import CommandSemantic, TelemetrySemantic
 
-__all__ = [
-    "SUPPORTED_MODELS",
-    "CommandCapability",
-    "CommandSemantic",
-    "DeviceCapabilities",
-    "ForceFieldCapability",
-    "IdentityCapability",
-    "JointCapability",
-    "NumericRange",
-    "OperationCapabilities",
-    "PercentMapping",
-    "PhysicalAngleMapping",
-    "StallFieldCapability",
-    "StallProtectionCapability",
-    "TelemetryCapability",
-    "TelemetrySemantic",
-    "TransportCapability",
-    "get_declared_capabilities",
-]
+__all__ = ["SUPPORTED_MODELS", "CommandSemantic", "TelemetrySemantic"]

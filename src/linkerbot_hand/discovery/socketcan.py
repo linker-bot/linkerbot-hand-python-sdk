@@ -13,7 +13,12 @@ from ..api.enums import TransportKind
 from ..api.errors import ValidationError
 from . import _budget
 from ._classic_routes import classic_discovery_route_key
-from .contracts import DiscoveryChannel, DiscoveryConfig
+from .contracts import (
+    DiscoveryChannel,
+    DiscoveryConfig,
+    DiscoveryEnumeration,
+    DiscoveryFailure,
+)
 from .errors import DiscoveryError
 
 _CAN_MTU = 16
@@ -37,6 +42,20 @@ class SocketCANDiscoverySource:
     ) -> tuple[DiscoveryChannel, ...]:
         """Return active CAN/CAN FD links from ``ip -d -j link`` output."""
 
+        result = self.enumerate_channels(config)
+        if config.channels is not None:
+            found = {channel.name for channel in result.channels}
+            missing = tuple(name for name in config.channels if name not in found)
+            if missing:
+                raise DiscoveryError(
+                    f"requested SocketCAN channels are not active: {', '.join(missing)}",
+                    operation="list_discovery_channels",
+                )
+        return result.channels
+
+    def enumerate_channels(self, config: DiscoveryConfig) -> DiscoveryEnumeration:
+        """Retain DOWN-link diagnostics without probing or configuring links."""
+
         if not isinstance(config, DiscoveryConfig):
             raise ValidationError("config must be DiscoveryConfig")
         try:
@@ -57,32 +76,59 @@ class SocketCANDiscoverySource:
                 "SocketCAN link metadata must be a JSON list",
                 operation="list_discovery_channels",
             )
-        channels = tuple(
-            sorted(
-                (
-                    channel
-                    for item in payload
-                    if (channel := _parse_channel(item)) is not None
-                ),
-                key=lambda value: value.name,
-            )
-        )
-        if config.channels is None:
-            return channels
+        channels = []
+        failures = []
+        for item in payload:
+            channel = _parse_channel(item)
+            if channel is not None:
+                channels.append(channel)
+                continue
+            if not isinstance(item, dict):
+                continue
+            linkinfo = item.get("linkinfo")
+            flags = item.get("flags")
+            name = item.get("ifname")
+            if (
+                isinstance(linkinfo, dict)
+                and linkinfo.get("info_kind") == "can"
+                and isinstance(flags, list)
+                and "UP" not in flags
+                and isinstance(name, str)
+                and name
+                and (config.channels is None or name in config.channels)
+            ):
+                failures.append(
+                    DiscoveryFailure(
+                        operation="list_discovery_channels",
+                        code="interface_down",
+                        message="SocketCAN interface is DOWN (not activated); bring it UP before discovery",
+                        error_type="DiscoveryError",
+                        backend="socketcan",
+                        native_channel=name,
+                    )
+                )
         selected = tuple(
-            channel for channel in channels if channel.name in config.channels
+            channel
+            for channel in sorted(channels, key=lambda value: value.name)
+            if config.channels is None or channel.name in config.channels
         )
-        missing = tuple(
-            name
-            for name in config.channels
-            if name not in {value.name for value in selected}
-        )
-        if missing:
-            raise DiscoveryError(
-                f"requested SocketCAN channels are not active: {', '.join(missing)}",
-                operation="list_discovery_channels",
+        if config.channels is not None:
+            known = {channel.name for channel in selected} | {
+                failure.native_channel for failure in failures
+            }
+            failures.extend(
+                DiscoveryFailure(
+                    operation="list_discovery_channels",
+                    code="unavailable",
+                    message="requested SocketCAN interface was not enumerated as usable",
+                    error_type="DiscoveryError",
+                    backend="socketcan",
+                    native_channel=name,
+                )
+                for name in config.channels
+                if name not in known
             )
-        return selected
+        return DiscoveryEnumeration(selected, tuple(failures))
 
     def create_transport(
         self,

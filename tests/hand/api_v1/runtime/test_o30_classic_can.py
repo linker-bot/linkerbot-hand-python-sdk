@@ -11,9 +11,9 @@ from linkerbot_hand import (
     TransportKind,
     UnsupportedFirmwareError,
     ValidationError,
-    get_declared_capabilities,
 )
 from linkerbot_hand.api.errors import ProtocolError
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.capabilities.types import CommandSemantic, TelemetrySemantic
 from linkerbot_hand.protocols.hop.framing import (
     build_read_message,
@@ -50,17 +50,12 @@ def test_default_fd_and_classic_validation():
     with pytest.raises(ValidationError, match="BRS"):
         DeviceConfig(hop_transport=TransportKind.CAN, hop_brs=True)
     for model in ("L6", "O6", "L20", "O20", "L30"):
-        with pytest.raises(ValidationError, match="requires O6 or O30"):
+        with pytest.raises(ValidationError, match="requires L6, O6 or O30"):
             HandDevice(
                 model=model,
                 side=None if model == "L30" else "right",
                 transport=object(),
                 config=DeviceConfig(hop_transport=TransportKind.CAN),
-            )
-    for model in ("L6",):
-        with pytest.raises(ValidationError):
-            get_declared_capabilities(
-                model, side="right", protocol="hop", transport_kind="can"
             )
 
 
@@ -202,7 +197,7 @@ def test_unrelated_fault_is_not_proof_that_tactile_is_unsupported():
 
         with pytest.raises(TimeoutError):
             hand.get_force(timeout=2)
-        assert hand.get_capabilities().telemetry_supported(TelemetrySemantic.FORCE)
+        assert hand._get_profile().telemetry_supported(TelemetrySemantic.FORCE)
         assert hand.get_health().connected
         assert hand.get_angles(timeout=1).raw == tuple(range(20))
     finally:
@@ -247,7 +242,7 @@ def test_late_fault_does_not_hide_four_installed_fingertips(firmware):
         force = hand.get_force("fn", timeout=2)
         assert force.fn.raw[0] is None
         assert all(len(values) == 70 for values in force.fn.raw[1:])
-        assert hand.get_capabilities().telemetry_supported(TelemetrySemantic.FORCE)
+        assert hand._get_profile().telemetry_supported(TelemetrySemantic.FORCE)
     finally:
         hand.close()
 

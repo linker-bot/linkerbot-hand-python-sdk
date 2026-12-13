@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from linkerbot_transport import CANRouteKey
 
+from ...api._readings import TactileMatrix
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError, ValidationError
-from ...api.readings import TactileMatrix
 from ...capabilities.types import (
     DeviceCapabilities,
     TelemetryCapability,
     TelemetrySemantic,
 )
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
-from .classic_can import build_classic_message, matching_data
+from .classic_can import build_classic_message, classic_route, matching_data
 
 _FINGER_OPCODES = (0xB1, 0xB2, 0xB3, 0xB4, 0xB5)
 
@@ -226,6 +226,23 @@ def response_gated_tactile_transaction(
     return next_transaction
 
 
+def matrix_12x6_tactile_transaction(
+    capabilities: DeviceCapabilities,
+) -> ProtocolTransaction:
+    """Build the firmware-optional ``B1..B5 C6`` read shared by L6/L20/L20Lite."""
+
+    transaction = response_gated_tactile_transaction(
+        capabilities,
+        route=classic_route(capabilities.side),
+        selector=0xC6,
+        rows=12,
+        columns=6,
+        response_timeout_s=0.15,
+        late_response_guard_s=0.1,
+    )
+    return replace(transaction, firmware_optional=True)
+
+
 def _tactile_context(
     capabilities: DeviceCapabilities,
     *,
@@ -269,6 +286,7 @@ def _row_index(marker: int, row_count: int) -> int:
 
 __all__ = [
     "TactileAssembler",
+    "matrix_12x6_tactile_transaction",
     "response_gated_tactile_transaction",
     "tactile_transaction",
 ]

@@ -6,7 +6,6 @@ L20Lite 使用经典 CAN，包含 10 个关节。以下示例中的 `hand` 为�
 
 - [关节顺序](#关节顺序)
 - [身份识别](#identity)
-- [能力查询](#capabilities)
 - [角度控制](#angle-control)
 - [速度控制](#speed-control)
 - [加速度设置](#acceleration)
@@ -42,19 +41,6 @@ info = hand.get_device_info(timeout=1.0)
 print(info)
 ```
 
-<a id="capabilities"></a>
-
-## 能力查询
-
-`get_capabilities()` 查询当前型号的基本能力信息。此方法不发送控制命令。
-
-```python
-capabilities = hand.get_capabilities()
-
-# 查看全部能力信息
-print(capabilities)
-```
-
 <a id="angle-control"></a>
 
 ## 角度控制
@@ -68,7 +54,7 @@ print(capabilities)
 
 
 ```python
-sample = hand.get_angles(timeout=1.0)  # 读取一次，最多等待 1 秒
+sample = hand.get_angles(timeout=1.0, formats=("percent",))  # 读取一次，最多等待 1 秒
 print(sample.raw)  # 原始角度值
 print(sample.percent)  # 角度百分比
 ```

@@ -7,13 +7,14 @@ from collections.abc import Callable, Hashable
 from dataclasses import replace
 from typing import TypeVar
 
+from ..api._readings import ForceSample, TactileSensorMetadata
 from ..api.errors import (
+    ClosedError,
     DeviceNotReadyError,
     IdentityMismatchError,
     ProtocolError,
     ValidationError,
 )
-from ..api.readings import ForceSample
 from ..capabilities.types import DeviceCapabilities, TelemetrySemantic
 from ..protocols.base import IdentityResult
 
@@ -53,6 +54,7 @@ class RuntimeState:
         self._generation = 0
         self._ready = False
         self._admitting = False
+        self._closing = False
 
     @property
     def declared(self) -> DeviceCapabilities:
@@ -69,6 +71,10 @@ class RuntimeState:
     def ready(self) -> bool:
         with self._lock:
             return self._ready
+
+    def admitting(self) -> bool:
+        with self._lock:
+            return self._ready and self._admitting
 
     def run_if_admitting(
         self,
@@ -87,6 +93,18 @@ class RuntimeState:
         """Synchronously prevent new work before the actor ends a generation."""
 
         with self._lock:
+            self._admitting = False
+
+    def begin_open(self) -> None:
+        """Allow initialization only after the previous close has completed."""
+        with self._lock:
+            self._closing = False
+
+    def begin_close(self) -> None:
+        """Prevent a concurrent initializer from reopening admission."""
+        with self._lock:
+            self._closing = True
+            self._ready = False
             self._admitting = False
 
     def validate_identity(self, identity: IdentityResult, *, recovery: bool) -> None:
@@ -139,12 +157,23 @@ class RuntimeState:
                     generation=self._generation,
                 )
 
-    def commit_identity(self, identity: IdentityResult, *, generation: int) -> None:
+    def commit_identity(
+        self,
+        identity: IdentityResult,
+        *,
+        generation: int,
+        activate: Callable[[], None],
+    ) -> None:
         """Atomically expose a verified profile only after baseline completion."""
 
         if type(generation) is not int or generation <= 0:
             raise ValidationError("generation must be a positive int")
         with self._lock:
+            if self._closing:
+                raise ClosedError("device runtime is closing")
+            # No I/O or worker joins here. Close takes this same short lock
+            # before shutting down queues, so activation cannot overtake it.
+            activate()
             self._capabilities = identity.capabilities
             if self._fingerprint is None:
                 self._fingerprint = identity.fingerprint
@@ -159,17 +188,24 @@ class RuntimeState:
 
     def observe_force_sample(self, sample: ForceSample) -> DeviceCapabilities:
         """Publish descriptor evidence only for the active generation."""
+        return self.observe_sensor_metadata(
+            tuple(sensor.metadata for sensor in sample.sensors),
+            generation=sample.meta.connection_generation,
+        )
+
+    def observe_sensor_metadata(
+        self, metadata: tuple[TactileSensorMetadata, ...], *, generation: int
+    ) -> DeviceCapabilities:
+        """Share one immutable descriptor snapshot with force and info readers."""
         with self._lock:
-            if sample.meta.connection_generation != self._generation or not self._ready:
+            if generation != self._generation or not self._ready:
                 raise DeviceNotReadyError(
-                    "tactile sample belongs to an inactive generation"
+                    "sensor information belongs to an inactive generation"
                 )
-            if sample.sensors:
-                metadata = tuple(sensor.metadata for sensor in sample.sensors)
-                if metadata != self._capabilities.tactile_sensors:
-                    self._capabilities = replace(
-                        self._capabilities, tactile_sensors=metadata
-                    )
+            if metadata and metadata != self._capabilities.tactile_sensors:
+                self._capabilities = replace(
+                    self._capabilities, tactile_sensors=metadata
+                )
             return self._capabilities
 
     def mark_firmware_unsupported_telemetry(

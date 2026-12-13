@@ -2,7 +2,8 @@
 
 [English](README.md) | 简体中文
 
-O30 元触和华威科的数据读取见 [O30 教程](docs/zh/src/reference/tutorials/o30.md)。配套 ROS 工作区请使用支持 O30 触觉数据的 [Hand ROS 2 SDK](https://github.com/linker-bot/linkerbot-hand-ros-sdk)。启动驱动后运行 `ros2 launch linkerbot_hand_gui hand_gui.launch.py`，在浏览器打开 `http://127.0.0.1:7091`。
+
+O30 元触和华威科的数据读取见 [O30 教程](docs/zh/src/reference/tutorials/o30.md)。请配套使用同步更新的 GitHub Hand ROS2 SDK。启动驱动后运行 `ros2 launch linkerbot_hand_gui hand_gui.launch.py`，在浏览器打开 `http://127.0.0.1:7091`。
 
 ## 1.获取源码
 
@@ -15,8 +16,8 @@ O30 元触和华威科的数据读取见 [O30 教程](docs/zh/src/reference/tuto
 mkdir -p linkerbot_sdk
 cd linkerbot_sdk
 # 获取两个源码仓库
-git clone --branch main https://github.com/linker-bot/linkerbot-transport.git
-git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
 ```
 
 ### Windows PowerShell
@@ -26,8 +27,8 @@ git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.
 New-Item -ItemType Directory -Path linkerbot_sdk -Force
 cd linkerbot_sdk
 # 获取两个源码仓库
-git clone --branch main https://github.com/linker-bot/linkerbot-transport.git
-git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
 ```
 
 ## 2.安装

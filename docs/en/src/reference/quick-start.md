@@ -4,7 +4,7 @@ Follow these steps to get started with LinkerHand.
 
 ## 1. Get the Source
 
-Obtain the current source of both repositories from GitHub using the commands below. Skip this step if you already have local source repositories.
+Obtain the current source of both repositories using the commands below. Access to the private repositories requires Gitea credentials. Skip this step if you already have local source repositories.
 
 ### Linux
 
@@ -13,8 +13,8 @@ Obtain the current source of both repositories from GitHub using the commands be
 mkdir -p linkerbot_sdk
 cd linkerbot_sdk
 # 获取两个源码仓库
-git clone --branch main https://github.com/linker-bot/linkerbot-transport.git
-git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
 ```
 
 ### Windows PowerShell
@@ -24,8 +24,8 @@ git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.
 New-Item -ItemType Directory -Path linkerbot_sdk -Force
 cd linkerbot_sdk
 # 获取两个源码仓库
-git clone --branch main https://github.com/linker-bot/linkerbot-transport.git
-git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
 ```
 
 ## 2. Install

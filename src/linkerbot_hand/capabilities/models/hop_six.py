@@ -62,7 +62,7 @@ def declared_capabilities(model: str, side: HandSide) -> DeviceCapabilities:
             raw_scale_note=note,
             raw_unit=None,
             unit_confidence=Confidence.UNKNOWN,
-            estimated_transaction_s=0.008,
+            estimated_transaction_s=0.004,
         )
         if t.semantic is not TelemetrySemantic.FORCE
         else replace(t, raw_encoding="hop_tactile_descriptor")
@@ -98,7 +98,7 @@ def declared_capabilities(model: str, side: HandSide) -> DeviceCapabilities:
                     unit_confidence=Confidence.UNKNOWN,
                     recommended_hz=1,
                     stale_after_s=3,
-                    estimated_transaction_s=0.008,
+                    estimated_transaction_s=0.004,
                     device_measured=False,
                 ),
             )
@@ -130,7 +130,7 @@ def declared_capabilities(model: str, side: HandSide) -> DeviceCapabilities:
         ),
         telemetry=(
             angle_telemetry(
-                joints, "u8_hop_v36", recommended_hz=30, estimated_transaction_s=0.008
+                joints, "u8_hop_v36", recommended_hz=30, estimated_transaction_s=0.004
             ),
             *channels,
         ),

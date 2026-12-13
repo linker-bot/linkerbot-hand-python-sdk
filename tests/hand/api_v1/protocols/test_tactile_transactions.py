@@ -91,38 +91,44 @@ def test_o6_tactile_transaction_gates_each_finger_and_assembles_atomically(
 
 
 @pytest.mark.parametrize("nibble_markers", (False, True))
+@pytest.mark.parametrize("side", (HandSide.LEFT, HandSide.RIGHT))
 @pytest.mark.parametrize(
     ("model", "backend_type"),
     (
         ("l6", L6ProtocolBackend),
-        ("l20", L20ProtocolBackend),
         ("l20lite", L20LiteProtocolBackend),
     ),
 )
 def test_12_by_6_tactile_waits_for_each_finger_before_requesting_next(
     nibble_markers: bool,
+    side: HandSide,
     model,
     backend_type,
 ) -> None:
-    capabilities = get_declared_capabilities(model, side="left")
-    transaction = backend_type(HandSide.LEFT).read_transaction(
+    capabilities = get_declared_capabilities(model, side=side)
+    transaction = backend_type(side).read_transaction(
         TelemetrySemantic.FORCE,
         capabilities,
     )
-    if model == "l6":
-        assert transaction.firmware_optional
+    assert transaction.firmware_optional
 
     progress = None
     stage = transaction
     for finger_index, opcode in enumerate(_FINGERS):
         assert stage is not None
         assert _requests(stage) == (bytes((opcode, 0xC6)),)
+        assert stage.response_timeout_s == 0.15
+        assert stage.late_response_guard_s == 0.1
         assert stage.request_interval_s == 0
         assert stage.yield_after_response is (opcode != _FINGERS[-1])
+        other_side = HandSide.RIGHT if side is HandSide.LEFT else HandSide.LEFT
+        assert not stage.consume(_frame(other_side, opcode, 0, bytes(6))).matched
+        other_finger = _FINGERS[(finger_index + 1) % len(_FINGERS)]
+        assert not stage.consume(_frame(side, other_finger, 0, bytes(6))).matched
         for row in reversed(range(12)):
             progress = stage.consume(
                 _frame(
-                    HandSide.LEFT,
+                    side,
                     opcode,
                     row << 4 if nibble_markers else row,
                     bytes(
@@ -196,8 +202,19 @@ def test_o6_tactile_response_of_another_layout_names_the_assembled_layout() -> N
     assert transaction.firmware_optional
 
 
-def test_o6_rejects_a_tactile_query_once_the_channel_is_unsupported() -> None:
-    capabilities = get_declared_capabilities("o6", side="right")
+@pytest.mark.parametrize(
+    ("model", "backend_type"),
+    (
+        ("l6", L6ProtocolBackend),
+        ("l20", L20ProtocolBackend),
+        ("l20lite", L20LiteProtocolBackend),
+        ("o6", O6ProtocolBackend),
+    ),
+)
+def test_tactile_query_rejected_once_the_channel_is_unsupported(
+    model, backend_type
+) -> None:
+    capabilities = get_declared_capabilities(model, side="right")
     without_force = replace(
         capabilities,
         telemetry=tuple(
@@ -208,7 +225,38 @@ def test_o6_rejects_a_tactile_query_once_the_channel_is_unsupported() -> None:
     )
 
     with pytest.raises(UnsupportedOperationError, match="tactile"):
-        O6ProtocolBackend(HandSide.RIGHT).read_transaction(
+        backend_type(HandSide.RIGHT).read_transaction(
             TelemetrySemantic.FORCE,
             without_force,
         )
+
+
+@pytest.mark.parametrize(
+    ("model", "backend_type"),
+    (
+        ("l6", L6ProtocolBackend),
+        ("l20lite", L20LiteProtocolBackend),
+    ),
+)
+def test_tactile_reads_keep_separate_assemblies(model, backend_type) -> None:
+    capabilities = get_declared_capabilities(model, side="left")
+    backend = backend_type(HandSide.LEFT)
+    first = backend.read_transaction(TelemetrySemantic.FORCE, capabilities)
+    second = backend.read_transaction(TelemetrySemantic.FORCE, capabilities)
+    first.consume(_frame(HandSide.LEFT, 0xB1, 0, bytes((99,) * 6)))
+
+    # A concurrent read must not inherit the first read's buffered row.
+    stage = second
+    for opcode in _FINGERS:
+        assert stage is not None
+        for row in range(12):
+            progress = stage.consume(
+                _frame(HandSide.LEFT, opcode, row, bytes((7,) * 6))
+            )
+        assert progress.complete
+        stage = stage.next_transaction
+    assert progress.result.tactile[0].raw[0] == (7,) * 6
+    # Completing the second read must not reset the first read either.
+    assert first.consume(_frame(HandSide.LEFT, 0xB1, 0, bytes((99,) * 6))).matched
+    with pytest.raises(ProtocolError, match="conflicts"):
+        first.consume(_frame(HandSide.LEFT, 0xB1, 0, bytes((7,) * 6)))

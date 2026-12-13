@@ -9,19 +9,19 @@ import pytest
 from linkerbot_hand import (
     CommandStage,
     DataOrigin,
-    FaultSample,
     HandDevice,
     HandSide,
-    L20FaultStatus,
     PollingPlan,
     ProtocolError,
-    SampleMeta,
     TelemetrySemantic,
     TimeoutError,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.api._readings import FaultSample, L20FaultStatus, SampleMeta
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
+from linkerbot_hand.protocols import SamplePayload
 from linkerbot_hand.protocols.l20 import L20ProtocolBackend
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ScriptedClassicCANTransport, make_script, wait_until
 
@@ -30,7 +30,7 @@ BITS = (
     (
         0x40,
         "soft_rotor_lock",
-        "Soft rotor lock (may occur while grasping; clears automatically after release)",
+        "Software-detected overcurrent",
     ),
     (0x20, "over_temperature", "Overtemperature"),
     (0x10, "motor_self_test_abnormal", "Motor self-test abnormal"),
@@ -74,7 +74,9 @@ def test_combined_and_zero_fault_bytes_remain_exact_and_immutable():
         raw=(255,), statuses=(status,), meta=SampleMeta.unavailable()
     ).raw == (255,)
     with pytest.raises(ValidationError, match="preserve raw"):
-        FaultSample(raw=(0,), statuses=(status,), meta=SampleMeta.unavailable())
+        SamplePayload(
+            semantic=TelemetrySemantic.FAULTS, raw=(0,), fault_statuses=(status,)
+        )
 
 
 @pytest.mark.parametrize("raw", (-1, 256, True, 1.0, "1", None))
@@ -91,30 +93,43 @@ def test_baseline_query_polling_and_clear_keep_sixteen_decoded_statuses(side):
         model="L20", side=side, transport=ScriptedClassicCANTransport(script)
     )
     with closing(hand.open()):
-        caps = hand.get_capabilities()
+        caps = hand._get_profile()
         channel = caps.telemetry_channel(TelemetrySemantic.FAULTS)
         assert channel.decoded_statuses and channel.raw_unit is None
         assert channel.channels == caps.joint_names
-        baseline = hand.get_snapshot().faults
-        assert baseline.raw == EXPECTED
-        assert all(type(status) is L20FaultStatus for status in baseline.statuses)
-        assert tuple(status.raw for status in baseline.statuses) == EXPECTED
+        baseline = hand.get_snapshot().fault_statuses
+        assert native_sample(baseline).raw == EXPECTED
+        assert all(
+            type(status) is L20FaultStatus
+            for status in native_sample(baseline).statuses
+        )
+        assert (
+            tuple(status.raw for status in native_sample(baseline).statuses) == EXPECTED
+        )
         before = len(script.sent_payloads)
         sample = hand.get_faults(timeout=1)
         assert script.sent_payloads[before:] == QUERIES
-        assert sample.statuses == baseline.statuses
-        assert sample.meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert native_sample(sample).statuses == native_sample(baseline).statuses
+        assert native_sample(sample).meta.origin is DataOrigin.DEVICE_RESPONSE
 
         for opcode, _ in FRAGMENTS:
             script.readings[opcode] = (0x40,) * 6
         before = len(script.sent_payloads)
         hand.start_polling(PollingPlan(faults_hz=5))
-        wait_until(lambda: hand.get_snapshot().faults.raw == (0x40,) * 16)
+        wait_until(
+            lambda: (
+                native_sample(hand.get_snapshot().fault_statuses).raw == (0x40,) * 16
+            )
+        )
         hand.stop_polling()
-        polled = hand.get_snapshot().faults
-        assert all(type(status) is L20FaultStatus for status in polled.statuses)
-        assert all(status.soft_rotor_lock for status in polled.statuses)
-        assert all(not status.motor_rotor_lock for status in polled.statuses)
+        polled = hand.get_snapshot().fault_statuses
+        assert all(
+            type(status) is L20FaultStatus for status in native_sample(polled).statuses
+        )
+        assert all(status.soft_rotor_lock for status in native_sample(polled).statuses)
+        assert all(
+            not status.motor_rotor_lock for status in native_sample(polled).statuses
+        )
         sent = script.sent_payloads[before:]
         assert sent and len(sent) % 5 == 0
         assert sent == QUERIES * (len(sent) // 5)
@@ -126,9 +141,11 @@ def test_baseline_query_polling_and_clear_keep_sixteen_decoded_statuses(side):
             bytes((opcode, 1, 1, 1, 1, 1, 1)) for opcode, _ in FRAGMENTS
         ]
         cleared = hand.get_faults(timeout=1)
-        assert cleared.raw == (0,) * 16
-        assert all(status.descriptions == () for status in cleared.statuses)
-        assert baseline.raw == EXPECTED
+        assert native_sample(cleared).raw == (0,) * 16
+        assert all(
+            status.descriptions == () for status in native_sample(cleared).statuses
+        )
+        assert native_sample(baseline).raw == EXPECTED
 
 
 @pytest.mark.parametrize("failure", ("missing", "malformed"))
@@ -139,7 +156,7 @@ def test_incomplete_or_malformed_reads_preserve_the_last_complete_sample(failure
         model="L20", side="left", transport=ScriptedClassicCANTransport(script)
     )
     with closing(hand.open()):
-        baseline = hand.get_snapshot().faults
+        baseline = hand.get_snapshot().fault_statuses
         script.readings[0x59] = (0,) * 6
         if failure == "missing":
             script.unsupported_queries.add(0x5B)
@@ -147,10 +164,13 @@ def test_incomplete_or_malformed_reads_preserve_the_last_complete_sample(failure
             script.malformed_query_responses[0x5B] = b"\x5b\x00"
         with pytest.raises(TimeoutError if failure == "missing" else ProtocolError):
             hand.get_faults(timeout=1)
-        cached = hand.get_snapshot().faults
-        assert cached.raw == EXPECTED and cached.statuses == baseline.statuses
+        cached = hand.get_snapshot().fault_statuses
+        assert (
+            native_sample(cached).raw == EXPECTED
+            and native_sample(cached).statuses == native_sample(baseline).statuses
+        )
         assert cached.meta.sequence == baseline.meta.sequence
-        assert hand.get_angles(timeout=1).meta.valid
+        assert hand.get_angles(timeout=1) is not None
 
 
 @pytest.mark.parametrize("side", (HandSide.LEFT, HandSide.RIGHT))

@@ -1,13 +1,10 @@
 """L20 protocol backend."""
 
-from dataclasses import replace
-
 from ...api.enums import HandSide
 from ...capabilities.types import DeviceCapabilities, TelemetrySemantic
-from ..base import ProtocolTransaction
+from ..base import ProtocolTransaction, SensorInfoResult
 from ..common.classic_can import classic_route
 from ..common.classic_multi_axis import ClassicMultiAxisBackend
-from ..common.tactile import response_gated_tactile_transaction
 from .codec import (
     BASELINE_SEMANTICS,
     CLEAR_FAULT_PAYLOADS,
@@ -17,10 +14,11 @@ from .codec import (
     decode_fault_statuses,
 )
 from .identity import l20_identity_transaction
+from .tactile import L20TactileReader
 
 
 class L20ProtocolBackend(ClassicMultiAxisBackend):
-    """Stateless transaction profile for one L20 endpoint."""
+    """Classic L20 endpoint with connection-local sensor metadata."""
 
     def __init__(self, side: HandSide) -> None:
         super().__init__(
@@ -37,6 +35,19 @@ class L20ProtocolBackend(ClassicMultiAxisBackend):
                 TelemetrySemantic.TEMPERATURES,
             ),
         )
+        self._tactile = L20TactileReader(self._route)
+
+    def identity_transaction(
+        self, capabilities: DeviceCapabilities
+    ) -> ProtocolTransaction:
+        if not capabilities.identity.verified:
+            self._tactile.reset()
+        return super().identity_transaction(capabilities)
+
+    def sensor_info_transaction(
+        self, capabilities: DeviceCapabilities
+    ) -> ProtocolTransaction | SensorInfoResult:
+        return self._tactile.sensor_info_transaction(capabilities)
 
     def read_transaction(
         self,
@@ -46,16 +57,7 @@ class L20ProtocolBackend(ClassicMultiAxisBackend):
         """Build a vector read or one complete five-finger tactile read."""
 
         if semantic is TelemetrySemantic.FORCE:
-            transaction = response_gated_tactile_transaction(
-                capabilities,
-                route=classic_route(capabilities.side),
-                selector=0xC6,
-                rows=12,
-                columns=6,
-                response_timeout_s=0.15,
-                late_response_guard_s=0.1,
-            )
-            return replace(transaction, firmware_optional=True)
+            return self._tactile.transaction(capabilities)
         return super().read_transaction(semantic, capabilities)
 
 

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ...api._readings import RawNumber
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError
-from ...api.readings import RawNumber
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
@@ -14,15 +14,11 @@ from ...capabilities.types import (
 )
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from .codec import (
-    MI_ACCELERATION,
     MI_CURRENT,
-    MI_MOTION_TIME,
     MI_POSITION,
     MI_SPEED,
     MI_STALL_HOLD_CURRENT,
-    MI_STALL_THRESHOLD,
     MI_STALL_TIME,
-    MI_TORQUE,
     WIRE_SLOT_COUNT,
     decode_v25,
     encode_v25,
@@ -45,12 +41,8 @@ class _CommandObject:
 _COMMAND_OBJECTS = {
     CommandSemantic.ANGLES: _CommandObject(MI_POSITION),
     CommandSemantic.SPEEDS: _CommandObject(MI_SPEED),
-    CommandSemantic.ACCELERATIONS: _CommandObject(MI_ACCELERATION),
-    CommandSemantic.TORQUES_LIMITS: _CommandObject(MI_TORQUE),
     CommandSemantic.CURRENT_LIMITS: _CommandObject(MI_CURRENT, rts=True),
-    CommandSemantic.MOTION_TIMES: _CommandObject(MI_MOTION_TIME),
     CommandSemantic.STALL_DETECTION_TIMES: _CommandObject(MI_STALL_TIME),
-    CommandSemantic.STALL_THRESHOLDS: _CommandObject(MI_STALL_THRESHOLD),
     CommandSemantic.STALL_HOLD_CURRENTS: _CommandObject(MI_STALL_HOLD_CURRENT),
 }
 
@@ -100,13 +92,7 @@ def command_transaction(
                     semantic=TelemetrySemantic.ANGLES,
                     raw=returned,
                     origin=DataOrigin.DEVICE_COMMAND_FEEDBACK,
-                    within_declared_range=all(
-                        joint.raw_angle_range.contains(value)
-                        for joint, value in zip(
-                            capabilities.joints, returned, strict=True
-                        )
-                    ),
-                )
+                )._with_checked_range(capabilities)
             return ResponseProgress(
                 matched=True, complete=True, acknowledged=True, result=feedback
             )

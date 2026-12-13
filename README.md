@@ -4,8 +4,7 @@ English | [简体中文](README_zh.md)
 
 ## 1. Get the source
 
-Get the current source of both repositories from GitHub.
-Skip this step if you already have local source repositories.
+Get the current source of both repositories from GitHub. Skip this step if you already have local source repositories.
 
 ### Linux
 
@@ -14,8 +13,8 @@ Skip this step if you already have local source repositories.
 mkdir -p linkerbot_sdk
 cd linkerbot_sdk
 # Clone both repositories
-git clone --branch main https://github.com/linker-bot/linkerbot-transport.git
-git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
 ```
 
 ### Windows PowerShell
@@ -25,8 +24,8 @@ git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.
 New-Item -ItemType Directory -Path linkerbot_sdk -Force
 cd linkerbot_sdk
 # Clone both repositories
-git clone --branch main https://github.com/linker-bot/linkerbot-transport.git
-git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
 ```
 
 ## 2. Install

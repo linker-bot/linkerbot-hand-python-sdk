@@ -88,41 +88,22 @@ def shared_capabilities(
                 ack_support=AckSupport.SUPPORTED,
                 returns_current_state=True,
             ),
-            command(
-                CommandSemantic.SPEEDS,
-                names,
-                U8_RANGE,
-                raw_encoding,
-                raw_unit="count",
-                unit_confidence=Confidence.UNKNOWN,
-                ack_support=AckSupport.SUPPORTED,
-            ),
-            command(
-                CommandSemantic.ACCELERATIONS,
-                names,
-                U8_RANGE,
-                raw_encoding,
-                raw_unit="count",
-                unit_confidence=Confidence.UNKNOWN,
-                ack_support=AckSupport.SUPPORTED,
-            ),
-            command(
-                CommandSemantic.TORQUES_LIMITS,
-                names,
-                U8_RANGE,
-                raw_encoding,
-                raw_unit=None,
-                unit_confidence=Confidence.UNKNOWN,
-                ack_support=AckSupport.SUPPORTED,
-            ),
-            command(
-                CommandSemantic.CURRENT_LIMITS,
-                names,
-                U8_RANGE,
-                raw_encoding,
-                raw_unit="count",
-                unit_confidence=Confidence.UNKNOWN,
-                ack_support=AckSupport.SUPPORTED,
+            *(
+                command(
+                    semantic,
+                    names,
+                    U8_RANGE,
+                    raw_encoding,
+                    raw_unit=unit,
+                    unit_confidence=Confidence.UNKNOWN,
+                    ack_support=AckSupport.SUPPORTED,
+                )
+                for semantic, unit in (
+                    (CommandSemantic.SPEEDS, "count"),
+                    (CommandSemantic.ACCELERATIONS, "count"),
+                    (CommandSemantic.TORQUES_LIMITS, None),
+                    (CommandSemantic.CURRENT_LIMITS, "count"),
+                )
             ),
             command(
                 CommandSemantic.MOTION_TIMES,
@@ -134,32 +115,21 @@ def shared_capabilities(
                 unit_confidence=Confidence.DOCUMENTED,
                 ack_support=AckSupport.SUPPORTED,
             ),
-            command(
-                CommandSemantic.STALL_DETECTION_TIMES,
-                names,
-                U8_RANGE,
-                raw_encoding,
-                raw_unit=None,
-                unit_confidence=Confidence.UNKNOWN,
-                ack_support=AckSupport.SUPPORTED,
-            ),
-            command(
-                CommandSemantic.STALL_THRESHOLDS,
-                names,
-                U8_RANGE,
-                raw_encoding,
-                raw_unit=None,
-                unit_confidence=Confidence.UNKNOWN,
-                ack_support=AckSupport.SUPPORTED,
-            ),
-            command(
-                CommandSemantic.STALL_HOLD_CURRENTS,
-                names,
-                U8_RANGE,
-                raw_encoding,
-                raw_unit=None,
-                unit_confidence=Confidence.UNKNOWN,
-                ack_support=AckSupport.SUPPORTED,
+            *(
+                command(
+                    semantic,
+                    names,
+                    U8_RANGE,
+                    raw_encoding,
+                    raw_unit=None,
+                    unit_confidence=Confidence.UNKNOWN,
+                    ack_support=AckSupport.SUPPORTED,
+                )
+                for semantic in (
+                    CommandSemantic.STALL_DETECTION_TIMES,
+                    CommandSemantic.STALL_THRESHOLDS,
+                    CommandSemantic.STALL_HOLD_CURRENTS,
+                )
             ),
         ),
         telemetry=(

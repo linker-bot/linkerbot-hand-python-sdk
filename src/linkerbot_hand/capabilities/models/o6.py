@@ -4,7 +4,6 @@ from ...api.commands import AckSupport
 from ...api.enums import (
     Confidence,
     HandSide,
-    JointMotionType,
     ReadMode,
     SampleProjection,
     TransportKind,
@@ -18,18 +17,18 @@ from ..types import (
     StallProtectionCapability,
     TelemetrySemantic,
 )
+from ._common import SIX_AXIS_JOINT_NAMES as _JOINT_NAMES
 from ._common import (
     U8_RANGE,
     angle_command,
     angle_telemetry,
     command,
     identity,
-    joint,
+    six_axis_joints,
     telemetry,
     transport,
 )
 
-_JOINT_NAMES = ("thumb_flex", "thumb_abd", "index", "middle", "ring", "pinky")
 _FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 _ACCELERATION_RANGE = NumericRange(0, 254, integer_only=True, step=1)
 
@@ -37,19 +36,7 @@ _ACCELERATION_RANGE = NumericRange(0, 254, integer_only=True, step=1)
 def declared_capabilities(side: HandSide) -> DeviceCapabilities:
     """Return immutable, unverified O6 metadata for ``side``."""
 
-    joints = tuple(
-        joint(
-            index,
-            name,
-            JointMotionType.ABDUCTION if index == 1 else JointMotionType.FLEXION,
-            U8_RANGE,
-            raw_at_zero=0,
-            raw_at_hundred=255,
-            zero_label="toward_thumb_web" if index == 1 else "flexed",
-            hundred_label="away_from_thumb_web" if index == 1 else "extended",
-        )
-        for index, name in enumerate(_JOINT_NAMES)
-    )
+    joints = six_axis_joints()
     stall = StallProtectionCapability(
         channels=_JOINT_NAMES,
         detection_time=StallFieldCapability(
@@ -82,7 +69,12 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
         read_supported=True,
         write_supported=True,
     )
-    assert stall.hold_current is not None
+    assert stall.threshold is not None
+    stall_fields = (
+        (CommandSemantic.STALL_DETECTION_TIMES, stall.detection_time),
+        (CommandSemantic.STALL_THRESHOLDS, stall.threshold),
+        (CommandSemantic.STALL_HOLD_CURRENTS, stall.hold_current),
+    )
     return DeviceCapabilities(
         identity=identity(
             "O6",
@@ -141,35 +133,18 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
                 unit_confidence=Confidence.CONFLICTING,
                 ack_support=AckSupport.SUPPORTED,
             ),
-            command(
-                CommandSemantic.STALL_DETECTION_TIMES,
-                _JOINT_NAMES,
-                U8_RANGE,
-                "u8",
-                raw_unit=stall.detection_time.raw_unit,
-                raw_scale_note=stall.detection_time.raw_scale_note,
-                unit_confidence=stall.detection_time.unit_confidence,
-                ack_support=AckSupport.SUPPORTED,
-            ),
-            command(
-                CommandSemantic.STALL_THRESHOLDS,
-                _JOINT_NAMES,
-                U8_RANGE,
-                "u8",
-                raw_unit=stall.threshold.raw_unit,
-                raw_scale_note=stall.threshold.raw_scale_note,
-                unit_confidence=stall.threshold.unit_confidence,
-                ack_support=AckSupport.SUPPORTED,
-            ),
-            command(
-                CommandSemantic.STALL_HOLD_CURRENTS,
-                _JOINT_NAMES,
-                U8_RANGE,
-                "u8",
-                raw_unit=stall.hold_current.raw_unit,
-                raw_scale_note=stall.hold_current.raw_scale_note,
-                unit_confidence=stall.hold_current.unit_confidence,
-                ack_support=AckSupport.SUPPORTED,
+            *(
+                command(
+                    semantic,
+                    _JOINT_NAMES,
+                    U8_RANGE,
+                    "u8",
+                    raw_unit=field.raw_unit,
+                    raw_scale_note=field.raw_scale_note,
+                    unit_confidence=field.unit_confidence,
+                    ack_support=AckSupport.SUPPORTED,
+                )
+                for semantic, field in stall_fields
             ),
         ),
         telemetry=(
@@ -304,7 +279,7 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
             ),
             *(
                 telemetry(
-                    semantic,
+                    TelemetrySemantic(semantic.value),
                     _JOINT_NAMES,
                     "u8",
                     shape=(6,),
@@ -317,11 +292,7 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
                     estimated_transaction_s=0.005,
                     device_measured=False,
                 )
-                for semantic, field in (
-                    (TelemetrySemantic.STALL_DETECTION_TIMES, stall.detection_time),
-                    (TelemetrySemantic.STALL_THRESHOLDS, stall.threshold),
-                    (TelemetrySemantic.STALL_HOLD_CURRENTS, stall.hold_current),
-                )
+                for semantic, field in stall_fields
             ),
         ),
         stall_protection=stall,

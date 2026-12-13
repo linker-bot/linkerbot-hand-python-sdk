@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
+from ..api._readings import ForceSample
 from ..api.can_configuration import CANConfiguration
 from ..api.commands import AckSupport, CommandFamily, CommandStage
 from ..api.config import DeviceConfig, PollingPlan
@@ -15,6 +16,7 @@ from ..api.enums import DataOrigin
 from ..api.errors import (
     ClosedError,
     DeviceNotReadyError,
+    ErrorCode,
     HandError,
     IdentityMismatchError,
     ProtocolError,
@@ -22,16 +24,16 @@ from ..api.errors import (
     TransportError,
     UnsupportedFirmwareError,
 )
-from ..api.readings import ForceSample
+from ..api.sensor_info import sensor_info_from_profile
 from ..capabilities.force import FORCE_QUERIES
 from ..capabilities.types import DeviceCapabilities, TelemetrySemantic
-from ..protocols.base import ProtocolBackend, ProtocolTransaction
+from ..protocols.base import ProtocolBackend, ProtocolTransaction, SensorInfoResult
 from ._can_configuration import (
     CAN_CONFIGURATION_KEY,
     CANConfigurationBackend,
     CANConfigurationWrite,
 )
-from ._clock import RuntimeClock
+from ._clock import RuntimeClock, low_latency_waits
 from ._connection_initializer import ConnectionInitializer
 from ._errors import ResponseTimeoutError, as_hand_error
 from ._operation_ticket import OperationTicket
@@ -49,11 +51,18 @@ from .command_scheduler import CommandIngress, ScheduledCommand, SchedulingPolic
 from .metrics import RuntimeMetrics
 from .poll_scheduler import PollScheduler
 from .snapshot_store import SnapshotStore
-from .transactions import DEVICE_INFO_KEY, TransactionClaim, TransactionCoordinator
+from .transactions import (
+    DEVICE_INFO_KEY,
+    SENSOR_INFO_KEY,
+    TransactionClaim,
+    TransactionCoordinator,
+)
 
 _LOGGER = logging.getLogger(__name__)
-_FIRMWARE_OPTIONAL_FAILURE_THRESHOLD = 3
 _MAX_INTERSTAGE_ANGLE_TRANSACTIONS = 4
+_MAX_INTERSTAGE_COMMAND_TRANSACTIONS = 2
+_MAX_ANGLE_COMMAND_HANDOFF_S = 0.00015
+_MAX_ANGLE_POLL_RESERVATIONS_PER_READ = 2
 
 
 @dataclass(slots=True)
@@ -124,8 +133,6 @@ class DeviceActor:
         self._dispatch_guard = DispatchGuard()
         self._prefer_transaction = False
         self._prefer_inbound = False
-        self._firmware_optional_failures: dict[TelemetrySemantic, int] = {}
-        self._verified_firmware_optional: set[TelemetrySemantic] = set()
 
     def start(self) -> OperationTicket:
         """Start one actor generation; initialization remains actor-owned."""
@@ -149,8 +156,6 @@ class DeviceActor:
             self._next_command_at = 0.0
             self._prefer_transaction = False
             self._prefer_inbound = False
-            self._firmware_optional_failures.clear()
-            self._verified_firmware_optional.clear()
             self._thread = threading.Thread(
                 target=self._run,
                 name=f"LinkerbotHand.{self._state.declared.model}.actor",
@@ -207,7 +212,7 @@ class DeviceActor:
                 )
             except Exception as error:  # noqa: BLE001 - recovery preparation boundary
                 drain_failure = self._classify(error, "recover")
-                self._metrics.record_error(drain_failure)
+                self._metrics.faulted(drain_failure)
         else:
             drain_failure = None
         self._commands.fail_pending(not_ready)
@@ -235,7 +240,6 @@ class DeviceActor:
             thread.join(timeout=max(0.0, deadline - self._clock.monotonic()))
             if thread.is_alive():
                 raise TimeoutError("device actor did not stop before shutdown deadline")
-        self._mailbox.join(deadline_s=deadline)
         with self._control_lock:
             ticket = self._recovery.ticket
             if ticket is not None:
@@ -294,7 +298,8 @@ class DeviceActor:
         """
 
         try:
-            self._main_loop(runner)
+            with low_latency_waits(self._clock):
+                self._main_loop(runner)
         except BaseException as error:
             _LOGGER.exception("actor loop stopped on an unhandled error")
             self._fault_after_start(error)
@@ -314,11 +319,15 @@ class DeviceActor:
 
     def _advance_command_deadline(self, now: float) -> None:
         period = 1.0 / self._config.command_rate_hz
-        # Carry small wake-up delays forward without banking missed intervals.
+        # Bound phase correction by the existing wake-up slack. A tactile
+        # stage just beyond that slack must not discard all of it and add a
+        # full new period. Drop delays older than one period; never bank a
+        # backlog or shorten the next interval below period - slack.
         slack = min(period / 2, 0.00025)
         previous = self._next_command_at
-        anchor = previous if 0 <= now - previous <= slack else now
-        self._next_command_at = anchor + period
+        late = now - previous
+        correction = min(late, slack) if previous > 0 and 0 <= late <= period else 0
+        self._next_command_at = now + period - correction
 
     def _main_loop(self, runner: TransactionRunner) -> None:
         while not self._stop.is_set():
@@ -609,6 +618,34 @@ class DeviceActor:
                         raise ProtocolError("invalid CAN configuration response")
                     self._transactions.complete(claim.key, outcome.result, sequence=1)
                 return
+            if claim.key == SENSOR_INFO_KEY:
+                capabilities = self._state.capabilities()
+                generation = self._state.generation()
+                discover = getattr(self._backend, "sensor_info_transaction", None)
+                if discover is not None:
+                    result = discover(capabilities)
+                    if isinstance(result, ProtocolTransaction):
+                        transaction = result
+                        result = runner.execute(
+                            transaction,
+                            capabilities=capabilities,
+                            publish_generation=generation,
+                            latest_family=None,
+                            priority=80,
+                        ).result
+                    if not isinstance(result, SensorInfoResult):
+                        raise ProtocolError("invalid sensor information response")
+                    capabilities = self._state.observe_sensor_metadata(
+                        result.sensors, generation=generation
+                    )
+                    self._snapshot_store.observe_force_capabilities(
+                        capabilities, generation=generation
+                    )
+                    self._polling.observe_force_capabilities(capabilities)
+                self._transactions.complete(
+                    claim.key, sensor_info_from_profile(capabilities), sequence=1
+                )
+                return
             if claim.key == DEVICE_INFO_KEY:
                 published, sequence = self._initializer.refresh_identity(runner)
                 self._transactions.complete(
@@ -628,18 +665,37 @@ class DeviceActor:
                     return
             capabilities = self._state.capabilities()
             transaction = self._backend.read_transaction(semantic, capabilities)
+            reservations = 0
+
+            def on_stage_boundary(
+                estimated_duration_s: float, observed_duration_s: float | None
+            ) -> None:
+                nonlocal reservations
+                if self._dispatch_interstage_angle_work(
+                    runner,
+                    next_stage_duration_s=estimated_duration_s,
+                    allow_handoff=reservations < _MAX_ANGLE_POLL_RESERVATIONS_PER_READ,
+                ):
+                    reservations += 1
+                if (
+                    semantic in FORCE_QUERIES
+                    and observed_duration_s is not None
+                    and reservations < _MAX_ANGLE_POLL_RESERVATIONS_PER_READ
+                    and self._wait_for_interstage_angle_poll(
+                        runner, stage_duration_s=observed_duration_s
+                    )
+                ):
+                    reservations += 1
+                    self._dispatch_one_interstage_angle_transaction(runner)
+                    self._raise_if_generation_ended()
+
             outcome = runner.execute(
                 transaction,
                 capabilities=capabilities,
                 publish_generation=self._state.generation(),
                 latest_family=None,
                 priority=80,
-                on_stage_boundary=lambda next_stage_duration_s: (
-                    self._dispatch_interstage_angle_work(
-                        runner,
-                        next_stage_duration_s=next_stage_duration_s,
-                    )
-                ),
+                on_stage_boundary=on_stage_boundary,
                 require_published_semantic=semantic,
             )
             published = next(
@@ -664,9 +720,6 @@ class DeviceActor:
                 )
                 self._polling.observe_force_capabilities(observed)
             self._transactions.complete(semantic, published, sequence=sequence)
-            if transaction.firmware_optional:
-                self._firmware_optional_failures.pop(semantic, None)
-                self._verified_firmware_optional.add(semantic)
             self._polling.mark_completed(
                 semantic,
                 now=self._clock.monotonic(),
@@ -679,14 +732,12 @@ class DeviceActor:
                 and transaction is not None
                 and transaction.firmware_optional
                 and _sent_frames(error, 0) > 0
-                and claim.key not in self._verified_firmware_optional
+                and isinstance(classified, UnsupportedFirmwareError)
             ):
                 # Never let bookkeeping failures skip the waiter release below.
                 try:
-                    classified = self._firmware_optional_failure(
-                        claim.key,
-                        error,
-                        classified,
+                    classified = self._disable_firmware_unsupported_read(
+                        claim.key, classified
                     )
                 except Exception:
                     _LOGGER.exception(
@@ -694,8 +745,17 @@ class DeviceActor:
                         claim.key.value,
                     )
             self._transactions.fail(claim.key, classified)
-            if poll_in_flight and isinstance(claim.key, TelemetrySemantic):
-                self._polling.mark_timeout(claim.key)
+            if (
+                poll_in_flight
+                and isinstance(claim.key, TelemetrySemantic)
+                and self._polling.mark_timeout(claim.key, pause_after_failures=True)
+            ):
+                _LOGGER.warning(
+                    "%s polling paused after 3 consecutive failures; "
+                    "retry an explicit read or reapply the polling plan: %s",
+                    claim.key.value,
+                    classified,
+                )
             identity_failure = claim.key == DEVICE_INFO_KEY and isinstance(
                 classified,
                 IdentityMismatchError,
@@ -716,29 +776,51 @@ class DeviceActor:
         runner: TransactionRunner,
         *,
         next_stage_duration_s: float,
-    ) -> None:
-        """Dispatch bounded due angle work at one protocol-safe boundary.
+        allow_handoff: bool = True,
+    ) -> bool:
+        """Dispatch bounded angle work; report use of one extra reservation.
 
-        One command and one active query usually share a deadline.  Two
-        symmetric pairs absorb ordinary phase drift around a tactile-finger
-        boundary, while the hard bound prevents angle traffic from starving
-        the next finger stage. If an already queued target becomes eligible
-        before that stage is expected to finish, preserve the configured
-        command interval by waiting at the safe boundary instead of delaying
-        it behind another multi-frame response.
+        With a queued target, allow one command/query pair before advancing the
+        outer read. Pure queries retain their existing phase-drift allowance.
+        An ACK may briefly yield to a single-in-flight producer before the
+        second dispatch; no boundary waits again after that allowance is used.
         """
 
         dispatched = 0
-        while dispatched < _MAX_INTERSTAGE_ANGLE_TRANSACTIONS:
+        handoff = False
+        reserved = False
+        limit = (
+            _MAX_INTERSTAGE_COMMAND_TRANSACTIONS
+            if self._commands.has_pending(CommandFamily.ANGLE_TARGET)
+            else _MAX_INTERSTAGE_ANGLE_TRANSACTIONS
+        )
+        while dispatched < limit:
+            previous_command_deadline = self._next_command_at
             if self._dispatch_one_interstage_angle_transaction(runner):
                 self._raise_if_generation_ended()
                 dispatched += 1
+                handoff = (
+                    allow_handoff
+                    and self._next_command_at != previous_command_deadline
+                    and self._polling.angle_command_can_fulfill_feedback
+                )
+                if handoff:
+                    limit = min(limit, _MAX_INTERSTAGE_COMMAND_TRANSACTIONS)
                 continue
+            # ACK wakes a single-in-flight producer, but this actor can reach
+            # the next tactile stage before that thread submits its new target.
+            # Yield briefly once, within the existing two-transaction allowance.
+            if dispatched and not handoff:
+                return reserved
+            reserved = reserved or handoff
             if not self._wait_for_imminent_interstage_angle_command(
                 runner,
                 next_stage_duration_s=next_stage_duration_s,
+                handoff_s=_MAX_ANGLE_COMMAND_HANDOFF_S if handoff else 0.0,
             ):
-                return
+                return reserved
+            handoff = False
+        return reserved
 
     def _raise_if_generation_ended(self) -> None:
         """Abort the outer transaction when nested work ended this generation.
@@ -764,23 +846,75 @@ class DeviceActor:
         runner: TransactionRunner,
         *,
         next_stage_duration_s: float,
+        handoff_s: float = 0.0,
     ) -> bool:
-        """Wait for one queued target due before the next protocol boundary."""
+        """Wait for queued work, or briefly hand an ACK back to its producer."""
 
-        now = self._clock.monotonic()
-        horizon = now + next_stage_duration_s
-        while self._commands.has_pending(CommandFamily.ANGLE_TARGET):
+        horizon = self._clock.monotonic() + (
+            min(next_stage_duration_s, handoff_s)
+            if handoff_s > 0
+            else next_stage_duration_s
+        )
+        while True:
             runner.raise_if_interrupted()
-            now = self._clock.monotonic()
-            if now >= self._next_command_at:
-                return True
-            if self._next_command_at > horizon:
-                return False
+            # Clear before inspecting admission/queue state so a new submit or
+            # stop cannot be lost between the predicate and the interruptible wait.
             self._wake.clear()
-            if not self._commands.has_pending(CommandFamily.ANGLE_TARGET):
+            now = self._clock.monotonic()
+            pending = self._commands.has_pending(CommandFamily.ANGLE_TARGET)
+            if handoff_s and not self._polling.angle_command_can_fulfill_feedback:
                 return False
-            self._clock.wait(self._wake, self._next_command_at - now)
-        return False
+            if pending:
+                if now >= self._next_command_at:
+                    return True
+                if self._next_command_at > horizon:
+                    return False
+                deadline = self._next_command_at
+            elif handoff_s:
+                deadline = horizon
+            else:
+                return False
+            if now >= horizon:
+                return False
+            self._clock.wait(self._wake, max(0.0, deadline - now))
+
+    def _wait_for_interstage_angle_poll(
+        self, runner: TransactionRunner, *, stage_duration_s: float
+    ) -> bool:
+        """Reserve one due query before a measured long tactile stage.
+
+        Never send early, overlap responses, or repeatedly chase a new plan's
+        deadline. At most two reservations per complete read keep tactile
+        progress bounded even when the angle target exceeds link capacity.
+        """
+        self._wake.clear()
+        now = self._clock.monotonic()
+        delay = self._polling.angle_poll_delay_before_stage(
+            now=now, duration_s=stage_duration_s
+        )
+        if delay is None:
+            return False
+        deadline = now + delay
+        while True:
+            runner.raise_if_interrupted()
+            self._wake.clear()
+            now = self._clock.monotonic()
+            if self._polling.is_due(TelemetrySemantic.ANGLES, now=now):
+                return True
+            if now >= deadline or not self._polling.active:
+                return False
+            # A command submitted during this reservation may provide the same
+            # sample sooner. Do not keep it waiting for the fallback query tick.
+            command_pending = (
+                self._polling.angle_command_can_fulfill_feedback
+                and self._commands.has_pending(CommandFamily.ANGLE_TARGET)
+            )
+            if command_pending and now >= self._next_command_at:
+                return True
+            wake_at = (
+                min(deadline, self._next_command_at) if command_pending else deadline
+            )
+            self._clock.wait(self._wake, wake_at - now)
 
     def _dispatch_one_interstage_angle_transaction(
         self,
@@ -838,30 +972,6 @@ class DeviceActor:
                 return True
         return False
 
-    def _firmware_optional_failure(
-        self,
-        semantic: TelemetrySemantic,
-        error: BaseException,
-        classified: HandError,
-    ) -> HandError:
-        """Count one optional-query failure and downgrade once it is conclusive."""
-
-        if isinstance(classified, UnsupportedFirmwareError):
-            return self._disable_firmware_unsupported_read(semantic, classified)
-        if not isinstance(classified, (TimeoutError, ProtocolError)):
-            return classified
-        failures = self._firmware_optional_failures.get(semantic, 0) + 1
-        self._firmware_optional_failures[semantic] = failures
-        if failures >= _FIRMWARE_OPTIONAL_FAILURE_THRESHOLD:
-            return self._disable_firmware_unsupported_read(semantic, error)
-        _LOGGER.warning(
-            "%s optional query failed %d/%d; keeping it enabled",
-            semantic.value,
-            failures,
-            _FIRMWARE_OPTIONAL_FAILURE_THRESHOLD,
-        )
-        return classified
-
     def _disable_firmware_unsupported_read(
         self,
         semantic: TelemetrySemantic,
@@ -869,7 +979,6 @@ class DeviceActor:
     ) -> UnsupportedFirmwareError:
         """Disable one optional query without ending the connection generation."""
 
-        self._firmware_optional_failures.pop(semantic, None)
         try:
             capabilities = self._state.mark_firmware_unsupported_telemetry(semantic)
             if semantic in FORCE_QUERIES:
@@ -967,8 +1076,6 @@ class DeviceActor:
             self._mailbox.start()
             runner = self._make_runner(execution_deadline_at_s=deadline)
             runner.raise_if_interrupted()
-            self._firmware_optional_failures.clear()
-            self._verified_firmware_optional.clear()
             self._initialize_recovery(runner)
         except Exception as error:  # noqa: BLE001 - recovery lifecycle boundary
             classified = self._classify(error, "recover")
@@ -1169,12 +1276,19 @@ class DeviceActor:
         self._clock.wait(self._wake, timeout)
 
     def _classify(self, error: BaseException, operation: str) -> HandError:
-        return as_hand_error(
+        classified = as_hand_error(
             error,
             operation=operation,
             model=self._state.declared.model,
             generation=self._state.generation(),
         )
+        if classified.code is ErrorCode.INTERNAL and classified is not error:
+            _LOGGER.error(
+                "internal SDK failure during %s",
+                operation,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+        return classified
 
 
 def _connection_failure(error: HandError) -> bool:

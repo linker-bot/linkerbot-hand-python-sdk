@@ -78,7 +78,23 @@ def _select_channels(
         return result
     channels = tuple(c for c in result.channels if c.name in config.channels)
     found = {c.name for c in channels}
-    failures = list(result.failures)
+    failures = [
+        failure
+        for failure in result.failures
+        if not (
+            failure.backend == "socketcan"
+            and failure.code == "interface_down"
+            and failure.native_channel not in config.channels
+        )
+    ]
+    # A known DOWN link already has a more precise diagnostic than "missing".
+    found.update(
+        failure.native_channel
+        for failure in failures
+        if failure.backend == "socketcan"
+        and failure.code == "interface_down"
+        and failure.native_channel is not None
+    )
     for missing in config.channels:
         if missing not in found:
             failures.append(
@@ -490,6 +506,22 @@ class PlatformDiscoverySource(CompositeDiscoverySource):
         else:
             raise DiscoveryError(f"default discovery is unavailable on {system}")
         super().__init__(sources)
+
+    def enumerate_channels(self, config: DiscoveryConfig) -> DiscoveryEnumeration:
+        if config.backends is not None or config.channels is None:
+            return super().enumerate_channels(config)
+        # Global channel names identify the platform adapter. Do not load an
+        # unrelated optional driver when the caller already selected channels.
+        requested = {
+            name.partition(":")[0]
+            if name.startswith(("pcan:", "slcan:", "minicanfd:"))
+            else "socketcan"
+            for name in config.channels
+        }
+        backends = tuple(name for name in self._sources if name in requested)
+        if not backends:
+            return _select_channels(DiscoveryEnumeration(), config)
+        return super().enumerate_channels(replace(config, backends=backends))
 
 
 __all__ = [

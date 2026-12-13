@@ -8,20 +8,24 @@ import pytest
 
 from linkerbot_hand import (
     DataOrigin,
-    FaultSample,
     HandDevice,
     HandSide,
-    L20LiteFaultStatus,
-    O6FaultStatus,
     PollingPlan,
     ProtocolError,
-    SampleMeta,
     TelemetrySemantic,
     UnsupportedOperationError,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.api._readings import (
+    FaultSample,
+    L20LiteFaultStatus,
+    O6FaultStatus,
+    SampleMeta,
+)
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
+from linkerbot_hand.protocols import SamplePayload
 from linkerbot_hand.protocols.o6 import O6ProtocolBackend
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ScriptedClassicCANTransport, make_script, wait_until
 
@@ -72,7 +76,9 @@ def test_combined_faults_keep_every_description_and_the_original_byte():
     sample = FaultSample(raw=(0xFF,), statuses=(status,), meta=SampleMeta.unavailable())
     assert sample.statuses == (status,)
     with pytest.raises(ValidationError, match="preserve raw"):
-        FaultSample(raw=(0,), statuses=(status,), meta=SampleMeta.unavailable())
+        SamplePayload(
+            semantic=TelemetrySemantic.FAULTS, raw=(0,), fault_statuses=(status,)
+        )
 
 
 @pytest.mark.parametrize("raw", (-1, 256, True, 1.0, "1", None))
@@ -89,7 +95,7 @@ def test_baseline_query_polling_and_reports_keep_the_six_joint_statuses(side):
     transport = ScriptedClassicCANTransport(script)
     hand = HandDevice(model="O6", side=side, transport=transport)
     with closing(hand.open()):
-        caps = hand.get_capabilities()
+        caps = hand._get_profile()
         channel = caps.telemetry_channel(TelemetrySemantic.FAULTS)
         assert channel.decoded_statuses and channel.raw_unit is None
         assert channel.channels == (
@@ -100,16 +106,24 @@ def test_baseline_query_polling_and_reports_keep_the_six_joint_statuses(side):
             "ring",
             "pinky",
         )
-        baseline = hand.get_snapshot().faults
-        assert baseline.raw == baseline_raw
-        assert tuple(status.raw for status in baseline.statuses) == baseline_raw
-        assert all(type(status) is O6FaultStatus for status in baseline.statuses)
+        baseline = hand.get_snapshot().fault_statuses
+        assert native_sample(baseline).raw == baseline_raw
+        assert (
+            tuple(status.raw for status in native_sample(baseline).statuses)
+            == baseline_raw
+        )
+        assert all(
+            type(status) is O6FaultStatus for status in native_sample(baseline).statuses
+        )
 
         # A malformed response cannot replace the last complete sample.
         script.malformed_query_responses[0x35] = b"\x35\xff"
         with pytest.raises(ProtocolError):
             hand.get_faults(timeout=1)
-        assert hand.get_snapshot().faults.statuses == baseline.statuses
+        assert (
+            native_sample(hand.get_snapshot().fault_statuses).statuses
+            == native_sample(baseline).statuses
+        )
         del script.malformed_query_responses[0x35]
 
         queried_raw = (0xFF, 0xD0, 0x29, 0x05, 0, 2)
@@ -117,32 +131,55 @@ def test_baseline_query_polling_and_reports_keep_the_six_joint_statuses(side):
         before = len(script.sent_payloads)
         sample = hand.get_faults(timeout=1)
         assert script.sent_payloads[before:] == [b"\x35"]
-        assert sample.raw == queried_raw
-        assert tuple(status.raw for status in sample.statuses) == queried_raw
-        assert sample.meta.origin is DataOrigin.DEVICE_RESPONSE
-        assert hand.get_snapshot().faults.statuses == sample.statuses
-        assert baseline.raw == baseline_raw  # Prior samples remain immutable.
+        assert native_sample(sample).raw == queried_raw
+        assert (
+            tuple(status.raw for status in native_sample(sample).statuses)
+            == queried_raw
+        )
+        assert native_sample(sample).meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert (
+            native_sample(hand.get_snapshot().fault_statuses).statuses
+            == native_sample(sample).statuses
+        )
+        assert (
+            native_sample(baseline).raw == baseline_raw
+        )  # Prior samples remain immutable.
 
         polled_raw = (1, 4, 8, 32, 0x40, 0x80)
         script.readings[0x35] = polled_raw
         before = len(script.sent_payloads)
         hand.start_polling(PollingPlan(faults_hz=5))
-        wait_until(lambda: hand.get_snapshot().faults.raw == polled_raw)
+        wait_until(
+            lambda: native_sample(hand.get_snapshot().fault_statuses).raw == polled_raw
+        )
         hand.stop_polling()
-        polled = hand.get_snapshot().faults
-        assert all(type(status) is O6FaultStatus for status in polled.statuses)
-        assert tuple(status.raw for status in polled.statuses) == polled_raw
-        assert polled.meta.origin is DataOrigin.DEVICE_RESPONSE
+        polled = hand.get_snapshot().fault_statuses
+        assert all(
+            type(status) is O6FaultStatus for status in native_sample(polled).statuses
+        )
+        assert (
+            tuple(status.raw for status in native_sample(polled).statuses) == polled_raw
+        )
+        assert native_sample(polled).meta.origin is DataOrigin.DEVICE_RESPONSE
         assert script.sent_payloads[before:]
         assert set(script.sent_payloads[before:]) == {b"\x35"}
 
         reported_raw = (0, 0xFF, 0xD0, 0x10, 0x40, 0x80)
         transport.emit(script.frame(bytes((0x35, *reported_raw))))
-        wait_until(lambda: hand.get_snapshot().faults.raw == reported_raw)
-        reported = hand.get_snapshot().faults
-        assert reported.meta.origin is DataOrigin.DEVICE_REPORT
-        assert tuple(status.raw for status in reported.statuses) == reported_raw
-        assert all(type(status) is O6FaultStatus for status in reported.statuses)
+        wait_until(
+            lambda: (
+                native_sample(hand.get_snapshot().fault_statuses).raw == reported_raw
+            )
+        )
+        reported = hand.get_snapshot().fault_statuses
+        assert native_sample(reported).meta.origin is DataOrigin.DEVICE_REPORT
+        assert (
+            tuple(status.raw for status in native_sample(reported).statuses)
+            == reported_raw
+        )
+        assert all(
+            type(status) is O6FaultStatus for status in native_sample(reported).statuses
+        )
 
         assert not caps.operations.clear_faults
         before = len(script.sent_payloads)
