@@ -1,8 +1,8 @@
 """Two-group LHT10 configuration writes with atomic device-response publication."""
 
+from ...api._readings import RawNumber
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError
-from ...api.readings import RawNumber
 from ...capabilities.types import CommandSemantic, DeviceCapabilities
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from ..common.classic_can import build_classic_message, classic_route, matching_data

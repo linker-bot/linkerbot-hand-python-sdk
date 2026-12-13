@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from ..api._readings import RawNumber
 from ..api.enums import Confidence, Quantization
 from ..api.errors import ValidationError
-from ..api.readings import RawNumber
 
 
 def is_finite_number(value: object) -> bool:
@@ -44,11 +44,13 @@ class NumericRange:
     def contains(self, value: object) -> bool:
         """Return whether one protocol value satisfies this declaration."""
 
+        if self.integer_only:
+            # Exact Python integers are finite. Check their type before range
+            # comparison, preserving rejection of booleans and float values.
+            return type(value) is int and self.minimum <= value <= self.maximum
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return False
         if not math.isfinite(value):
-            return False
-        if self.integer_only and type(value) is not int:
             return False
         return self.minimum <= value <= self.maximum
 

@@ -433,7 +433,7 @@ def test_discovery_maps_l20_factory_product_codes_to_public_l20(
     assert candidate.model == "L20"
     assert candidate.device_info is not None
     assert candidate.device_info.product_code == product_code
-    assert candidate.create_hand_device().get_capabilities().model == "L20"
+    assert candidate.create_hand_device()._get_profile().model == "L20"
 
 
 def test_l20lite_short_hardware_code_is_verified_and_candidate_is_constructible() -> (
@@ -450,7 +450,7 @@ def test_l20lite_short_hardware_code_is_verified_and_candidate_is_constructible(
     assert candidate.model == "L20Lite"
     assert candidate.device_info is not None
     assert candidate.device_info.product_code == script.product_code
-    assert candidate.create_hand_device().get_capabilities().model == "L20Lite"
+    assert candidate.create_hand_device()._get_profile().model == "L20Lite"
 
 
 def test_unterminated_classic_product_response_returns_partial_candidate() -> None:
@@ -535,10 +535,10 @@ def test_l30_non_default_node_and_reported_physical_side_are_preserved() -> None
     assert candidate.side is HandSide.NOT_APPLICABLE
     assert candidate.reported_side is HandSide.RIGHT
     assert candidate.address.node_id == 3
-    assert candidate.create_hand_device().get_capabilities().model == "L30"
+    assert candidate.create_hand_device()._get_profile().model == "L30"
     assert report.named_candidates() == {"l30r": candidate}
     hand = report.create_hand_devices()["l30r"]
-    assert hand.get_capabilities().side is HandSide.NOT_APPLICABLE
+    assert hand._get_profile().side is HandSide.NOT_APPLICABLE
     assert hand._protocol_backend.endpoint_id == ("l30", 3, 0)
     assert not hand.get_health().connected
     hand.close()
@@ -652,8 +652,8 @@ def test_o30_legacy_product_prefix_is_discovered(product_model: str) -> None:
     assert candidate.status is DiscoveryStatus.VERIFIED
     assert candidate.problems == ()
     hand = candidate.create_hand_device()
-    assert hand.get_capabilities().model == "O30"
-    assert hand.get_capabilities().side is HandSide.RIGHT
+    assert hand._get_profile().model == "O30"
+    assert hand._get_profile().side is HandSide.RIGHT
     assert script.identity_queries == 1
     assert len(script.sent_messages) == 15
 

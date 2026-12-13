@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from ...api._readings import RawNumber
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError
-from ...api.readings import RawNumber
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,

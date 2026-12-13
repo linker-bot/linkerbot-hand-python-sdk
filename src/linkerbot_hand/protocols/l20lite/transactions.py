@@ -1,14 +1,12 @@
 """L20Lite protocol backend."""
 
-from dataclasses import replace
-
+from ...api._readings import RawNumber
 from ...api.enums import HandSide
-from ...api.readings import RawNumber
 from ...capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
 from ..base import ProtocolTransaction
 from ..common.classic_can import classic_route
 from ..common.classic_multi_axis import ClassicMultiAxisBackend
-from ..common.tactile import response_gated_tactile_transaction
+from ..common.tactile import matrix_12x6_tactile_transaction
 from .acceleration import acceleration_transaction
 from .codec import (
     BASELINE_SEMANTICS,
@@ -69,16 +67,7 @@ class L20LiteProtocolBackend(ClassicMultiAxisBackend):
         """Build a vector read or one complete five-finger tactile read."""
 
         if semantic is TelemetrySemantic.FORCE:
-            transaction = response_gated_tactile_transaction(
-                capabilities,
-                route=classic_route(capabilities.side),
-                selector=0xC6,
-                rows=12,
-                columns=6,
-                response_timeout_s=0.15,
-                late_response_guard_s=0.1,
-            )
-            return replace(transaction, firmware_optional=True)
+            return matrix_12x6_tactile_transaction(capabilities)
         return super().read_transaction(semantic, capabilities)
 
 

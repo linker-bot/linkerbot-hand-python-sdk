@@ -33,6 +33,7 @@ from linkerbot_hand.protocols import (
     ResponseProgress,
     SamplePayload,
 )
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .factories import (
     hold_next_idle_deadline_check,
@@ -361,7 +362,7 @@ def test_command_cache_returns_configured_speed_without_device_query() -> None:
         sample = hand.get_configured_speeds(timeout=0.1)
 
         assert sample.raw == values
-        assert sample.meta.origin is DataOrigin.COMMAND_CACHE
+        assert native_sample(sample).meta.origin is DataOrigin.COMMAND_CACHE
         assert len(transport.sent) == sent_before
         with state.lock:
             assert TelemetrySemantic.CONFIGURED_SPEEDS not in state.query_log
@@ -600,7 +601,7 @@ def test_query_only_does_not_let_command_feedback_suppress_queries() -> None:
         with state.lock:
             before_explicit = state.query_log.count(TelemetrySemantic.ANGLES)
         result = hand.get_angles(timeout=0.2)
-        assert result.meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert native_sample(result).meta.origin is DataOrigin.DEVICE_RESPONSE
         with state.lock:
             after_explicit = state.query_log.count(TelemetrySemantic.ANGLES)
         assert after_explicit == before_explicit + 1
@@ -637,7 +638,10 @@ def test_command_feedback_only_never_creates_periodic_angle_queries() -> None:
         snapshot = hand.get_snapshot()
         assert snapshot.angles is not None
         assert snapshot.angles.raw == (42,) * 6
-        assert snapshot.angles.meta.origin is DataOrigin.DEVICE_COMMAND_FEEDBACK
+        assert (
+            native_sample(snapshot.angles).meta.origin
+            is DataOrigin.DEVICE_COMMAND_FEEDBACK
+        )
         metrics = next(
             item for item in hand.get_health().channels if item.channel == "angles"
         )
@@ -647,7 +651,7 @@ def test_command_feedback_only_never_creates_periodic_angle_queries() -> None:
         assert metrics.missed_deadlines > 0
 
         explicit = hand.get_angles(timeout=0.2)
-        assert explicit.meta.origin is DataOrigin.DEVICE_RESPONSE
+        assert native_sample(explicit).meta.origin is DataOrigin.DEVICE_RESPONSE
         with state.lock:
             assert state.query_log == [TelemetrySemantic.ANGLES]
     finally:
@@ -1230,7 +1234,7 @@ def test_unsolicited_report_is_not_starved_by_sustained_commands(monkeypatch) ->
         if (
             payload.semantic is TelemetrySemantic.ANGLES
             and sample.raw == (77,) * 6
-            and sample.meta.origin is DataOrigin.DEVICE_RESPONSE
+            and native_sample(sample).meta.origin is DataOrigin.DEVICE_RESPONSE
         ):
             report_published.set()
         return sample

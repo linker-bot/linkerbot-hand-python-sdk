@@ -5,10 +5,10 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
+from linkerbot_hand.api._device_info import DeviceInfo, VersionField
+from linkerbot_hand.api._readings import SampleMeta
 from linkerbot_hand.api.commands import AckSupport
-from linkerbot_hand.api.device_info import DeviceInfo, VersionField
 from linkerbot_hand.api.enums import DataOrigin
-from linkerbot_hand.api.readings import SampleMeta
 from linkerbot_hand.capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,

@@ -9,9 +9,12 @@ import pytest
 from linkerbot_hand import (
     DiscoveryConfig,
     DiscoveryError,
+    PlatformDiscoverySource,
     SocketCANDiscoverySource,
     TransportKind,
+    discover_hands,
 )
+from linkerbot_hand.discovery import socketcan, sources
 from linkerbot_transport.can import CANTransport
 from linkerbot_transport.canfd import SocketCANFDTransport
 
@@ -62,6 +65,80 @@ def test_source_channel_filter_rejects_missing_or_down_links() -> None:
 
     with pytest.raises(DiscoveryError, match="not active"):
         source.list_channels(DiscoveryConfig(channels=("can1",)))
+
+
+@pytest.mark.parametrize("platform_source", [False, True])
+@pytest.mark.parametrize("selected", [None, ("can0",)])
+def test_down_interface_is_reported_without_opening_transport(
+    monkeypatch, platform_source, selected
+) -> None:
+    payload = json.dumps([_link("can0", mtu=16, up=False)])
+    monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(socketcan, "_run_command", lambda command: payload)
+    source = (
+        PlatformDiscoverySource() if platform_source else SocketCANDiscoverySource()
+    )
+
+    def unexpected_transport(*args):
+        pytest.fail("DOWN interface must never be probed")
+
+    monkeypatch.setattr(
+        SocketCANDiscoverySource, "create_transport", unexpected_transport
+    )
+    report = discover_hands(
+        DiscoveryConfig(backends=("socketcan",), channels=selected), source=source
+    )
+
+    assert not report.channels and not report.candidates
+    assert len(report.failures) == 1
+    failure = report.failures[0]
+    assert failure.backend == "socketcan"
+    assert failure.native_channel == "can0"
+    assert failure.code == "interface_down"
+    assert "DOWN" in failure.message and "UP" in failure.message
+
+
+def test_selected_interface_omits_unrelated_down_interface(monkeypatch) -> None:
+    monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
+    payload = json.dumps([_link("can0", mtu=16), _link("can1", mtu=16, up=False)])
+    monkeypatch.setattr(socketcan, "_run_command", lambda command: payload)
+    result = PlatformDiscoverySource().enumerate_channels(
+        DiscoveryConfig(backends=("socketcan",), channels=("can0",))
+    )
+    assert tuple(channel.name for channel in result.channels) == ("can0",)
+    assert not result.failures
+
+
+def test_missing_interface_is_not_reported_as_down(monkeypatch) -> None:
+    monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(socketcan, "_run_command", lambda command: "[]")
+    result = PlatformDiscoverySource().enumerate_channels(
+        DiscoveryConfig(backends=("socketcan",), channels=("can0",))
+    )
+    assert not result.channels
+    assert len(result.failures) == 1
+    assert result.failures[0].code == "unavailable"
+
+
+def test_down_interface_does_not_discard_active_links() -> None:
+    payload = json.dumps([_link("can0", mtu=16, up=False), _link("can1", mtu=16)])
+    result = SocketCANDiscoverySource(
+        command_runner=lambda command: payload
+    ).enumerate_channels(DiscoveryConfig())
+    assert tuple(channel.name for channel in result.channels) == ("can1",)
+    assert len(result.failures) == 1
+    assert result.failures[0].native_channel == "can0"
+
+
+@pytest.mark.parametrize("operstate", ["UNKNOWN", "DOWN"])
+def test_admin_up_is_not_confused_with_operational_state(operstate) -> None:
+    link = _link("can0", mtu=16)
+    link["operstate"] = operstate
+    result = SocketCANDiscoverySource(
+        command_runner=lambda command: json.dumps([link])
+    ).enumerate_channels(DiscoveryConfig())
+    assert tuple(channel.name for channel in result.channels) == ("can0",)
+    assert not result.failures
 
 
 def test_transport_factories_are_closed_and_never_auto_reconfigure() -> None:

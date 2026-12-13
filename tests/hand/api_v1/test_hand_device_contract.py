@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -22,8 +23,9 @@ from linkerbot_hand.api import (
     UnsupportedOperationError,
     ValidationError,
 )
-from linkerbot_hand.api.enums import SampleProjection
-from linkerbot_hand.api.readings import ForceFieldSample, ForceSample
+from linkerbot_hand.api._readings import ForceFieldSample, ForceSample, SampleMeta
+from linkerbot_hand.api._snapshot import HandSnapshot as CachedSnapshot
+from linkerbot_hand.api.enums import DataOrigin, SampleProjection
 from linkerbot_hand.capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
@@ -74,6 +76,7 @@ _PUBLIC_METHODS = (
     "set_motion_times",
     "get_motion_times",
     "get_device_info",
+    "get_sensor_info",
     "get_can_configuration",
     "set_can_id",
     "set_can_brs",
@@ -95,7 +98,6 @@ _PUBLIC_METHODS = (
     "get_snapshot",
     "wait_for_snapshot",
     "get_health",
-    "get_capabilities",
     "recover",
 )
 
@@ -177,7 +179,7 @@ class SpyDependency:
 class FakeRuntime:
     def __init__(self, **options: object) -> None:
         self.capabilities = cast(DeviceCapabilities, options["capabilities"])
-        self.snapshot = cast(HandSnapshot, options["initial_snapshot"])
+        self.snapshot = cast(CachedSnapshot, options["initial_snapshot"])
         self.health = cast(HealthStatus, options["initial_health"])
         self.open_calls = 0
         self.close_calls = 0
@@ -203,6 +205,31 @@ class FakeRuntime:
                 raise LifecycleError("retry close before open")
             self.open_calls += 1
             self._opened = True
+            from linkerbot_hand.protocols import SamplePayload
+            from linkerbot_hand.runtime._snapshot_samples import (
+                SAMPLE_ATTRIBUTES,
+                build_sample,
+            )
+
+            meta = SampleMeta(
+                sequence=1,
+                collected_at_ns=1_000_000_000,
+                connection_generation=0,
+                origin=DataOrigin.DEVICE_RESPONSE,
+            )
+            self.snapshot = replace(
+                self.snapshot,
+                **{
+                    SAMPLE_ATTRIBUTES[channel.semantic]: build_sample(
+                        SamplePayload(channel.semantic, raw=(0,) * channel.shape[0]),
+                        meta,
+                        self.capabilities,
+                    )
+                    for channel in self.capabilities.telemetry
+                    if not channel.force_fields
+                    and channel.semantic is not TelemetrySemantic.FORCE
+                },
+            )
             self._close_pending = True
 
     def close(self) -> None:
@@ -257,15 +284,19 @@ class FakeRuntime:
             self._require_open_locked()
         self.reads.append(semantic)
         telemetry = self.capabilities.telemetry_channel(semantic)
-        if telemetry is not None and telemetry.force_fields:
-            meta = self.snapshot.force.meta
-            return ForceSample(
+        if telemetry is not None and (
+            telemetry.force_fields or semantic is TelemetrySemantic.FORCE
+        ):
+            meta = self.snapshot.angles.meta
+            sample = ForceSample(
                 raw=(0,) * 5,
                 tactile=(),
                 meta=meta,
                 fields=(
                     ForceFieldSample(
-                        name=telemetry.force_fields[0],
+                        name=telemetry.force_fields[0]
+                        if telemetry.force_fields
+                        else "fn",
                         sensor_names=telemetry.channels,
                         raw=((0,),) * 5,
                         units=("count",) * 5,
@@ -277,6 +308,12 @@ class FakeRuntime:
                 ),
                 query_channel=semantic.value,
             )
+            self.snapshot = replace(
+                self.snapshot,
+                force=sample,
+                snapshot_sequence=self.snapshot.snapshot_sequence + 1,
+            )
+            return sample
         return getattr(self.snapshot, _SNAPSHOT_ATTRIBUTES[semantic])
 
     def operate(self, operation: str) -> CommandHandle:
@@ -295,7 +332,7 @@ class FakeRuntime:
         with self._state_lock:
             self._require_open_locked()
 
-    def get_capabilities(self):
+    def _get_profile(self):
         return self.capabilities
 
     def get_snapshot(self):
@@ -308,7 +345,7 @@ class FakeRuntime:
         *,
         wake_on_command_feedback: bool = True,
     ):
-        assert isinstance(previous, HandSnapshot)
+        assert isinstance(previous, CachedSnapshot)
         assert timeout > 0
         assert isinstance(wake_on_command_feedback, bool)
         self.snapshot_wait_options.append(wake_on_command_feedback)
@@ -371,7 +408,7 @@ def test_constructor_has_zero_io_threads_motion_and_dependency_calls() -> None:
     assert clock.calls == []
     assert protocol.calls == []
     assert factory.calls == 0
-    assert hand.get_capabilities().identity.side is HandSide.LEFT
+    assert hand._get_profile().identity.side is HandSide.LEFT
     assert hand.get_snapshot().connection_generation == 0
     assert not hand.get_health().connected
     assert transport.calls == []
@@ -384,21 +421,14 @@ def test_initial_snapshot_and_health_are_shaped_from_capabilities(
     side: str | None,
 ) -> None:
     hand = make_device(model=model, side=side)
-    capabilities = hand.get_capabilities()
+    capabilities = hand._get_profile()
     snapshot = hand.get_snapshot()
     health = hand.get_health()
 
     assert tuple(joint.name for joint in snapshot.joints) == capabilities.joint_names
-    assert snapshot.angles is not None
-    assert not snapshot.angles.meta.valid
-    assert snapshot.angles.meta.stale
+    assert snapshot.angles is None
     declared_telemetry = {item.semantic for item in capabilities.telemetry}
-    for semantic, attribute in _SNAPSHOT_ATTRIBUTES.items():
-        sample = getattr(snapshot, attribute)
-        assert (sample is not None) == (semantic in declared_telemetry)
-        if sample is not None:
-            assert not sample.meta.valid
-            assert sample.meta.stale
+    assert snapshot.to_dict() == {}
     assert {item.channel for item in health.channels} == {
         semantic.value for semantic in declared_telemetry
     }
@@ -420,7 +450,7 @@ def test_historical_model_configuration_is_rejected_before_io(model: str) -> Non
 def test_l30_omits_side_and_rejects_any_side_argument() -> None:
     hand = make_device(model="l30", side=None)
 
-    assert hand.get_capabilities().side is HandSide.NOT_APPLICABLE
+    assert hand._get_profile().side is HandSide.NOT_APPLICABLE
     with pytest.raises(ValidationError, match="must not specify side"):
         make_device(model="l30", side="left")
 
@@ -545,7 +575,7 @@ def test_cached_views_do_not_wait_for_concurrent_close() -> None:
     command_rejected = threading.Event()
 
     def read_cached_views() -> None:
-        hand.get_capabilities()
+        hand._get_profile()
         hand.get_snapshot()
         hand.get_health()
         try:
@@ -583,7 +613,7 @@ def test_every_declared_command_has_one_typed_facade_route(
 ) -> None:
     factory = RuntimeFactory()
     hand = make_device(model=model, side=side, runtime_factory=factory).open()
-    capabilities = hand.get_capabilities()
+    capabilities = hand._get_profile()
 
     for command in capabilities.commands:
         values = tuple(
@@ -602,7 +632,7 @@ def test_every_declared_telemetry_channel_has_one_typed_facade_route(
     factory = RuntimeFactory()
     hand = make_device(model=model, side=side, runtime_factory=factory).open()
 
-    for telemetry in hand.get_capabilities().telemetry:
+    for telemetry in hand._get_profile().telemetry:
         if telemetry.force_fields:
             sample = hand.get_force(telemetry.force_fields[0], timeout=0.1)
             assert sample.field(telemetry.force_fields[0]) is not None
@@ -611,17 +641,21 @@ def test_every_declared_telemetry_channel_has_one_typed_facade_route(
         sample = getattr(hand, _TELEMETRY_METHODS[telemetry.semantic])(timeout=0.1)
         cached = getattr(
             hand.get_snapshot(),
-            _SNAPSHOT_ATTRIBUTES[telemetry.semantic],
+            "fault_statuses"
+            if telemetry.semantic is TelemetrySemantic.FAULTS
+            else _SNAPSHOT_ATTRIBUTES[telemetry.semantic],
         )
         if telemetry.semantic is TelemetrySemantic.FORCE:
-            assert sample.meta is cached.meta
+            assert sample.meta == cached.meta
             assert sample.tactile is cached.tactile
             if telemetry.payload_projection is SampleProjection.TACTILE_DESCRIPTOR:
                 assert sample.requested_fields == tuple(f.name for f in sample.fields)
             else:
-                assert sample.requested_fields == ("fn", "fns")
+                assert sample.requested_fields == (
+                    ("fn", "fns") if model == "l20lite" else ("fn",)
+                )
         else:
-            assert sample is cached
+            assert sample == cached
 
 
 def test_unsupported_capability_is_reported_before_closed_state() -> None:

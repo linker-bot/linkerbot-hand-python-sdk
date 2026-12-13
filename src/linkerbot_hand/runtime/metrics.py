@@ -263,6 +263,7 @@ def _transport_metrics(
         rx_bytes=health.rx_bytes,
         dropped_frames=health.rx_overflows + health.dropped_rx_on_close,
         route_misses=health.route_misses,
+        bus_errors=getattr(health, "bus_errors", None),
         pending_tx=health.pending_tx + pending_arbiter,
         pending_rx=health.pending_rx,
     )

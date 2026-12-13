@@ -8,6 +8,19 @@ Choose the single-device or multiple-device example below.
 
 `discover_hands()` scans SocketCAN and MiniCANFD by default on Linux, and PCAN, SLCAN, and MiniCANFD on Windows. Use SocketCAN for Linux CAN / CAN FD interfaces; the driver or firmware must expose and enable the interface first.
 
+Without explicit `backends`, selecting `DiscoveryConfig(channels=("can0",))`
+enumerates only SocketCAN and does not load the MiniCANFD vendor library. During
+an unrestricted scan, unavailable backends remain in `report.failures` without
+discarding devices found on other backends. Only MiniCANFD needs its vendor
+library; a system-installed library needs no `LINKERBOT_CANFD_LIB` override.
+
+SocketCAN interfaces without the administrative `UP` flag are not probed.
+`report.failures` retains `interface_down`, the interface name, and a hint to enable
+it first. This does not mean a hand failed to respond or does not exist. When
+channels are selected, DOWN-link diagnostics are limited to that selection.
+For example, if `can0` is UP and `can1` is DOWN, the hand on `can0` remains
+discoverable and usable while the report notes the inactive `can1` interface.
+
 PCAN identifies Classical CAN hands by default; SLCAN and MiniCANFD identify CAN FD hands. Scanning reads identity and sends no motion commands. Use a separate channel for each hand, with one hand per MiniCANFD adapter.
 
 ## Connecting One Device

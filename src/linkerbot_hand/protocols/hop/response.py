@@ -46,6 +46,7 @@ class HOPRangeAssembler:
         self._object_unavailable_is_unsupported = object_unavailable_is_unsupported
         self._buffer = bytearray(length)
         self._received = bytearray(length)
+        self._remaining = length
 
     def consume(self, message: object) -> tuple[bool, bytes | None]:
         """Return ``(matched, complete_payload)`` for one routed message."""
@@ -96,12 +97,18 @@ class HOPRangeAssembler:
                     "HOP response fragment overlaps requested range but exceeds it"
                 )
             return False, None
-        for offset, value in enumerate(frame.payload, start=start):
-            if self._received[offset] and self._buffer[offset] != value:
-                raise ProtocolError("HOP duplicate fragment conflicts")
-            self._buffer[offset] = value
-            self._received[offset] = 1
-        if not all(self._received):
+        # Normal fragments cover a previously empty range. Copy that range
+        # once in C instead of visiting every byte and rescanning the whole
+        # object after each fragment (especially costly on classic CAN).
+        received = self._received[start:end]
+        if any(received) and self._buffer[start:end] != frame.payload:
+            for offset, value in enumerate(frame.payload, start=start):
+                if self._received[offset] and self._buffer[offset] != value:
+                    raise ProtocolError("HOP duplicate fragment conflicts")
+        self._buffer[start:end] = frame.payload
+        self._received[start:end] = b"\x01" * len(frame.payload)
+        self._remaining -= received.count(0)
+        if self._remaining:
             return True, None
         return True, bytes(self._buffer)
 

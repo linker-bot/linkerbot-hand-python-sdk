@@ -8,7 +8,7 @@ import can
 
 from linkerbot_transport import CANRouteKey
 
-from ...api.device_info import VersionField
+from ...api._device_info import VersionField
 from ...api.enums import HandSide
 from ...api.errors import IdentityMismatchError, ProtocolError, ValidationError
 

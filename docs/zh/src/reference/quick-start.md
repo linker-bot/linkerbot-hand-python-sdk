@@ -2,7 +2,7 @@
 
 ## 1.获取源码
 
-执行以下命令，从 GitHub 获取两个仓库的当前源码。
+执行以下命令，获取两个仓库的当前源码。
 
 ### Linux
 
@@ -11,8 +11,8 @@
 mkdir -p linkerbot_sdk
 cd linkerbot_sdk
 # 获取两个源码仓库
-git clone --branch main https://github.com/linker-bot/linkerbot-transport.git
-git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
 ```
 
 ### Windows PowerShell
@@ -22,8 +22,8 @@ git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.
 New-Item -ItemType Directory -Path linkerbot_sdk -Force
 cd linkerbot_sdk
 # 获取两个源码仓库
-git clone --branch main https://github.com/linker-bot/linkerbot-transport.git
-git clone --branch main https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
 ```
 
 ## 2.安装

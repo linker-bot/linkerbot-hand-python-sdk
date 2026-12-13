@@ -4,6 +4,7 @@ import pytest
 
 from linkerbot_hand import HandDevice, HandSide, IdentityMismatchError
 from linkerbot_hand.protocols.o30 import O30ProtocolBackend
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import wait_until
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
@@ -32,7 +33,10 @@ def test_same_identity_refresh_keeps_cache_but_recovery_reloads_it(layout):
         wait_until(lambda: not hand.get_health().connected)
         hand.recover(timeout=1)
         refreshed = hand.get_force(timeout=1)
-        assert refreshed.meta.connection_generation > first.meta.connection_generation
+        assert (
+            native_sample(refreshed).meta.connection_generation
+            > native_sample(first).meta.connection_generation
+        )
         assert metadata_reads(script) == 2 * initial_reads
     finally:
         hand.close()

@@ -5,9 +5,9 @@ from __future__ import annotations
 from linkerbot_transport import CANRouteKey
 from linkerbot_transport.canfd import CANFDMessage
 
+from ...api._readings import RawNumber
 from ...api.enums import HandSide
 from ...api.errors import ProtocolError, ValidationError
-from ...api.readings import RawNumber
 
 JOINT_COUNT = 16
 WIRE_SLOT_COUNT = 17

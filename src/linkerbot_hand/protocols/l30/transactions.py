@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from linkerbot_transport import CANRouteKey
 
+from ...api._readings import RawNumber
 from ...api.enums import HandSide
 from ...api.errors import ProtocolError
-from ...api.readings import RawNumber
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,

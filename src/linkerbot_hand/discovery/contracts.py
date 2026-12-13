@@ -13,7 +13,6 @@ from ..api.config import DeviceConfig
 from ..api.device_info import DeviceInfo, VersionField
 from ..api.enums import HandSide, ProtocolKind, TransportKind
 from ..api.errors import ValidationError
-from ..capabilities.types import DeviceCapabilities
 from ._naming import name_candidates
 from .errors import (
     AmbiguousHandError,
@@ -374,7 +373,6 @@ class DiscoveryCandidate:
     identity: DiscoveryIdentity
     transport: TransportSpec
     reported_side: HandSide | None = None
-    capabilities: DeviceCapabilities | None = None
     device_info: DeviceInfo | None = None
     problems: tuple[DiscoveryProblem, ...] = ()
 
@@ -422,10 +420,6 @@ class DiscoveryCandidate:
             self.reported_side, HandSide
         ):
             raise ValidationError("reported_side must be HandSide or None")
-        if self.capabilities is not None and not isinstance(
-            self.capabilities, DeviceCapabilities
-        ):
-            raise ValidationError("capabilities must be DeviceCapabilities or None")
         if self.device_info is not None and not isinstance(
             self.device_info, DeviceInfo
         ):
@@ -437,10 +431,6 @@ class DiscoveryCandidate:
         if self.status is DiscoveryStatus.VERIFIED:
             if self.identity.model is None or self.identity.side is None:
                 raise ValidationError("verified candidates require model and side")
-            if self.capabilities is None or not self.capabilities.identity.verified:
-                raise ValidationError(
-                    "verified candidates require verified capabilities"
-                )
             if self.device_info is None:
                 raise ValidationError("verified candidates require device_info")
             if self.problems:
@@ -465,6 +455,7 @@ class DiscoveryCandidate:
         *,
         side: HandSide | str | None = None,
         config: DeviceConfig | None = None,
+        clock: object | None = None,
     ) -> HandDevice:
         """Create a closed device, pinning any recorded fingerprint for open.
 
@@ -532,6 +523,7 @@ class DiscoveryCandidate:
             if config is not None and config.hop_brs != brs:
                 raise ValidationError("hop_brs disagrees with discovered endpoint")
             return HandDevice(
+                clock=clock,
                 model=model,
                 side=resolved_side.value,
                 protocol=ProtocolKind.HOP,
@@ -557,6 +549,7 @@ class DiscoveryCandidate:
                     model=model,
                 )
             return HandDevice(
+                clock=clock,
                 model=model,
                 transport=transport,
                 config=config,
@@ -567,6 +560,7 @@ class DiscoveryCandidate:
                 runtime_factory=runtime_factory,
             )
         return HandDevice(
+            clock=clock,
             model=model,
             side=resolved_side.value,
             transport=transport,

@@ -15,8 +15,10 @@ from ..api.errors import (
     ValidationError,
 )
 from ._clock import RuntimeClock
+from ._errors import fresh_error
 
 DEVICE_INFO_KEY = "__device_info__"
+SENSOR_INFO_KEY = "__sensor_info__"
 
 
 class TransactionWaiter:
@@ -53,7 +55,7 @@ class TransactionWaiter:
             self._clock.wait(self._event, remaining)
         with self._lock:
             if self._error is not None:
-                raise self._error
+                raise fresh_error(self._error)
             return self._result
 
     def complete(self, result: object, *, sequence: int) -> None:
@@ -129,6 +131,7 @@ class TransactionCoordinator:
         with self._lock:
             if self._entries:
                 raise ProtocolError("cannot activate with retained transactions")
+            self._admission_error = TimeoutError("reads are not available")
             self._accepting = True
 
     def reject_new(self, error: HandError) -> None:
@@ -139,6 +142,12 @@ class TransactionCoordinator:
         with self._lock:
             self._accepting = False
             self._admission_error = error
+
+    def raise_if_rejected(self) -> None:
+        """Preserve the active lifecycle reason for cached reads as well."""
+        with self._lock:
+            if not self._accepting:
+                raise fresh_error(self._admission_error)
 
     def request(
         self,
@@ -156,7 +165,7 @@ class TransactionCoordinator:
             raise TimeoutError("active read deadline has already expired")
         with self._lock:
             if not self._accepting:
-                raise self._admission_error
+                raise fresh_error(self._admission_error)
             if self._waiter_count >= self._capacity:
                 raise QueueFullError("active read waiter capacity is full")
             entry = self._entry_locked(key)
@@ -193,7 +202,7 @@ class TransactionCoordinator:
             raise ValidationError("error must be HandError")
         with self._lock:
             if not self._accepting:
-                raise self._admission_error
+                raise fresh_error(self._admission_error)
             if deadline_s <= self._clock.monotonic():
                 raise TimeoutError("exclusive request deadline has already expired")
             # Prepare the replacement before changing admission or old work.
@@ -263,19 +272,24 @@ class TransactionCoordinator:
             return entry is not None and not entry.in_flight
 
     def complete(self, key: Hashable, result: object, *, sequence: int) -> None:
-        """Complete callers predating the sample and retain later callers."""
+        """Complete timely callers predating the sample and retain later callers."""
 
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
                 return
-            completed = tuple(
-                waiter for waiter in entry.waiters if waiter.start_sequence < sequence
-            )
-            remaining = [
-                waiter for waiter in entry.waiters if waiter.start_sequence >= sequence
-            ]
-            self._waiter_count -= len(completed)
+            completed_at = self._clock.monotonic() if entry.waiters else 0.0
+            completed = []
+            expired = []
+            remaining = []
+            for waiter in entry.waiters:
+                if waiter.deadline_s <= completed_at:
+                    expired.append(waiter)
+                elif waiter.start_sequence < sequence:
+                    completed.append(waiter)
+                else:
+                    remaining.append(waiter)
+            self._waiter_count -= len(entry.waiters) - len(remaining)
             if remaining:
                 entry.waiters = remaining
                 entry.requested_by_poll = False
@@ -285,6 +299,10 @@ class TransactionCoordinator:
                 self._entries.move_to_end(key)
             else:
                 del self._entries[key]
+        for waiter in expired:
+            waiter.fail(
+                TimeoutError("active read did not complete before its deadline")
+            )
         for waiter in completed:
             waiter.complete(result, sequence=sequence)
 

@@ -1,8 +1,8 @@
 """O30 installed V25 objects atop the shared HOP endpoint mechanics."""
 
+from ...api._readings import RawNumber
 from ...api.enums import HandSide
 from ...api.errors import UnsupportedOperationError
-from ...api.readings import RawNumber
 from ...capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
 from ..base import ProtocolTransaction
 from ..hop.backend import HOPBackend

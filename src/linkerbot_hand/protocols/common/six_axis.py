@@ -6,9 +6,9 @@ from collections.abc import Callable, Mapping
 
 from linkerbot_transport import CANRouteKey
 
+from ...api._readings import L6FaultStatus, O6FaultStatus, RawNumber
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError
-from ...api.readings import L6FaultStatus, O6FaultStatus, RawNumber
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
@@ -130,11 +130,7 @@ class ClassicSixAxisBackend:
                         semantic=TelemetrySemantic.ANGLES,
                         raw=echoed,
                         origin=DataOrigin.DEVICE_COMMAND_FEEDBACK,
-                        within_declared_range=_within_range(
-                            echoed,
-                            telemetry.raw_range,
-                        ),
-                    ),
+                    )._with_checked_range(capabilities),
                 )
 
             response_consumer = consume
@@ -188,8 +184,7 @@ class ClassicSixAxisBackend:
                     raw=raw,
                     origin=self._response_origin(semantic),
                     fault_statuses=self._fault_statuses(semantic, raw),
-                    within_declared_range=_within_range(raw, telemetry.raw_range),
-                ),
+                )._with_checked_range(capabilities),
             )
 
         return ProtocolTransaction(
@@ -261,8 +256,7 @@ class ClassicSixAxisBackend:
                         else DataOrigin.DEVICE_REPORT
                     ),
                     fault_statuses=self._fault_statuses(semantic, raw),
-                    within_declared_range=_within_range(raw, telemetry.raw_range),
-                ),
+                )._with_checked_range(capabilities),
             )
         return ()
 
@@ -288,15 +282,6 @@ def _u8_vector(values: tuple[RawNumber, ...], label: str) -> tuple[int, ...]:
     if any(not 0 <= value <= 0xFF for value in raw):
         raise ProtocolError(f"{label} protocol bytes must be in 0..255")
     return raw
-
-
-def _within_range(raw: tuple[int, ...], raw_range: object | None) -> bool:
-    if raw_range is None:
-        return True
-    contains = getattr(raw_range, "contains", None)
-    if not callable(contains):
-        raise ProtocolError("telemetry raw range has no contains() contract")
-    return all(contains(value) for value in raw)
 
 
 __all__ = ["ClassicSixAxisBackend", "IdentityTransactionFactory"]

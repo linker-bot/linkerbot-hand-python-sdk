@@ -9,12 +9,13 @@ from ..capabilities.types import (
     DeviceCapabilities,
     TelemetrySemantic,
 )
+from ._device_info import DeviceInfo
+from ._snapshot import HandSnapshot
 from .can_configuration import CANConfiguration
 from .commands import CommandHandle
 from .config import DeviceConfig, PollingPlan
-from .device_info import DeviceInfo
 from .health import HealthStatus
-from .snapshot import HandSnapshot
+from .sensor_info import SensorInfo
 
 
 class DeviceRuntimeContract(Protocol):
@@ -38,6 +39,8 @@ class DeviceRuntimeContract(Protocol):
 
     def read_device_info(self, timeout: float) -> DeviceInfo: ...
 
+    def read_sensor_info(self, timeout: float) -> dict[str, SensorInfo]: ...
+
     def read_can_configuration(self, timeout: float) -> CANConfiguration: ...
 
     def write_can_configuration(
@@ -48,7 +51,7 @@ class DeviceRuntimeContract(Protocol):
 
     def recover(self, timeout: float) -> None: ...
 
-    def get_capabilities(self) -> DeviceCapabilities: ...
+    def _get_profile(self) -> DeviceCapabilities: ...
 
     def get_snapshot(self) -> HandSnapshot: ...
 

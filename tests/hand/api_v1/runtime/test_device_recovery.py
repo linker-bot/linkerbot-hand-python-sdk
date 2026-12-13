@@ -43,7 +43,7 @@ def test_failed_recovery_baseline_rolls_back_to_invalid_previous_generation() ->
         snapshot = hand.get_snapshot()
         assert snapshot.connection_generation == generation
         assert snapshot.device_info is None
-        assert snapshot.angles is not None and not snapshot.angles.meta.valid
+        assert snapshot.angles is None
         assert hand.get_health().connection_generation == generation
         assert not hand.get_health().connected
     finally:
@@ -113,7 +113,7 @@ def test_automatic_reconnect_verifies_baseline_and_advances_generation() -> None
         assert health.reconnect_count == 1
         snapshot = hand.get_snapshot()
         assert snapshot.connection_generation == generation + 1
-        assert snapshot.angles is not None and snapshot.angles.meta.valid
+        assert snapshot.angles is not None
     finally:
         hand.close()
 
@@ -133,7 +133,7 @@ def test_close_open_rejects_a_replacement_physical_device() -> None:
     assert hand.get_health().connection_generation == generation
     snapshot = hand.get_snapshot()
     assert snapshot.connection_generation == generation
-    assert snapshot.angles is not None and not snapshot.angles.meta.valid
+    assert snapshot.angles is None
     hand.close()
 
 
@@ -384,7 +384,7 @@ def test_recovery_baseline_remains_hidden_until_generation_commit() -> None:
         assert transport.read_send_started.wait(timeout=1)
         during = hand.get_snapshot()
         assert during.connection_generation == old_generation
-        assert during.angles is not None and not during.angles.meta.valid
+        assert during.angles is None
 
         transport.read_gate.set()
         recovery.join(timeout=1)
@@ -393,7 +393,7 @@ def test_recovery_baseline_remains_hidden_until_generation_commit() -> None:
         assert errors == []
         after = hand.get_snapshot()
         assert after.connection_generation == old_generation + 1
-        assert after.angles is not None and after.angles.meta.valid
+        assert after.angles is not None
     finally:
         transport.read_gate.set()
         recovery.join(timeout=1)

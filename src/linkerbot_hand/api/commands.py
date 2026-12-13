@@ -6,6 +6,7 @@ import math
 import threading
 from dataclasses import dataclass
 from enum import Enum
+from types import MappingProxyType
 
 from .errors import ErrorInfo, LifecycleError, TimeoutError, ValidationError
 
@@ -18,6 +19,18 @@ class CommandStage(str, Enum):
     ACKNOWLEDGED = "acknowledged"
     FAILED = "failed"
     SUPERSEDED = "superseded"
+
+
+_ALLOWED_TRANSITIONS = MappingProxyType(
+    {
+        CommandStage.ACCEPTED: frozenset(
+            (CommandStage.DISPATCHED, CommandStage.FAILED, CommandStage.SUPERSEDED)
+        ),
+        CommandStage.DISPATCHED: frozenset(
+            (CommandStage.ACKNOWLEDGED, CommandStage.FAILED)
+        ),
+    }
+)
 
 
 class AckSupport(str, Enum):
@@ -214,18 +227,7 @@ class CommandHandle:
                     f"command {self.command_id} already completed as "
                     f"{self._stage.value}"
                 )
-            allowed = {
-                CommandStage.ACCEPTED: {
-                    CommandStage.DISPATCHED,
-                    CommandStage.FAILED,
-                    CommandStage.SUPERSEDED,
-                },
-                CommandStage.DISPATCHED: {
-                    CommandStage.ACKNOWLEDGED,
-                    CommandStage.FAILED,
-                },
-            }
-            if stage not in allowed.get(self._stage, set()):
+            if stage not in _ALLOWED_TRANSITIONS.get(self._stage, ()):
                 raise LifecycleError(
                     f"illegal command transition {self._stage.value} -> {stage.value}"
                 )

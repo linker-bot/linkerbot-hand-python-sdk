@@ -101,9 +101,6 @@ class RouteMailbox:
             route.close()
         self._wake.set()
 
-    def join(self, *, deadline_s: float) -> None:
-        """Retain the former bounded-join surface; no copy thread remains."""
-
     def stop(self, *, deadline_s: float) -> None:
         """Close route admission; there is no receiver thread to join."""
 

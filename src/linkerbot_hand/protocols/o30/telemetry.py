@@ -5,25 +5,20 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ...api._readings import JointFaultStatus
 from ...api.enums import DataOrigin
 from ...api.errors import UnsupportedOperationError
-from ...api.readings import JointFaultStatus
 from ...capabilities.types import DeviceCapabilities, TelemetrySemantic
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from ..hop.response import serialize_classic_read
 from .codec import (
-    MI_ACCELERATION,
     MI_CURRENT,
     MI_FAULT,
-    MI_MOTION_TIME,
     MI_POSITION,
     MI_SPEED,
     MI_STALL_HOLD_CURRENT,
-    MI_STALL_THRESHOLD,
     MI_STALL_TIME,
     MI_TEMPERATURE,
-    MI_TORQUE,
-    MI_VOLTAGE,
     WIRE_SLOT_COUNT,
     decode_fault_statuses,
     decode_v25,
@@ -54,17 +49,6 @@ _READ_OBJECTS = {
         rts=True,
         origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
     ),
-    TelemetrySemantic.CONFIGURED_ACCELERATIONS: _ReadObject(
-        MI_ACCELERATION,
-        rts=True,
-        origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
-    ),
-    TelemetrySemantic.TORQUES_LIMITS: _ReadObject(
-        MI_TORQUE,
-        rts=True,
-        origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
-    ),
-    TelemetrySemantic.TORQUES: _ReadObject(MI_TORQUE),
     TelemetrySemantic.CURRENTS: _ReadObject(MI_CURRENT),
     TelemetrySemantic.CURRENT_LIMITS: _ReadObject(
         MI_CURRENT,
@@ -80,19 +64,8 @@ _READ_OBJECTS = {
         # always preserved untouched so a caller can re-check the bits.
         decode_statuses=decode_fault_statuses,
     ),
-    TelemetrySemantic.VOLTAGES: _ReadObject(MI_VOLTAGE),
-    TelemetrySemantic.MOTION_TIMES: _ReadObject(
-        MI_MOTION_TIME,
-        rts=True,
-        origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
-    ),
     TelemetrySemantic.STALL_DETECTION_TIMES: _ReadObject(
         MI_STALL_TIME,
-        rts=True,
-        origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
-    ),
-    TelemetrySemantic.STALL_THRESHOLDS: _ReadObject(
-        MI_STALL_THRESHOLD,
         rts=True,
         origin=DataOrigin.DEVICE_CONFIG_RESPONSE,
     ),
@@ -145,12 +118,7 @@ def read_transaction(
                     if profile.decode_statuses is None
                     else profile.decode_statuses(raw)
                 ),
-                within_declared_range=_within_declared_range(
-                    raw,
-                    semantic,
-                    capabilities,
-                ),
-            ),
+            )._with_checked_range(capabilities),
         )
 
     transaction = ProtocolTransaction(
@@ -173,24 +141,6 @@ def read_transaction(
         late_response_guard_s=0.01,
     )
     return serialize_classic_read(transaction, addressing)
-
-
-def _within_declared_range(
-    raw: tuple[int, ...],
-    semantic: TelemetrySemantic,
-    capabilities: DeviceCapabilities,
-) -> bool:
-    if semantic is TelemetrySemantic.ANGLES:
-        return all(
-            joint.raw_angle_range.contains(value)
-            for joint, value in zip(capabilities.joints, raw, strict=True)
-        )
-    telemetry = capabilities.telemetry_channel(semantic)
-    return (
-        telemetry is None
-        or telemetry.raw_range is None
-        or all(telemetry.raw_range.contains(value) for value in raw)
-    )
 
 
 __all__ = ["read_transaction"]

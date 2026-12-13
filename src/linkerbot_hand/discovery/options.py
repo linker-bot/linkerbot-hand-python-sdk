@@ -7,7 +7,7 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 import can
 
@@ -31,7 +31,7 @@ def protocol_order(value: object) -> tuple[TransportKind, ...]:
         or len(set(value)) != len(value)
     ):
         raise ValidationError("probe_protocols must contain unique CAN/CAN_FD values")
-    return value
+    return cast(tuple[TransportKind, ...], value)
 
 
 @dataclass(frozen=True, slots=True)

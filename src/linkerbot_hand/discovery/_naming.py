@@ -45,10 +45,9 @@ def name_candidates(
 
 def _base_name(candidate: DiscoveryCandidate) -> str:
     model = candidate.model
-    capabilities = candidate.capabilities
     info = candidate.device_info
     context = f"{candidate.channel.provider}:{candidate.channel.name}"
-    if model is None or capabilities is None or info is None:
+    if model is None or info is None:
         raise IncompleteIdentityError(
             f"candidate on {context} has incomplete identity",
             operation="discovery_named_candidates",
@@ -56,7 +55,6 @@ def _base_name(candidate: DiscoveryCandidate) -> str:
         )
     if (
         model not in SUPPORTED_MODELS
-        or (capabilities.model, capabilities.side) != (model, candidate.side)
         or (info.model, info.side) != (model, candidate.side)
         or (model == "L30" and candidate.side is not HandSide.NOT_APPLICABLE)
     ):

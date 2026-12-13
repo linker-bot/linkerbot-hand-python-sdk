@@ -8,9 +8,18 @@ from time import monotonic
 
 from ..capabilities.force import default_force_fields
 from ..capabilities.types import CommandSemantic, TelemetrySemantic
+from . import _readings as cached
 from ._device_core import _coerce_timeout, _DeviceCore
-from ._force import age_force_fields, merge_force_samples
+from ._force import merge_force_samples
 from ._force_names import FORCE_FIELDS, validate_force_field
+from ._projections import (
+    project_force,
+    project_sample,
+    project_validated_angles,
+    project_validated_temperatures,
+    validate_formats,
+    validate_temperature_formats,
+)
 from .can_configuration import CANConfiguration, bitrate_code, validate_can_id
 from .commands import CommandHandle
 from .device_info import DeviceInfo
@@ -42,6 +51,7 @@ from .readings import (
     TorqueSample,
     VoltageSample,
 )
+from .sensor_info import SensorInfo
 from .snapshot import HandSnapshot
 from .stall import (
     LimitCompensationSample,
@@ -103,15 +113,36 @@ class HandDevice(_DeviceCore):
             operation="set_percent_angles",
         )
 
-    def get_angles(self, timeout: float) -> AngleSample:
-        """Actively read one fresh raw/percent/physical angle sample."""
+    def get_angles(
+        self, timeout: float, *, formats: Iterable[str] = ("raw",)
+    ) -> AngleSample:
+        """Read raw angles, optionally adding percent/rad from this same reply.
 
-        return self._read(
+        Missing mappings are rejected before sending a request. Unrequested
+        representations remain None and are omitted by sample.to_dict().
+        """
+        capabilities = self._get_profile()
+        selected = validate_formats(formats, capabilities)
+        source = self._read_cached(
             TelemetrySemantic.ANGLES,
             timeout,
-            AngleSample,
+            cached.AngleSample,
             operation="get_angles",
         )
+        current = self._get_profile()
+        if current.joints is not capabilities.joints:
+            selected = validate_formats(selected, current)
+            if current.joints != capabilities.joints and any(
+                name in selected for name in ("percent", "rad")
+            ):
+                raise DeviceNotReadyError(
+                    "joint mappings changed during angle read; retry the request",
+                    operation="get_angles",
+                    model=current.model,
+                    generation=source.meta.connection_generation,
+                )
+        capabilities = current
+        return project_validated_angles(source, capabilities, selected)
 
     def set_speeds(self, values: Iterable[RawNumber]) -> CommandHandle:
         """Submit exact configured-speed protocol values."""
@@ -185,7 +216,7 @@ class HandDevice(_DeviceCore):
         )
 
     def set_torques_limits(self, values: Iterable[RawNumber]) -> CommandHandle:
-        """Submit raw torque limits (O30 MI 0x06), separate from current limits."""
+        """Submit raw torque limits where the model declares support."""
 
         return self._submit_raw(
             CommandSemantic.TORQUES_LIMITS,
@@ -223,8 +254,8 @@ class HandDevice(_DeviceCore):
 
         Legacy L6 reads 0x03 output/mode; its physical torque is unverified.
         HOP L6/O6 read MI 0x06 actual values without selecting control mode.
-        O30 reads MI 0x06 measured torque. Consult the telemetry capability's
-        device_measured and unit metadata before interpreting the raw values.
+        Consult the telemetry capability's device_measured and unit metadata
+        before interpreting the raw values.
         """
 
         return self._read(
@@ -295,22 +326,31 @@ class HandDevice(_DeviceCore):
             operation="get_currents",
         )
 
-    def get_temperatures(self, timeout: float) -> TemperatureSample:
-        """Actively read temperature protocol values without conversion."""
+    def get_temperatures(
+        self, timeout: float, *, formats: Iterable[str] = ("raw",)
+    ) -> TemperatureSample:
+        """Read raw temperatures with units; optionally add ``fahrenheit``.
 
-        return self._read(
+        Celsius raw remains unchanged. Unsupported units and invalid formats
+        fail before a request is sent. Conversion reuses the same device reply.
+        """
+        selected = validate_temperature_formats(formats, self._get_profile())
+        source = self._read_cached(
             TelemetrySemantic.TEMPERATURES,
             timeout,
-            TemperatureSample,
+            cached._RawVectorSample,
             operation="get_temperatures",
         )
+        capabilities = self._get_profile()
+        selected = validate_temperature_formats(selected, capabilities)
+        return project_validated_temperatures(source, capabilities, selected)
 
     def get_force(self, *fields: str, timeout: float = 1.0) -> ForceSample:
         """Read tactile quantities; descriptor streams default to all available fields.
 
         Independent legacy streams retain the ``fn`` + ``fns`` default.
         Known absent automatic fields are skipped. Explicit absent fields raise.
-        Shared native streams (O30) are queried once and return all their fields.
+        Shared native streams are queried once; only selected fields are returned.
         Descriptor-based sensors also support xyz/xs/ys/zs/t when provided.
         xyz retains triples per point; xs/ys/zs are axis resultants, and t is
         sensor temperature in degrees C. No Fn/FnS values are synthesized.
@@ -320,16 +360,18 @@ class HandDevice(_DeviceCore):
         deadline = monotonic() + _coerce_timeout(timeout)
         for name in fields:
             validate_force_field(name)
-        capabilities = self.get_capabilities()
+        capabilities = self._get_profile()
         requested = tuple(dict.fromkeys(fields or default_force_fields(capabilities)))
+        available_fields = {field.name: field for field in capabilities.force_fields}
         queries: dict[TelemetrySemantic, None] = {}
         for name in requested:
-            field = capabilities.force_field(name)
+            field = available_fields[name]
             if field.supported is False:
                 if fields:
                     error_type = (
                         UnsupportedFirmwareError
-                        if field.firmware_unsupported
+                        if field.query_channel
+                        in capabilities.firmware_unsupported_telemetry
                         else UnsupportedOperationError
                     )
                     raise error_type(
@@ -342,7 +384,8 @@ class HandDevice(_DeviceCore):
                 queries[field.query_channel] = None
         if not queries:
             if any(
-                capabilities.force_field(name).firmware_unsupported
+                available_fields[name].query_channel
+                in capabilities.firmware_unsupported_telemetry
                 for name in requested
             ):
                 raise UnsupportedFirmwareError(
@@ -351,8 +394,7 @@ class HandDevice(_DeviceCore):
                     model=capabilities.model,
                 )
             self._raise_unsupported("get_force")
-        result: ForceSample | None = None
-        completed_at: dict[str, float] = {}
+        result: cached.ForceSample | None = None
         for semantic in queries:
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -361,16 +403,13 @@ class HandDevice(_DeviceCore):
                     operation="get_force",
                     model=capabilities.model,
                 )
-            sample = self._read(semantic, remaining, ForceSample, operation="get_force")
-            completed_at[semantic.value] = monotonic()
+            sample = self._read_cached(
+                semantic, remaining, cached.ForceSample, operation="get_force"
+            )
             result = merge_force_samples(result, sample)
         assert result is not None
-        if len(completed_at) > 1:
-            result = age_force_fields(
-                result, completed_at, now=monotonic(), capabilities=capabilities
-            )
         if (
-            self.get_snapshot().connection_generation
+            self._require_runtime("get_force").get_snapshot().connection_generation
             != result.meta.connection_generation
         ):
             raise DeviceNotReadyError("force queries crossed a connection generation")
@@ -393,47 +432,49 @@ class HandDevice(_DeviceCore):
         unsupported = set(result.unsupported_fields)
         unsupported.update(
             field.name
-            for field in self.get_capabilities().force_fields
+            for field in self._get_profile().force_fields
             if field.supported is False
         )
         unsupported.difference_update(field.name for field in result.fields)
         if not fields and requested == FORCE_FIELDS:
             requested = tuple(field.name for field in result.fields)
-        return replace(
-            result,
-            requested_fields=requested,
-            unsupported_fields=tuple(
-                name for name in FORCE_FIELDS if name in unsupported
-            ),
+        unsupported_fields = tuple(name for name in FORCE_FIELDS if name in unsupported)
+        if result.unsupported_fields != unsupported_fields:
+            result = replace(result, unsupported_fields=unsupported_fields)
+        view = project_force(
+            result, selected=requested, capabilities=self._get_profile()
         )
+        assert view is not None
+        return view
 
     def get_normal_force_resultant(
         self,
         timeout: float,
     ) -> NormalForceResultantSample:
-        """Read five descriptor-based HOP fingertips and return raw ``FnS`` values."""
+        """Read five descriptor-based fingertips and return raw ``FnS`` values."""
 
         operation = "get_normal_force_resultant"
         # The resultant comes from the descriptor tactile projection. Ask the
         # capability rather than the model name: a second model gaining
         # descriptor tactile must not require editing this method.
-        force = self.get_capabilities().telemetry_channel(TelemetrySemantic.FORCE)
+        force = self._get_profile().telemetry_channel(TelemetrySemantic.FORCE)
         if (
             force is None
             or force.payload_projection is not SampleProjection.TACTILE_DESCRIPTOR
         ):
             self._raise_unsupported(operation)
-        return NormalForceResultantSample.from_force_sample(
-            self._read(
+        source = cached.NormalForceResultantSample.from_force_sample(
+            self._read_cached(
                 TelemetrySemantic.FORCE,
                 timeout,
-                ForceSample,
+                cached.ForceSample,
                 operation=operation,
             )
         )
+        return project_sample(source, self._get_profile())
 
     def get_faults(self, timeout: float) -> FaultSample:
-        """Actively read device fault codes or bitmasks."""
+        """Read decoded fault_statuses in joint order; raw codes stay private."""
 
         return self._read(
             TelemetrySemantic.FAULTS,
@@ -469,6 +510,17 @@ class HandDevice(_DeviceCore):
             timeout,
             MotionTimeSample,
             operation="get_motion_times",
+        )
+
+    def get_sensor_info(self, timeout: float = 1.0) -> dict[str, SensorInfo]:
+        """Return cached sensor information, discovering it once if necessary.
+
+        Keys identify sensor slots (``thumb``, ``index``, etc.). This call never
+        reads live force values. Classic protocols without type discovery report
+        an unknown type and their verified fixed layout. Recovery clears caches.
+        """
+        return self._require_runtime("get_sensor_info").read_sensor_info(
+            _coerce_timeout(timeout)
         )
 
     def get_device_info(self, timeout: float) -> DeviceInfo:
@@ -569,7 +621,7 @@ class HandDevice(_DeviceCore):
 
     def get_can_configuration(self, timeout: float = 1.0) -> CANConfiguration:
         """Read the device-side CAN configuration of a supported HOP hand."""
-        if not self.get_capabilities().operations.read_can_configuration:
+        if not self._get_profile().operations.read_can_configuration:
             self._raise_unsupported("get_can_configuration")
         return self._require_runtime("get_can_configuration").read_can_configuration(
             _coerce_timeout(timeout)
@@ -591,16 +643,16 @@ class HandDevice(_DeviceCore):
         self._write_can_configuration(7, bytes([int(enabled)]), timeout)
 
     def set_can_mode(self, mode: str, timeout: float = 1.0) -> None:
-        """Dispatch an O6/O30 HOP frame-mode write and close the connection.
+        """Dispatch an L6/O6/O30 HOP frame-mode write and close the connection.
 
         Stop polling first. Reconnect, verify identity and configuration, then
         call save_parameters() on the responding route to persist the setting.
         """
         if mode not in ("can", "can_fd"):
             raise ValidationError("mode must be can or can_fd")
-        capabilities = self.get_capabilities()
+        capabilities = self._get_profile()
         if (
-            capabilities.model not in ("O6", "O30")
+            capabilities.model not in ("L6", "O6", "O30")
             or capabilities.protocol.value != "hop"
         ):
             self._raise_unsupported("set_can_mode")
@@ -635,7 +687,7 @@ class HandDevice(_DeviceCore):
         self, sub_index: int, payload: bytes, timeout: float
     ) -> None:
         timeout = _coerce_timeout(timeout)
-        if not self.get_capabilities().operations.write_can_configuration:
+        if not self._get_profile().operations.write_can_configuration:
             self._raise_unsupported("set_can_configuration")
         with self._transition_lock:
             self._require_runtime("set_can_configuration").write_can_configuration(

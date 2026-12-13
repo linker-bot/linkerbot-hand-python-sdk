@@ -1,6 +1,6 @@
 """L20 per-finger classic CAN object layouts."""
 
-from ...api.readings import L20FaultStatus
+from ...api._readings import L20FaultStatus
 from ...capabilities.types import CommandSemantic, TelemetrySemantic
 from ..common.classic_layout import ClassicFrameLayout, ClassicObjectLayout
 

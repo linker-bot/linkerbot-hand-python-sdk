@@ -41,6 +41,7 @@ from .errors import (
     UnsupportedOperationError,
     ValidationError,
 )
+from .faults import describe_fault
 from .health import (
     ChannelMetrics,
     CommandFamilyMetrics,
@@ -61,14 +62,9 @@ from .readings import (
     FaultSample,
     ForceFieldSample,
     ForceSample,
-    JointFaultStatus,
-    L6FaultStatus,
-    L20FaultStatus,
-    L20LiteFaultStatus,
     MeasuredSpeedSample,
     MotionTimeSample,
     NormalForceResultantSample,
-    O6FaultStatus,
     PositionKdSample,
     PositionKpSample,
     RawNumber,
@@ -85,6 +81,7 @@ from .readings import (
     TorqueSample,
     VoltageSample,
 )
+from .sensor_info import SensorInfo
 from .snapshot import HandSnapshot, JointState
 from .stall import (
     LimitCompensationSample,
@@ -92,6 +89,7 @@ from .stall import (
     StallHoldCurrentSample,
     StallThresholdSample,
 )
+from .time import SampleTimestamp
 
 __all__ = [
     "AckSupport",
@@ -129,12 +127,8 @@ __all__ = [
     "HandSnapshot",
     "HealthStatus",
     "IdentityMismatchError",
-    "JointFaultStatus",
     "JointMotionType",
     "JointState",
-    "L6FaultStatus",
-    "L20FaultStatus",
-    "L20LiteFaultStatus",
     "LatencyMetrics",
     "LifecycleError",
     "LifecycleState",
@@ -142,7 +136,6 @@ __all__ = [
     "MeasuredSpeedSample",
     "MotionTimeSample",
     "NormalForceResultantSample",
-    "O6FaultStatus",
     "PollingPlan",
     "PollingPlanError",
     "PositionKdSample",
@@ -155,6 +148,8 @@ __all__ = [
     "ReadMode",
     "SampleMeta",
     "SampleProjection",
+    "SampleTimestamp",
+    "SensorInfo",
     "StallDetectionTimeSample",
     "StallHoldCurrentSample",
     "StallThresholdSample",
@@ -178,4 +173,5 @@ __all__ = [
     "VersionField",
     "VersionRaw",
     "VoltageSample",
+    "describe_fault",
 ]

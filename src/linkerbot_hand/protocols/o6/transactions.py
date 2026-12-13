@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from ...api._readings import RawNumber
 from ...api.enums import HandSide
-from ...api.readings import RawNumber
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
@@ -25,6 +25,16 @@ from .codec import (
 )
 from .identity import o6_identity_transaction
 from .tactile import o6_tactile_transaction
+
+# Keep response semantics explicit; opcodes remain in the model codec.
+_CONFIGURATION_RESPONSES = {
+    CommandSemantic.CURRENT_LIMITS: TelemetrySemantic.CURRENT_LIMITS,
+    CommandSemantic.SPEEDS: TelemetrySemantic.CONFIGURED_SPEEDS,
+    CommandSemantic.ACCELERATIONS: (TelemetrySemantic.CONFIGURED_ACCELERATIONS),
+    CommandSemantic.STALL_THRESHOLDS: TelemetrySemantic.STALL_THRESHOLDS,
+    CommandSemantic.STALL_DETECTION_TIMES: (TelemetrySemantic.STALL_DETECTION_TIMES),
+    CommandSemantic.STALL_HOLD_CURRENTS: (TelemetrySemantic.STALL_HOLD_CURRENTS),
+}
 
 
 class O6ProtocolBackend(ClassicSixAxisBackend):
@@ -68,22 +78,7 @@ class O6ProtocolBackend(ClassicSixAxisBackend):
     ) -> ProtocolTransaction:
         """Build ordinary angle writes or response-gated configuration writes."""
 
-        # Only the telemetry pairing lives here. The wire opcode comes from
-        # COMMAND_OPCODES so there is one source for it; a second copy here is
-        # what let the codec table drift without any test noticing, and L6 and
-        # O6 assign 0xC5/0xC6 to opposite semantics.
-        echoed = {
-            CommandSemantic.CURRENT_LIMITS: TelemetrySemantic.CURRENT_LIMITS,
-            CommandSemantic.SPEEDS: TelemetrySemantic.CONFIGURED_SPEEDS,
-            CommandSemantic.ACCELERATIONS: (TelemetrySemantic.CONFIGURED_ACCELERATIONS),
-            CommandSemantic.STALL_THRESHOLDS: TelemetrySemantic.STALL_THRESHOLDS,
-            CommandSemantic.STALL_DETECTION_TIMES: (
-                TelemetrySemantic.STALL_DETECTION_TIMES
-            ),
-            CommandSemantic.STALL_HOLD_CURRENTS: (
-                TelemetrySemantic.STALL_HOLD_CURRENTS
-            ),
-        }.get(semantic)
+        echoed = _CONFIGURATION_RESPONSES.get(semantic)
         if echoed is not None:
             return configuration_transaction(
                 semantic,

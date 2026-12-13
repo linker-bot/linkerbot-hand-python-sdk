@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from linkerbot_hand import ClosedError, CommandSemantic, get_declared_capabilities
+from linkerbot_hand import ClosedError, CommandSemantic
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.base import ProtocolTransaction, ResponseProgress
 from linkerbot_hand.protocols.common.classic_can import (
     build_classic_message,
@@ -451,3 +452,70 @@ def test_each_stage_uses_its_own_claim_as_the_receive_lower_bound():
     with pytest.raises(ResponseTimeoutError) as captured:
         rig.complete(first)
     assert captured.value.transaction_sent_frames == 2
+
+
+def test_stage_timing_hints_learn_successful_reads_and_keep_a_bounded_cache():
+    rig = RunnerRig()
+    hints = []
+
+    def submit(*_args, **_kwargs):
+        rig.now += 0.0001
+        return SendReceipt.completed(monotonic=rig.clock.monotonic)
+
+    rig.runner._binding = SimpleNamespace(submit=submit)
+
+    def execute(key):
+        final = ProtocolTransaction(
+            key=(key, "final"),
+            correlation_key="read",
+            request_messages=("final",),
+            response_timeout_s=0.02,
+            estimated_duration_s=0.1,
+        )
+        first = replace(
+            read_transaction(),
+            key=(key, "first"),
+            next_transaction=final,
+            yield_after_response=True,
+        )
+        rig.incoming.append(InboundMessage("complete", rig.now + 0.001))
+        return rig.runner.execute(
+            first,
+            capabilities=rig.capabilities,
+            publish_generation=1,
+            latest_family=None,
+            priority=100,
+            on_stage_boundary=lambda declared, observed: hints.append(
+                (declared, observed)
+            ),
+        )
+
+    execute("repeat")
+    execute("repeat")
+    assert hints[0] == (0.1, None)
+    assert hints[1][0] == 0.1
+    assert hints[1][1] == pytest.approx(0.0001)
+    for key in range(70):
+        execute(key)
+    assert len(rig.runner._stage_durations) == 64
+
+
+@pytest.mark.parametrize("response", [None, "malformed"])
+def test_failed_stage_never_becomes_a_successful_timing_hint(response):
+    rig = RunnerRig()
+    first = replace(
+        read_transaction(),
+        next_transaction=ProtocolTransaction(
+            key="final",
+            correlation_key="read",
+            request_messages=("final",),
+            response_timeout_s=0.02,
+            estimated_duration_s=0.001,
+        ),
+    )
+    if response is not None:
+        rig.incoming.append(InboundMessage(response, 1.001))
+    expected = ResponseTimeoutError if response is None else ValueError
+    with pytest.raises(expected):
+        rig.complete(first)
+    assert not rig.runner._stage_durations

@@ -20,9 +20,10 @@ from linkerbot_hand import (
     TelemetrySemantic,
     UnsupportedOperationError,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.l20lite.transactions import L20LiteProtocolBackend
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ClassicCANDeviceScript, ScriptedClassicCANTransport
 
@@ -60,7 +61,7 @@ def make_hand(side=HandSide.LEFT):
 def test_accelerations_confirm_both_groups_in_fifo_and_getter_never_sends(side):
     hand, script = make_hand(side)
     with closing(hand.open()):
-        caps = hand.get_capabilities()
+        caps = hand._get_profile()
         command = caps.command(CommandSemantic.ACCELERATIONS)
         channel = caps.telemetry_channel(TelemetrySemantic.CONFIGURED_ACCELERATIONS)
         assert command.ack_support is AckSupport.SUPPORTED
@@ -73,7 +74,7 @@ def test_accelerations_confirm_both_groups_in_fifo_and_getter_never_sends(side):
         assert not channel.device_queried and not channel.device_measured
         assert channel.recommended_hz == channel.estimated_transaction_s == 0
         before = len(script.sent_payloads)
-        assert not hand.get_snapshot().configured_accelerations.meta.valid
+        assert hand.get_snapshot().configured_accelerations is None
         with pytest.raises(UnsupportedOperationError):
             hand.get_configured_accelerations(timeout=1)
         assert len(script.sent_payloads) == before
@@ -94,7 +95,7 @@ def test_accelerations_confirm_both_groups_in_fifo_and_getter_never_sends(side):
         sample = hand.get_configured_accelerations(timeout=1)
         assert isinstance(sample, ConfiguredAccelerationSample)
         assert sample.raw == tuple(reversed(VALUES))
-        assert sample.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert native_sample(sample).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
         assert hand.get_snapshot().configured_accelerations.raw == sample.raw
         assert len(script.sent_payloads) == before
         for invalid in (
@@ -190,7 +191,7 @@ def test_failed_write_preserves_last_complete_echo_and_connection(opcode, failur
         cached = hand.get_configured_accelerations(timeout=1)
         assert cached.raw == original.raw
         assert cached.meta.sequence == original.meta.sequence
-        assert hand.get_angles(timeout=1).meta.valid
+        assert hand.get_angles(timeout=1) is not None
 
 
 @pytest.mark.parametrize("side", [HandSide.LEFT, HandSide.RIGHT])
@@ -205,8 +206,10 @@ def test_acceleration_cache_retains_actual_response_without_invented_queries(sid
         before = len(script.sent_payloads)
         sample = hand.get_configured_accelerations(timeout=1)
         assert sample.raw == reported
-        assert sample.meta.valid and not sample.meta.within_declared_range
-        assert sample.meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
+        assert (sample is not None) and not native_sample(
+            sample
+        ).meta.within_declared_range
+        assert native_sample(sample).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
         assert hand.get_snapshot().configured_accelerations.raw == reported
         assert len(script.sent_payloads) == before
         assert hand.get_health().connected
@@ -217,7 +220,7 @@ def test_missing_first_write_echo_leaves_cache_unavailable():
     script.dropped_command_responses.add(0x88)
     with closing(hand.open()):
         assert hand.set_accelerations(VALUES).wait(1) is CommandStage.FAILED
-        assert not hand.get_snapshot().configured_accelerations.meta.valid
+        assert hand.get_snapshot().configured_accelerations is None
         with pytest.raises(UnsupportedOperationError):
             hand.get_configured_accelerations(timeout=1)
 
@@ -231,7 +234,7 @@ def test_recovery_clears_echo_cache_without_replaying_accelerations():
         assert not any(
             data[0] in (0x87, 0x88) for data in script.sent_payloads[before:]
         )
-        assert not hand.get_snapshot().configured_accelerations.meta.valid
+        assert hand.get_snapshot().configured_accelerations is None
         with pytest.raises(UnsupportedOperationError):
             hand.get_configured_accelerations(timeout=1)
 

@@ -8,7 +8,6 @@ import pytest
 
 from linkerbot_hand import (
     AmbiguousHandError,
-    DeviceInfo,
     DiscoveryAddress,
     DiscoveryCandidate,
     DiscoveryChannel,
@@ -21,12 +20,14 @@ from linkerbot_hand import (
     HandSide,
     IncompleteIdentityError,
     NoHandFoundError,
-    SampleMeta,
     TransportKind,
     TransportSpec,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.api.device_info import DeviceInfo
+from linkerbot_hand.api.readings import SampleMeta
+from linkerbot_hand.api.time import SampleTimestamp
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from tests.hand.api_v1.test_hand_device_contract import SpyDependency
 
 
@@ -67,7 +68,6 @@ def _candidate(
             connection_key=object(),
         ),
         reported_side=side,
-        capabilities=caps,
         device_info=DeviceInfo(
             model=model,
             serial_number=None,
@@ -77,8 +77,7 @@ def _candidate(
             product_code=None,
             sensor_variant=None,
             side=caps.side,
-            raw_identity=None,
-            meta=SampleMeta.unavailable(),
+            meta=SampleMeta(1, SampleTimestamp(0, 0)),
         ),
     )
 
@@ -115,8 +114,8 @@ def test_mixed_hands_have_matching_candidate_and_device_keys_without_io(monkeypa
     assert list(first) == list(second) == list(named)
     for name, hand in first.items():
         assert hand is not second[name]
-        assert hand.get_capabilities().model == named[name].model
-        assert hand.get_capabilities().side is named[name].side
+        assert hand._get_profile().model == named[name].model
+        assert hand._get_profile().side is named[name].side
         assert not hand.get_health().connected
         assert hand._transport.calls == []
         assert second[name]._transport is not hand._transport
@@ -153,7 +152,7 @@ def test_all_models_use_physical_side_without_changing_constructor_side(
     hands = report.create_hand_devices()
     for name, side in ((left, HandSide.LEFT), (right, HandSide.RIGHT)):
         expected = HandSide.NOT_APPLICABLE if model == "L30" else side
-        assert hands[name].get_capabilities().side is expected
+        assert hands[name]._get_profile().side is expected
         hands[name].close()
 
 
@@ -230,7 +229,7 @@ def test_l30_without_reported_physical_side_fails_before_any_factory(side):
 
 
 @pytest.mark.parametrize(
-    "conflict", ["model", "side", "capability", "reported", "info_reported"]
+    "conflict", ["model", "side", "info_model", "reported", "info_reported"]
 )
 def test_conflicting_identity_is_rejected_before_construction(conflict):
     candidate = _candidate()
@@ -240,13 +239,10 @@ def test_conflicting_identity_is_rejected_before_construction(conflict):
         candidate = replace(
             candidate, device_info=replace(candidate.device_info, side=HandSide.RIGHT)
         )
-    elif conflict == "capability":
+    elif conflict == "info_model":
         candidate = replace(
             candidate,
-            capabilities=replace(
-                candidate.capabilities,
-                identity=replace(candidate.capabilities.identity, side=HandSide.RIGHT),
-            ),
+            device_info=replace(candidate.device_info, model="O6"),
         )
     elif conflict == "reported":
         candidate = replace(candidate, reported_side=HandSide.RIGHT)
@@ -369,6 +365,6 @@ def test_real_discovery_of_all_models_builds_named_hands_without_more_traffic():
     for transport in source.created[probe_count:]:
         assert transport.get_health().tx_frames == 0
     for name, hand in hands.items():
-        assert hand.get_capabilities().model == expected[name]
+        assert hand._get_profile().model == expected[name]
         assert not hand.get_health().connected
         hand.close()

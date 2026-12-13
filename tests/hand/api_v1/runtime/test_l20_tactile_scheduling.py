@@ -56,7 +56,7 @@ def test_tactile_yields_to_complete_angle_write_and_query(
                     angle_feedback=AngleFeedbackPolicy.QUERY_ONLY,
                 )
             )
-            handle = hand.set_angles((42,) * len(hand.get_capabilities().joints))
+            handle = hand.set_angles((42,) * len(hand._get_profile().joints))
         if (
             query_delay_s
             and not delayed
@@ -84,15 +84,14 @@ def test_tactile_yields_to_complete_angle_write_and_query(
     assert queries
     assert len(queries) % len(angle_opcodes) == 0
     query_count = len(queries) // len(angle_opcodes)
-    # The boundary permits up to four transactions: this one command and
-    # complete query groups. Repeated polling must still let tactile advance.
-    assert 1 <= query_count <= 3
+    # A command/query pair must yield to the next finger, even when a slow
+    # query leaves another angle tick due at this same boundary.
+    assert query_count == 1
     assert queries == angle_opcodes * query_count
     if query_delay_s:
         assert delayed
-        assert query_count >= 2
     assert len(snapshots) == 5
-    assert all(sample is not None and not sample.meta.valid for sample in snapshots)
+    assert all(sample is None for sample in snapshots)
     assert len(force.tactile) == 5
     assert all((m.rows, m.columns) == (12, 6) for m in force.tactile)
     assert force.meta.sequence == 1
@@ -124,8 +123,8 @@ def test_missing_row_stops_next_finger_and_keeps_previous_atomic_sample(
     assert cached is not None
     assert cached.meta.sequence == first.meta.sequence
     assert cached.tactile == first.tactile
-    assert not hand.get_capabilities().firmware_unsupported_telemetry
-    assert hand.get_angles(timeout=1).meta.valid
+    assert not hand._get_profile().firmware_unsupported_telemetry
+    assert hand.get_angles(timeout=1) is not None
 
 
 def test_l20_hardware_trailers_do_not_break_tactile_or_next_angle_read(monkeypatch):
@@ -138,9 +137,9 @@ def test_l20_hardware_trailers_do_not_break_tactile_or_next_angle_read(monkeypat
         trailer = can.Message(
             arbitration_id=frames[0].arbitration_id,
             is_extended_id=False,
-            data=bytes((opcode, 0xFF, 0, 0)),
+            data=bytes((opcode, 0xFF, 0x34, 0x12)),
         )
-        return (*frames, trailer)
+        return (*(f for f in frames if f.data[1] != 0xFF), trailer)
 
     monkeypatch.setattr(ClassicCANDeviceScript, "_tactile_frames", with_trailer)
     transport = ScriptedClassicCANTransport(make_script("L20", HandSide.LEFT))
@@ -152,6 +151,7 @@ def test_l20_hardware_trailers_do_not_break_tactile_or_next_angle_read(monkeypat
             assert force.meta.sequence == sequence
             assert len(force.tactile) == 5
             assert all((m.rows, m.columns) == (12, 6) for m in force.tactile)
-            assert hand.get_angles(timeout=1).meta.valid
+            assert force.fns.raw == ((0x1234,),) * 5
+            assert hand.get_angles(timeout=1) is not None
     finally:
         hand.close()

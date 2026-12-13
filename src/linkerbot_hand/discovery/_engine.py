@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
+from time import time_ns
 from typing import cast
 
 import can
@@ -26,8 +27,10 @@ from linkerbot_transport import UnsupportedOperationError as TransportUnsupporte
 from linkerbot_transport import ValidationError as TransportValidationError
 from linkerbot_transport.canfd import CANFDMessage
 
+from ..api._projections import project_device_info, project_version
+from ..api._readings import SampleMeta
 from ..api.can_configuration import NOMINAL_BITRATES
-from ..api.enums import HandSide, ProtocolKind, TransportKind
+from ..api.enums import DataOrigin, HandSide, ProtocolKind, TransportKind
 from ..api.errors import (
     HandError,
     IdentityMismatchError,
@@ -1127,7 +1130,7 @@ def _probe_hop_endpoint(
             )
         )
         return
-    if not addressing.can_fd and model not in {"O6", "O30"}:
+    if not addressing.can_fd and model not in {"L6", "O6", "O30"}:
         return
     if model != "O30":
         address = replace(address, scheme="hop_endpoint")
@@ -1630,6 +1633,11 @@ def _verified_candidate(
     *,
     reported_side: HandSide | None = None,
 ) -> DiscoveryCandidate:
+    if (result.capabilities.model, result.capabilities.side) != (
+        result.device_info.model,
+        result.device_info.side,
+    ):
+        raise ValidationError("verified identity profile disagrees with device info")
     return DiscoveryCandidate(
         channel=channel,
         wire_protocol=wire_protocol,
@@ -1638,8 +1646,14 @@ def _verified_candidate(
         identity=_identity_from_result(result, side=result.device_info.side),
         transport=transport,
         reported_side=reported_side,
-        capabilities=result.capabilities,
-        device_info=result.device_info,
+        # Discovery completes a real identity acquisition, independently of
+        # any future connection. Keep wire evidence private, just as get_device_info.
+        device_info=project_device_info(
+            replace(
+                result.device_info,
+                meta=SampleMeta(1, time_ns(), 0, DataOrigin.DEVICE_RESPONSE),
+            )
+        ),
     )
 
 
@@ -1653,9 +1667,9 @@ def _identity_from_result(
         model=info.model,
         side=side,
         serial_number=info.serial_number,
-        pcb_version=info.pcb_version,
-        firmware_version=info.firmware_version,
-        mechanical_version=info.mechanical_version,
+        pcb_version=project_version(info.pcb_version),
+        firmware_version=project_version(info.firmware_version),
+        mechanical_version=project_version(info.mechanical_version),
         product_code=info.product_code,
         sensor_variant=info.sensor_variant,
         raw_identity=info.raw_identity,

@@ -22,6 +22,7 @@ from linkerbot_hand.protocols.l30.framing import parse_can_id as parse_l30_id
 from linkerbot_hand.protocols.o20.codec import parse_can_id as parse_o20_id
 from linkerbot_transport.canfd import CANFDMessage
 from linkerbot_transport.testing import FakeTransport
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ScriptedClassicCANTransport, make_script, wait_until
 from .l30_canfd_fake import L30DeviceScript, ScriptedL30Transport
@@ -127,7 +128,7 @@ def test_identity_window_applies_to_all_entrypoints_and_models(
 
     assert hand.get_health().connected
     assert hand.get_snapshot().device_info is not None
-    assert hand.get_capabilities().identity.verified
+    assert hand._get_profile().identity.verified
 
 
 @pytest.mark.parametrize("model", ("L6", "L30", "O30"))
@@ -158,7 +159,7 @@ def test_open_budget_covers_every_dynamic_identity_stage(
     replies.matches = lambda message: (message.data[0] & 0x7F) == 0x41
     old_budget = (
         config.identity_timeout_s
-        + (len(hand.get_capabilities().telemetry) + 1) * 0.02
+        + (len(hand._get_profile().telemetry) + 1) * 0.02
         + config.shutdown_timeout_s
     )
 
@@ -220,7 +221,11 @@ def test_ordinary_override_applies_to_baseline_getters_and_polling(
     )
     if operation != "open":
         hand.open()
-    start_sequence = hand.get_snapshot().angles.meta.sequence
+    start_sequence = (
+        hand.get_snapshot().angles.meta.sequence
+        if hand.get_snapshot().angles is not None
+        else 0
+    )
     replies.matches = lambda message: _angle_reply(model, message)
 
     if operation == "open":
@@ -228,18 +233,29 @@ def test_ordinary_override_applies_to_baseline_getters_and_polling(
     elif operation == "poll":
         hand.start_polling(PollingPlan(angles_hz=5))
         wait_until(
-            lambda: hand.get_snapshot().angles.meta.sequence > start_sequence,
+            lambda: (
+                (
+                    hand.get_snapshot().angles.meta.sequence
+                    if hand.get_snapshot().angles is not None
+                    else 0
+                )
+                > start_sequence
+            ),
             timeout_s=1,
         )
         hand.stop_polling()
     else:
         getattr(hand, operation)(timeout=1)
 
-    assert hand.get_snapshot().angles.meta.valid
+    assert hand.get_snapshot().angles is not None
     if operation == "recover":
-        assert hand.get_snapshot().angles.meta.connection_generation == 2
+        assert native_sample(hand.get_snapshot().angles).meta.connection_generation == 2
     else:
-        assert hand.get_snapshot().angles.meta.sequence > start_sequence
+        assert (
+            hand.get_snapshot().angles.meta.sequence
+            if hand.get_snapshot().angles is not None
+            else 0
+        ) > start_sequence
     assert hand.get_health().connected
 
 
@@ -268,7 +284,7 @@ def test_ordinary_override_applies_to_configuration_acknowledgement(
 
     monkeypatch.setattr(dispatcher, "emit", hold_ack)
     try:
-        handle = hand.set_current_limits((20,) * len(hand.get_capabilities().joints))
+        handle = hand.set_current_limits((20,) * len(hand._get_profile().joints))
 
         assert ack_arrived.wait(timeout=1)
         # Observe the actual ACK boundary rather than subtracting coarse Windows
@@ -289,7 +305,7 @@ def test_dispatch_only_commands_do_not_gain_a_response_wait(
     hand, _ = devices(model, config=DeviceConfig(transaction_timeout_s=1.0))
     hand.open()
 
-    handle = hand.set_angles((0,) * len(hand.get_capabilities().joints))
+    handle = hand.set_angles((0,) * len(hand._get_profile().joints))
 
     assert handle.wait(timeout=0.3) is CommandStage.DISPATCHED
     assert handle.error is None
@@ -321,7 +337,7 @@ def test_tactile_final_stage_keeps_default_or_uses_override(
 
     sample = hand.get_force("fn", timeout=2)
 
-    assert sample.meta.valid
+    assert sample is not None
     assert len(sample.tactile) == 5
 
 

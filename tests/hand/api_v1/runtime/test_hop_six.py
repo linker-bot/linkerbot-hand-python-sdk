@@ -1,7 +1,9 @@
 """Public L6/O6 dual-protocol, HOP object and lifecycle regressions."""
 
+import struct
 from contextlib import closing
 
+import can
 import pytest
 
 from linkerbot_hand import (
@@ -9,24 +11,34 @@ from linkerbot_hand import (
     HandDevice,
     HandSide,
     IdentityMismatchError,
-    JointFaultStatus,
     LifecycleError,
     PollingPlan,
     ProtocolError,
     ProtocolKind,
+    TelemetrySemantic,
     TimeoutError,
     TransportKind,
     UnsupportedOperationError,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.api._readings import JointFaultStatus
+from linkerbot_hand.api.can_configuration import CANConfiguration
 from linkerbot_hand.api.commands import CommandStage
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
+from linkerbot_hand.protocols.base import SamplePayload
 from linkerbot_hand.protocols.hop.framing import HOPAddressing
 from linkerbot_hand.protocols.hop.management import configuration_transaction
-from linkerbot_hand.protocols.hop.six_axis import POSITIONS
+from linkerbot_hand.protocols.hop.six_axis import POSITIONS, vector_transaction
 from linkerbot_hand.protocols.registry import create_protocol_backend
+from linkerbot_transport import CANRouteKey
+from linkerbot_transport.canfd import CANFDMessage
 from tests.hand.api_v1.runtime.hop_six_fake import HOPSixScript
-from tests.hand.api_v1.runtime.o30_canfd_fake import ScriptedO30Transport
+from tests.hand.api_v1.runtime.o30_canfd_fake import (
+    ScriptedO30Transport,
+    SensorFinger,
+    _no_sensor_finger,
+)
+from tests.hand.api_v1.sample_contract import native_sample
 
 
 def make_hand(
@@ -53,8 +65,11 @@ def test_dual_protocol_profiles_and_default_ids(model, side):
     assert legacy.transport.kind is TransportKind.CAN
     assert hop.protocol is ProtocolKind.HOP
     assert hop.transport.kind is TransportKind.CAN_FD
+    angles = hop.telemetry_channel(TelemetrySemantic.ANGLES)
+    assert angles is not None and angles.estimated_transaction_s == 0.004
     assert hop.joint_names == legacy.joint_names
-    assert create_protocol_backend(hop).route_keys[0].arbitration_id == 0x401
+    route = create_protocol_backend(hop).route_keys[0]
+    assert isinstance(route, CANRouteKey) and route.arbitration_id == 0x401
     script, _, hand = make_hand(model, side)
     assert not script.sent_messages
     with closing(hand.open()):
@@ -88,12 +103,14 @@ def test_dual_protocol_profiles_and_default_ids(model, side):
 def test_reads_actual_and_configured_views(model, name, mi, rts):
     script, _, hand = make_hand(model)
     with closing(hand.open()):
+        count = len(script.sent_messages)
         sample = getattr(hand, f"get_{name}")(timeout=1)
         expected = tuple((100 if rts else 0) + pos for pos in POSITIONS)
         assert sample.raw == expected
         assert script.sent_messages[-1].data[:3] == bytes(
-            [mi | (0x80 if rts else 0), 10, 5]
+            [mi | (0x80 if rts else 0), 5, 10]
         )
+        assert len(script.sent_messages) == count + 1
 
 
 @pytest.mark.parametrize("model", ["L6", "O6"])
@@ -111,20 +128,23 @@ def test_reads_actual_and_configured_views(model, name, mi, rts):
         "stall_hold_currents",
     ],
 )
-def test_write_preserves_holes_and_completes_all_ranges(model, name):
+def test_fd_write_zero_fills_holes_in_one_frame(model, name):
     script, _, hand = make_hand(model)
     with closing(hand.open()):
         before = dict(script.targets)
+        count = len(script.command_messages)
         handle = getattr(hand, f"set_{name}")([0, 1, 2, 3, 254, 255])
         handle.wait(1)
         assert handle.stage is CommandStage.ACKNOWLEDGED
-        messages = script.command_messages[-2:]
-        assert [m.data[1:3] for m in messages] == [b"\x05\x01", b"\x0a\x05"]
+        messages = script.command_messages[count:]
+        assert [m.data[1:3] for m in messages] == [b"\x05\x0a"]
+        assert handle.sent_frames == 1
         mi = messages[0].data[0] & 0x7F
         assert script.targets[mi][5] == 1
         assert script.targets[mi][10:15] == bytes([0, 2, 3, 254, 255])
         assert script.targets[mi][:5] == before[mi][:5]
-        assert script.targets[mi][6:10] == before[mi][6:10]
+        assert script.targets[mi][6:10] == bytes(4)
+        assert script.targets[mi][15:] == before[mi][15:]
         if name == "angles":
             assert hand.get_snapshot().angles.raw == (0, 1, 2, 3, 254, 255)
 
@@ -134,13 +154,13 @@ def test_l6_pid_is_u16_and_torque_zero_has_no_legacy_mode_write():
     with closing(hand.open()):
         for name, mi in (("position_kp", 0x21), ("position_kd", 0x23)):
             getattr(hand, f"set_{name}")([0, 1, 2, 3, 4, 255]).wait(1)
-            assert script.command_messages[-2].data[1:3] == bytes([10, 2])
-            assert script.command_messages[-1].data[1:3] == bytes([20, 10])
+            assert script.command_messages[-1].data[1:3] == bytes([10, 20])
+            assert script.command_messages[-1].data[5:13] == bytes(8)
             assert getattr(hand, f"get_{name}")(timeout=1).raw == (0, 1, 2, 3, 4, 255)
             with pytest.raises(ValidationError):
                 getattr(hand, f"set_{name}")([256] * 6)
         hand.set_torques([0] * 6).wait(1)
-        assert all(m.data[0] & 0x7F == 6 for m in script.command_messages[-2:])
+        assert script.command_messages[-1].data[0] & 0x7F == 6
 
 
 @pytest.mark.parametrize(
@@ -169,24 +189,26 @@ def test_hop_fault_bits_and_incomplete_sample_does_not_replace_cache():
     script.actual[12] = bytes([0xCF] * 36)
     with closing(hand.open()):
         sample = hand.get_faults(timeout=1)
-        assert all(isinstance(s, JointFaultStatus) for s in sample.statuses)
-        assert sample.statuses[0].over_current
+        assert all(
+            isinstance(s, JointFaultStatus) for s in native_sample(sample).statuses
+        )
+        assert native_sample(sample).statuses[0].over_current
         before = hand.get_snapshot().angles
-        script.drop_range = (1, 10)
+        script.drop_range = (1, 5)
         with pytest.raises(TimeoutError):
             hand.get_angles(timeout=0.3)
         assert hand.get_snapshot().angles.raw == before.raw
         assert hand.get_snapshot().angles.meta.sequence == before.meta.sequence
 
 
-def test_second_write_range_failure_is_not_acknowledged():
+def test_fd_write_rejection_is_not_acknowledged():
     script, _, hand = make_hand()
     with closing(hand.open()):
-        script.reject_range = (1, 10)
+        script.reject_range = (1, 5)
         handle = hand.set_angles([42] * 6)
         assert handle.wait(1) is CommandStage.FAILED
         assert handle.error is not None
-        assert script.targets[1][5] == 42
+        assert script.targets[1][5] != 42
         assert script.targets[1][10] != 42
         assert hand.get_snapshot().angles.raw == POSITIONS
 
@@ -202,6 +224,136 @@ def test_shared_sensor_descriptor_values(model, variant, fields):
         sample = hand.get_force(*(f.lower() for f in fields), timeout=2)
         assert len(sample.sensors) == 5
         assert tuple(f.semantic for f in sample.sensors[0].fields) == fields
+
+
+@pytest.mark.parametrize("model", ["L6", "O6", "O30"])
+def test_descriptor_fields_are_independent_of_model_and_sensor_type(model):
+    class MixedDescriptors(HOPSixScript):
+        def _sensor_finger(self, selected_sensor):
+            if selected_sensor == 4:
+                return _no_sensor_finger(selected_sensor)
+            descriptor, data = {
+                1: (
+                    "xyz_I32_1;xS_I32_1;yS_I32_1;zS_I32_1;T_I8_1",
+                    struct.pack("<6ib", -1, 2, -3, -4, 5, -6, -7),
+                ),
+                2: (
+                    "Fn_U8_2;FnS_U16_1;Ft_U8_2;FtS_U16_1",
+                    struct.pack("<2BH2BH", 10, 11, 500, 12, 13, 600),
+                ),
+                3: (
+                    "Fd_U16_2;FdS_U16_1;Px_U8_2",
+                    struct.pack("<3H2B", 90, 91, 92, 1, 2),
+                ),
+                5: ("Fn_U8_1", b"\x63"),
+            }[selected_sensor]
+            return SensorFinger("DESCRIPTOR_SENSOR", "N", 255, 1, 2, descriptor, data)
+
+    script = MixedDescriptors(model)
+    hand = HandDevice(
+        model=model,
+        side="right",
+        protocol="hop",
+        transport=ScriptedO30Transport(script),
+    )
+    with closing(hand.open()):
+        assert all(
+            field.supported is None for field in hand._get_profile().force_fields
+        )
+        sample = hand.get_force(timeout=2)
+        names = (
+            "fn",
+            "fns",
+            "ft",
+            "fts",
+            "fd",
+            "fds",
+            "px",
+            "xyz",
+            "xs",
+            "ys",
+            "zs",
+            "t",
+        )
+        assert tuple(field.name for field in sample.fields) == names
+        fields = hand._get_profile().force_fields
+        assert tuple(field.name for field in fields if field.supported) == names
+        assert tuple(field.name for field in fields if not field.supported) == (
+            "x",
+            "y",
+            "z",
+        )
+        assert sample.xyz.raw == (((-1, 2, -3),), None, None, None, None)
+        assert sample.t.raw == ((-7,), None, None, None, None)
+        assert sample.fn.raw == (None, (10, 11), None, None, (99,))
+        assert sample.fns.raw == (None, (500,), None, None, None)
+        assert sample.fd.raw == (None, None, (90, 91), None, None)
+        assert sample.px.raw == (None, None, (1, 2), None, None)
+        assert hand._get_profile().force_field("fn").sensor_names == (
+            "index",
+            "pinky",
+        )
+        assert all(field.raw[3] is None for field in sample.fields)
+        assert all(field.meta is sample.fields[0].meta for field in sample.fields)
+        selected = hand.get_force("xyz", "t", timeout=2)
+        assert tuple(field.name for field in selected.fields) == ("xyz", "t")
+        assert selected.meta.sequence > sample.meta.sequence
+
+
+@pytest.mark.parametrize("model", ["L6", "O6"])
+def test_truncated_fd_angle_reply_does_not_publish_or_acknowledge(model):
+    capabilities = get_declared_capabilities(model, side="right", protocol="hop")
+    transaction = vector_transaction(
+        1,
+        False,
+        HOPAddressing(1, 0x401),
+        capabilities,
+        semantic=TelemetrySemantic.ANGLES,
+        values=(1, 2, 3, 4, 5, 6),
+    )
+    progress = transaction.consume(
+        CANFDMessage(
+            arbitration_id=0x401,
+            data=bytes([1, 5, 5, 2, 0, 0, 0, 0]),
+            is_extended_id=False,
+            frame_type=4,
+        )
+    )
+    assert progress.matched and not progress.complete
+    assert progress.result is None and not progress.acknowledged
+    progress = transaction.consume(
+        CANFDMessage(
+            arbitration_id=0x401,
+            data=bytes([1, 10, 5, 1, 3, 4, 5, 6]),
+            is_extended_id=False,
+            frame_type=4,
+        )
+    )
+    assert progress.complete and progress.acknowledged
+    assert isinstance(progress.result, SamplePayload)
+    assert progress.result.raw == (1, 2, 3, 4, 5, 6)
+
+
+@pytest.mark.parametrize("model", ["L6", "O6"])
+def test_shared_classic_angle_builder_retains_two_ranges(model):
+    capabilities = get_declared_capabilities(model, side="right", protocol="hop")
+    transaction = vector_transaction(
+        1,
+        False,
+        HOPAddressing(1, 0x401, can_fd=False),
+        capabilities,
+        semantic=TelemetrySemantic.ANGLES,
+        values=(1, 2, 3, 4, 5, 6),
+    )
+    message = transaction.request_messages[0]
+    assert isinstance(message, can.Message)
+    assert bytes(message.data) == bytes([1, 5, 1, 2])
+    second = transaction.build_next_transaction()
+    assert second is not None
+    message = second.request_messages[0]
+    assert isinstance(message, can.Message)
+    assert bytes(message.data) == bytes([1, 10, 5, 1, 3, 4, 5, 6])
+    assert second.build_next_transaction() is None
 
 
 @pytest.mark.parametrize(
@@ -223,7 +375,7 @@ def test_configuration_rejected_while_polling_and_can_continue(name, args, kwarg
         assert hand.get_angles(timeout=1).raw == POSITIONS
         hand.stop_polling()
         getattr(hand, name)(*args, **kwargs)
-        assert not hand.get_snapshot().angles.meta.valid
+        assert hand.get_snapshot().angles is None
 
 
 @pytest.mark.parametrize(
@@ -260,7 +412,7 @@ def test_configuration_single_dispatch_no_ack_and_closed(
             == bytes([0x35 if model == "O6" and si == 7 else 0xB5, si, len(payload)])
             + payload
         )
-        assert not hand.get_snapshot().angles.meta.valid
+        assert hand.get_snapshot().angles is None
     finally:
         hand.close()
 
@@ -290,8 +442,9 @@ def test_new_config_reconnect_and_save(model):
         )
 
 
-def test_o6_mode_write_uses_control_register_and_requires_brs_off():
-    script, _, hand = make_hand("O6")
+@pytest.mark.parametrize("model", ["L6", "O6"])
+def test_mode_write_uses_control_register_and_requires_brs_off(model):
+    script, _, hand = make_hand(model)
     with closing(hand.open()):
         script.configuration[7] = 1
         with pytest.raises(ValidationError, match="disable BRS"):
@@ -311,7 +464,7 @@ def test_invalid_id_has_no_side_effects(value):
         with pytest.raises(ValidationError):
             hand.set_can_id(value)
         assert len(script.sent_messages) == count
-        assert hand.get_angles(timeout=1).meta.valid
+        assert hand.get_angles(timeout=1) is not None
 
 
 @pytest.mark.parametrize(
@@ -327,10 +480,14 @@ def test_configuration_bitrate_enums_roundtrip(nominal_code, data_code, nominal,
     script = HOPSixScript()
     script.configuration[8:10] = bytes([nominal_code, data_code])
     tx = configuration_transaction(HOPAddressing(1, 0x401))
+    result = None
     while tx is not None:
-        progress = tx.consume(script.respond(tx.request_messages[0])[0])
+        message = tx.request_messages[0]
+        assert isinstance(message, CANFDMessage)
+        progress = tx.consume(script.respond(message)[0])
         result = progress.result
         tx = tx.build_next_transaction()
+    assert isinstance(result, CANConfiguration)
     assert result.nominal_bitrate == nominal
     assert result.data_bitrate == data
 
@@ -507,16 +664,15 @@ def test_configuration_switch_rejects_reads_before_old_waiters_are_notified(
         assert set(errors) == {"inflight", "queued"}
         assert all(isinstance(error, DeviceNotReadyError) for error in errors.values())
         messages = script.sent_messages[count:]
-        assert [(m.data[0] & 0x7F, m.data[1]) for m in messages[:2]] == [
+        assert [(m.data[0] & 0x7F, m.data[1]) for m in messages[:1]] == [
             (1, 5),
-            (1, 10),
         ]
-        assert len(messages) == 3
+        assert len(messages) == 2
         assert len(script.command_messages) == 1
         assert messages[-1].data[0] == (
             0x35 if model == "O6" and name == "set_can_brs" else 0xB5
         )
-        assert not hand.get_snapshot().angles.meta.valid
+        assert hand.get_snapshot().angles is None
     finally:
         finish_notifications.set()
         finish_inflight.set()
@@ -549,7 +705,7 @@ def test_configuration_preparation_failure_closes_the_session(monkeypatch):
             hand.set_can_brs(True)
         assert raised.value is failure
         assert not script.command_messages
-        assert not hand.get_snapshot().angles.meta.valid
+        assert hand.get_snapshot().angles is None
         with pytest.raises(ClosedError):
             hand.get_angles(timeout=0.1)
     finally:

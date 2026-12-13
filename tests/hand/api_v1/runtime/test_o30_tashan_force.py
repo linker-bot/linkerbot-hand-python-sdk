@@ -8,8 +8,10 @@ import pytest
 from linkerbot_hand import (
     HandDevice,
     NormalForceResultantSample,
+    TelemetrySemantic,
     UnsupportedOperationError,
 )
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 
@@ -27,7 +29,7 @@ class PaddedTashanScript(O30DeviceScript):
 def test_tashan_selectors_return_all_captured_fields_in_one_five_finger_read(fields):
     script = PaddedTashanScript(sensor_variant="TASHAN_GATHER")
     hand = HandDevice(model="O30", side="right", transport=ScriptedO30Transport(script))
-    assert hand.get_capabilities().force_field("fns").supported is None
+    assert hand._get_profile().force_field("fns").supported is None
     with closing(hand.open()):
         first = hand.get_force(*fields, timeout=1)
         expected = {
@@ -48,26 +50,33 @@ def test_tashan_selectors_return_all_captured_fields_in_one_five_finger_read(fie
             "fd": (0, 281, 301, 357, 86),
             "px": (0, 1265862, 1403507, 1448689, 1199708),
         }
-        assert tuple(field.name for field in first.fields) == tuple(expected)
+        assert {field.name for field in first.fields} == set(fields or expected)
+        first = native_sample(first)
         assert first.raw == first.tactile == ()
         for name, values in expected.items():
             field = first.field(name)
             assert field.raw == tuple((value,) for value in values)
             assert field.meta is first.meta
-            assert field.units == (("N",) * 5 if name in {"fn", "ft"} else (None,) * 5)
-            capability = hand.get_capabilities().force_field(name)
+            assert native_sample(field).units == (
+                ("N",) * 5 if name in {"fn", "ft"} else (None,) * 5
+            )
+            capability = hand._get_profile().force_field(name)
             assert capability.supported is True
-            assert capability.shared_fields == tuple(expected)
-            assert capability.sensor_names == (
+            assert capability.query_channel is TelemetrySemantic.FORCE
+            assert native_sample(capability).sensor_names == (
                 "thumb",
                 "index",
                 "middle",
                 "ring",
                 "pinky",
             )
-        assert first.fn.encodings == first.ft.encodings == ("F32",) * 5
-        assert first.fd.encodings == ("U16",) * 5
-        assert first.px.encodings == ("U32",) * 5
+        assert (
+            native_sample(first.fn).encodings
+            == native_sample(first.ft).encodings
+            == ("F32",) * 5
+        )
+        assert native_sample(first.fd).encodings == ("U16",) * 5
+        assert native_sample(first.px).encodings == ("U32",) * 5
         for sensor in first.sensors:
             metadata = sensor.metadata
             assert metadata.sensor_type == "TASHAN_GATHER"
@@ -80,8 +89,8 @@ def test_tashan_selectors_return_all_captured_fields_in_one_five_finger_read(fie
             assert tuple(field.byte_offset for field in sensor.fields) == (0, 4, 8, 10)
         assert first.sensors[0].raw_data == bytes(14)
         assert first.fn.raw[0] == (0.0,)
-        assert first.fn.valid_values[0] == (True,)
-        assert first.status("fn") == "available"
+        assert first.fn.valid_values is None
+        assert native_sample(first).status("fn") == "available"
 
         sent = len(script.sent_messages)
         second = hand.get_force(*fields, timeout=1)
@@ -91,16 +100,17 @@ def test_tashan_selectors_return_all_captured_fields_in_one_five_finger_read(fie
             for sensor_id in range(1, 6)
             for request in (bytes((0x31, 0x6E, 1, sensor_id)), b"\x32\x00\x0e")
         ]
-        assert tuple(field.name for field in second.fields) == tuple(expected)
+        assert {field.name for field in second.fields} == set(fields or expected)
         assert [sensor.raw_data for sensor in second.sensors] == [
             sensor.raw_data for sensor in first.sensors
         ]
 
         sent = len(script.sent_messages)
         for name, values in expected.items():
-            assert second.field(name).raw == tuple((value,) for value in values)
+            if second.field(name) is not None:
+                assert second.field(name).raw == tuple((value,) for value in values)
             assert hand.get_snapshot().force.field(name) is not None
-            assert hand.get_capabilities().force_field(name).supported
+            assert hand._get_profile().force_field(name).supported
         assert len(script.sent_messages) == sent
 
 
@@ -112,14 +122,14 @@ def test_tashan_missing_resultants_remain_unsupported_without_erasing_fn():
         sent = len(script.sent_messages)
         for name in ("fns", "fts", "fds"):
             assert force.field(name) is None
-            assert force.status(name) == "unsupported"
-            assert hand.get_capabilities().force_field(name).supported is False
+            assert native_sample(force).status(name) == "unsupported"
+            assert hand._get_profile().force_field(name).supported is False
             with pytest.raises(UnsupportedOperationError, match=name):
                 hand.get_force(name, timeout=1)
         with pytest.raises(UnsupportedOperationError, match="FnS"):
             NormalForceResultantSample.from_force_sample(force)
         assert len(script.sent_messages) == sent
-        assert force.fn.meta.valid
+        assert force.fn is not None
         assert force.fn.raw[1] == (6.18657112121582,)
 
 
@@ -151,10 +161,10 @@ def test_tashan_observed_direction_special_value_is_preserved_without_conversion
     hand = HandDevice(model="O30", side="right", transport=ScriptedO30Transport(script))
     with closing(hand.open()):
         sample = hand.get_force(timeout=1)
-        assert sample.meta.valid and sample.sensors[1].metadata.available
+        assert (sample is not None) and sample.sensors[1].metadata.available
         assert sample.fn.raw[1] == sample.ft.raw[1] == (0.0,)
         assert sample.fd.raw[1] == (65535,)
-        assert sample.fd.units[1] is None
+        assert native_sample(sample.fd).units[1] is None
         assert sample.sensors[1].raw_data == bytes.fromhex(
             "0000000000000000ffff00000000"
         )

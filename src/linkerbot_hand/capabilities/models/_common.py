@@ -23,6 +23,7 @@ from ..types import (
 )
 
 U8_RANGE = NumericRange(0, 255, integer_only=True, step=1)
+SIX_AXIS_JOINT_NAMES = ("thumb_flex", "thumb_abd", "index", "middle", "ring", "pinky")
 
 
 def identity(
@@ -69,6 +70,24 @@ def joint(
             confidence=confidence,
         ),
         coupled_with=coupled_with,
+    )
+
+
+def six_axis_joints() -> tuple[JointCapability, ...]:
+    """Declare the shared public L6/O6 order and linear percent mappings."""
+
+    return tuple(
+        joint(
+            index,
+            name,
+            JointMotionType.ABDUCTION if index == 1 else JointMotionType.FLEXION,
+            U8_RANGE,
+            raw_at_zero=0,
+            raw_at_hundred=255,
+            zero_label="toward_thumb_web" if index == 1 else "flexed",
+            hundred_label="away_from_thumb_web" if index == 1 else "extended",
+        )
+        for index, name in enumerate(SIX_AXIS_JOINT_NAMES)
     )
 
 
@@ -210,12 +229,14 @@ def transport(kind: TransportKind) -> TransportCapability:
 
 
 __all__ = [
+    "SIX_AXIS_JOINT_NAMES",
     "U8_RANGE",
     "angle_command",
     "angle_telemetry",
     "command",
     "identity",
     "joint",
+    "six_axis_joints",
     "telemetry",
     "transport",
 ]

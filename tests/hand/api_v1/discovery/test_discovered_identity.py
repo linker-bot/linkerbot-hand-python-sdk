@@ -96,7 +96,7 @@ def test_replacement_is_rejected_on_every_first_open_attempt(model, batch):
     assert before + [0] == [
         transport.get_health().tx_frames for _, transport in source.created
     ]
-    assert not hand.get_capabilities().identity.verified
+    assert not hand._get_profile().identity.verified
     if model in {"L6", "O6", "L20Lite", "L20"}:
         field = "product_code"
         parts = script.product_code.split("-")
@@ -126,10 +126,10 @@ def test_replacement_is_rejected_on_every_first_open_attempt(model, batch):
                 error
             )
             _assert_closed(hand, source)
-            assert not hand.get_capabilities().identity.verified
+            assert not hand._get_profile().identity.verified
             assert hand.get_snapshot().device_info is None
             with pytest.raises(ClosedError):
-                hand.set_angles((0,) * len(hand.get_capabilities().joints))
+                hand.set_angles((0,) * len(hand._get_profile().joints))
         setattr(script, field, original)
         hand.open()
         assert hand.get_health().connected
@@ -156,7 +156,7 @@ def test_l30_side_swap_fails_before_baseline_and_new_scan_can_select_right(
         with pytest.raises(IdentityMismatchError, match="expected.*-L-.*got.*-R-"):
             hand.open()
         assert list(report.named_candidates()) == ["l30l"]
-        assert hand.get_capabilities().side is HandSide.NOT_APPLICABLE
+        assert hand._get_profile().side is HandSide.NOT_APPLICABLE
         assert not script.command_messages
         assert all(
             parent == l30_codec.PARENT_CONFIG for parent, _ in script.read_counts
@@ -253,3 +253,34 @@ def test_manually_supplied_candidate_without_fingerprint_keeps_existing_behavior
     finally:
         hand.close()
     _assert_closed(hand, source)
+
+
+@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "L30", "O20", "O30"])
+def test_discovered_identity_uses_the_same_public_contract_as_active_reads(model):
+    from linkerbot_hand import DeviceInfo, SampleTimestamp, VersionField
+
+    _, _, report = _discover(model)
+    candidate = report.require_one()
+    found = candidate.device_info
+    assert isinstance(found, DeviceInfo)
+    assert isinstance(found.meta.collected_at, SampleTimestamp)
+    assert found.meta.sequence == 1
+    assert set(found.to_dict()["meta"]) == {"sequence", "collected_at"}
+    assert "raw_identity" not in found.to_dict()
+    assert found.raw_identity == found._source.raw_identity
+    for name in ("pcb_version", "firmware_version", "mechanical_version"):
+        version = getattr(found, name)
+        assert version == getattr(candidate.identity, name)
+        if version is not None:
+            assert isinstance(version, VersionField)
+            assert version.to_dict() == {"text": version.text}
+    hand = candidate.create_hand_device()
+    try:
+        hand.open()
+        active = hand.get_device_info(timeout=1)
+        assert type(active) is type(found)
+        assert active.to_dict().keys() == found.to_dict().keys()
+        assert active.model == found.model and active.side == found.side
+        assert active.serial_number == found.serial_number
+    finally:
+        hand.close()
