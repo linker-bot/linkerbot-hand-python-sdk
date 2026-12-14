@@ -55,14 +55,16 @@ class RuntimeMetrics:
             verified=False,
         )
 
-    def ready(self, *, generation: int, recovered: bool) -> None:
+    def ready(
+        self, *, generation: int, recovered: bool, identity_verified: bool = True
+    ) -> None:
         """Publish a verified generation and reset consecutive errors."""
 
         with self._lock:
             self._lifecycle_state = LifecycleState.OPEN
             self._connection_state = ConnectionState.CONNECTED
             self._connected = True
-            self._identity_verified = True
+            self._identity_verified = identity_verified
             self._generation = generation
             if recovered:
                 self._reconnect_count += 1

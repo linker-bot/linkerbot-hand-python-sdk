@@ -20,7 +20,12 @@ from .errors import (
     IncompleteIdentityError,
     NoHandFoundError,
 )
-from .options import MiniCANFDDiscoveryConfig, PythonCANDiscoveryConfig, protocol_order
+from .options import (
+    MiniCANFDDiscoveryConfig,
+    PythonCANDiscoveryConfig,
+    RS485DiscoveryConfig,
+    protocol_order,
+)
 
 if TYPE_CHECKING:
     from ..api.device import HandDevice
@@ -54,6 +59,7 @@ class DiscoveryConfig:
 
     hop_request_ids: tuple[int, ...] | None = None
     hop_brs: bool = False
+    rs485: RS485DiscoveryConfig = field(default_factory=RS485DiscoveryConfig)
 
     def __post_init__(self) -> None:
         if self.backends is not None and (
@@ -61,7 +67,7 @@ class DiscoveryConfig:
             or not self.backends
             or any(
                 not isinstance(value, str)
-                or value not in {"socketcan", "pcan", "slcan", "minicanfd"}
+                or value not in {"socketcan", "pcan", "slcan", "minicanfd", "rs485"}
                 for value in self.backends
             )
             or len(set(self.backends)) != len(self.backends)
@@ -74,6 +80,8 @@ class DiscoveryConfig:
                 raise ValidationError(f"{name} must be PythonCANDiscoveryConfig")
         if not isinstance(self.minicanfd, MiniCANFDDiscoveryConfig):
             raise ValidationError("minicanfd must be MiniCANFDDiscoveryConfig")
+        if not isinstance(self.rs485, RS485DiscoveryConfig):
+            raise ValidationError("rs485 must be RS485DiscoveryConfig")
         if self.channels is not None:
             if (
                 not isinstance(self.channels, tuple)
@@ -166,13 +174,20 @@ class DiscoveryChannel:
             value = getattr(self, name)
             if not isinstance(value, str) or not value:
                 raise ValidationError(f"{name} must be a non-empty str")
-        if self.kind not in {TransportKind.CAN, TransportKind.CAN_FD}:
-            raise ValidationError("discovery channel kind must be CAN or CAN FD")
+        if self.kind not in {
+            TransportKind.CAN,
+            TransportKind.CAN_FD,
+            TransportKind.RS485,
+        }:
+            raise ValidationError("discovery channel kind must be CAN, CAN FD or RS485")
         for name in ("nominal_bitrate", "data_bitrate"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value <= 0):
                 raise ValidationError(f"{name} must be a positive int or None")
-        if self.kind is TransportKind.CAN and self.data_bitrate is not None:
+        if (
+            self.kind in {TransportKind.CAN, TransportKind.RS485}
+            and self.data_bitrate is not None
+        ):
             raise ValidationError("classic CAN channels cannot have a data bitrate")
         if type(self.supports_classic) is not bool or (
             self.supports_fd is not None and type(self.supports_fd) is not bool
@@ -181,11 +196,19 @@ class DiscoveryChannel:
         order = self.probe_protocols
         if order is None:
             order = (
-                (TransportKind.CAN, TransportKind.CAN_FD)
-                if self.kind is TransportKind.CAN_FD
-                else (TransportKind.CAN,)
+                (TransportKind.RS485,)
+                if self.kind is TransportKind.RS485
+                else (
+                    (TransportKind.CAN, TransportKind.CAN_FD)
+                    if self.kind is TransportKind.CAN_FD
+                    else (TransportKind.CAN,)
+                )
             )
         protocol_order(order)
+        if (self.kind is TransportKind.RS485) != (TransportKind.RS485 in order):
+            raise ValidationError("RS485 channels must use RS485 probing exclusively")
+        if TransportKind.RS485 in order and len(order) != 1:
+            raise ValidationError("RS485 channels cannot mix CAN wire protocols")
         if TransportKind.CAN in order and not self.supports_classic:
             raise ValidationError("classic probing requires classic support")
         if TransportKind.CAN_FD in order and (
@@ -247,13 +270,20 @@ class TransportSpec:
             value = getattr(self, name)
             if not isinstance(value, str) or not value:
                 raise ValidationError(f"{name} must be a non-empty str")
-        if self.kind not in {TransportKind.CAN, TransportKind.CAN_FD}:
-            raise ValidationError("transport spec kind must be CAN or CAN FD")
+        if self.kind not in {
+            TransportKind.CAN,
+            TransportKind.CAN_FD,
+            TransportKind.RS485,
+        }:
+            raise ValidationError("transport spec kind must be CAN, CAN FD or RS485")
         for name in ("nominal_bitrate", "data_bitrate"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value <= 0):
                 raise ValidationError(f"{name} must be a positive int or None")
-        if self.kind is TransportKind.CAN and self.data_bitrate is not None:
+        if (
+            self.kind in {TransportKind.CAN, TransportKind.RS485}
+            and self.data_bitrate is not None
+        ):
             raise ValidationError(
                 "classic CAN transport specs cannot have a data bitrate"
             )
@@ -289,6 +319,20 @@ class DiscoveryAddress:
     def __post_init__(self) -> None:
         if not isinstance(self.scheme, str) or not self.scheme:
             raise ValidationError("address scheme must be a non-empty str")
+        if self.scheme == "modbus_rtu":
+            if (
+                type(self.request_id) is not int
+                or not 1 <= self.request_id <= 247
+                or self.response_id != self.request_id
+                or type(self.response_id) is not int
+                or self.node_id != self.request_id
+                or type(self.node_id) is not int
+                or self.is_extended_id is not False
+            ):
+                raise ValidationError(
+                    "Modbus discovery address must identify one unicast slave 1..247"
+                )
+            return
         maximum = 0x1FFFFFFF if self.is_extended_id else 0x7FF
         for name in ("request_id", "response_id"):
             value = getattr(self, name)
@@ -383,10 +427,22 @@ class DiscoveryCandidate:
             raise ValidationError("hop_brs must be bool")
         if not isinstance(self.channel, DiscoveryChannel):
             raise ValidationError("channel must be DiscoveryChannel")
-        if self.wire_protocol not in {TransportKind.CAN, TransportKind.CAN_FD}:
-            raise ValidationError("wire_protocol must be CAN or CAN FD")
+        if self.wire_protocol not in {
+            TransportKind.CAN,
+            TransportKind.CAN_FD,
+            TransportKind.RS485,
+        }:
+            raise ValidationError("wire_protocol must be CAN, CAN FD or RS485")
+        if (self.wire_protocol is TransportKind.RS485) != (
+            self.channel.kind is TransportKind.RS485
+        ):
+            raise ValidationError("RS485 candidates require an RS485 channel")
         if not isinstance(self.address, DiscoveryAddress):
             raise ValidationError("address must be DiscoveryAddress")
+        if (self.wire_protocol is TransportKind.RS485) != (
+            self.address.scheme == "modbus_rtu"
+        ):
+            raise ValidationError("RS485 candidates require a Modbus address")
         if not isinstance(self.status, DiscoveryStatus):
             raise ValidationError("status must be DiscoveryStatus")
         if not isinstance(self.identity, DiscoveryIdentity):
@@ -489,6 +545,21 @@ class DiscoveryCandidate:
             identity_context=f"{self.channel.provider}:{self.channel.name} "
             f"({self.address})",
         )
+        if self.wire_protocol is TransportKind.RS485:
+            slave = self.address.request_id
+            if config is not None and config.modbus_slave_id not in (1, slave):
+                raise ValidationError(
+                    "modbus_slave_id disagrees with discovered endpoint"
+                )
+            return HandDevice(
+                model=model,
+                side=resolved_side.value,
+                protocol=ProtocolKind.MODBUS_RTU,
+                clock=clock,
+                transport=self.transport.create_transport(),
+                config=replace(config or DeviceConfig(), modbus_slave_id=slave),
+                runtime_factory=runtime_factory,
+            )
         if model == "O30" or self.address.scheme in {
             "o30_hop_endpoint",
             "hop_endpoint",
@@ -593,8 +664,9 @@ class DiscoveryFailure:
         if self.wire_protocol is not None and self.wire_protocol not in {
             TransportKind.CAN,
             TransportKind.CAN_FD,
+            TransportKind.RS485,
         }:
-            raise ValidationError("wire_protocol must be CAN, CAN FD, or None")
+            raise ValidationError("wire_protocol must be CAN, CAN FD, RS485, or None")
 
 
 @dataclass(frozen=True, slots=True)

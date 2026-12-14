@@ -8,6 +8,7 @@ from dataclasses import replace
 from ..api.enums import HandSide, ProtocolKind, TransportKind
 from ..api.errors import ValidationError
 from .models import (
+    a30_capabilities,
     l6_capabilities,
     l20_capabilities,
     l20lite_capabilities,
@@ -18,7 +19,7 @@ from .models import (
 )
 from .types import DeviceCapabilities, TelemetrySemantic
 
-SUPPORTED_MODELS = ("L6", "O6", "L20Lite", "L20", "O20", "L30", "O30")
+SUPPORTED_MODELS = ("L6", "O6", "L20Lite", "L20", "O20", "L30", "O30", "A30")
 
 # Public model spellings only. Historical product-code prefixes are handled by
 # each protocol's identity parser, not accepted as configuration aliases.
@@ -31,6 +32,7 @@ _ALIASES = {
     "o20": "O20",
     "l30": "L30",
     "o30": "O30",
+    "a30": "A30",
 }
 
 _PROFILE_FACTORIES: dict[str, Callable[[HandSide], DeviceCapabilities]] = {
@@ -41,6 +43,7 @@ _PROFILE_FACTORIES: dict[str, Callable[[HandSide], DeviceCapabilities]] = {
     "O20": o20_capabilities,
     "L30": l30_capabilities,
     "O30": o30_capabilities,
+    "A30": a30_capabilities,
 }
 
 
@@ -57,8 +60,8 @@ def get_declared_capabilities(
         model: Case-insensitive public model name, or ``l20-lite`` for L20Lite.
             Historical product-code prefixes are not configuration aliases.
         side: ``left`` or ``right`` for sided models. L30 requires omission.
-        protocol: ``legacy`` or ``hop``. L6/O6 default to legacy; O30 to HOP.
-        transport_kind: Optional wire mode; HOP L6/O6/O30 support ``can`` and ``can_fd``.
+        protocol: ``legacy`` or ``hop``. L6/O6 default to legacy; O30/A30 to HOP.
+        transport_kind: Optional wire mode; HOP L6/O6/O30/A30 support ``can`` and ``can_fd``.
 
     Returns:
         An immutable, unverified declared profile.
@@ -87,16 +90,31 @@ def get_declared_capabilities(
         selected = (
             ProtocolKind(protocol)
             if protocol is not None
-            else (ProtocolKind.HOP if canonical == "O30" else ProtocolKind.LEGACY)
+            else (
+                ProtocolKind.HOP if canonical in {"O30", "A30"} else ProtocolKind.LEGACY
+            )
         )
     except (ValueError, TypeError) as error:
-        raise ValidationError("protocol must be legacy or hop") from error
+        raise ValidationError("protocol must be legacy, hop or modbus_rtu") from error
+    if selected is ProtocolKind.MODBUS_RTU:
+        # New models add their own register/capability profile here; the serial
+        # bus and register transaction helpers remain model-independent.
+        from .models.l6_modbus import declared_capabilities as l6_modbus
+        from .models.l20_modbus import declared_capabilities as l20_modbus
+        from .models.o6_modbus import declared_capabilities as o6_modbus
+
+        modbus_profiles = {"L6": l6_modbus, "O6": o6_modbus, "L20": l20_modbus}
+        if canonical not in modbus_profiles:
+            raise ValidationError(f"{canonical} does not yet support modbus_rtu")
+        return _with_transport(
+            modbus_profiles[canonical](resolved_side), transport_kind
+        )
     if selected is ProtocolKind.HOP and canonical in {"L6", "O6"}:
         from .models.hop_six import declared_capabilities
 
         capabilities = declared_capabilities(canonical, resolved_side)
         return _with_transport(capabilities, transport_kind)
-    expected = ProtocolKind.HOP if canonical == "O30" else ProtocolKind.LEGACY
+    expected = ProtocolKind.HOP if canonical in {"O30", "A30"} else ProtocolKind.LEGACY
     if selected is not expected:
         raise ValidationError(f"{canonical} does not support {selected.value}")
     capabilities = _PROFILE_FACTORIES[canonical](resolved_side)
@@ -111,9 +129,9 @@ def _with_transport(
     try:
         kind = TransportKind(transport_kind)
     except (ValueError, TypeError) as error:
-        raise ValidationError("transport_kind must be can or can_fd") from error
+        raise ValidationError("transport_kind must be can, can_fd or rs485") from error
     if (
-        capabilities.model in {"L6", "O6", "O30"}
+        capabilities.model in {"L6", "O6", "O30", "A30"}
         and capabilities.protocol is ProtocolKind.HOP
         and kind is TransportKind.CAN
     ):
@@ -137,7 +155,11 @@ def _with_transport(
                 kind=kind,
                 data_bitrate=None,
                 addressing_note=(
-                    "HOP configurable standard request ID; response=request|0x400. "
+                    "HOP explicit standard request ID required; "
+                    "response=request|0x400. Classic CAN; "
+                    "at most five payload bytes per frame; BRS unavailable."
+                    if capabilities.model == "A30"
+                    else "HOP configurable standard request ID; response=request|0x400. "
                     "L6/O6 default to request ID 1 for both sides. "
                     "O30 defaults to right 1, left 2. Classic CAN, default 1 Mbit/s; "
                     "at most five payload bytes per frame; BRS unavailable."

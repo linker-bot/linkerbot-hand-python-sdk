@@ -107,6 +107,19 @@ class _DeviceCore:
         self._transport = transport
         self._config = DeviceConfig() if config is None else config
         capabilities = get_declared_capabilities(model, side=side, protocol=protocol)
+        if capabilities.protocol is not ProtocolKind.MODBUS_RTU and (
+            self._config.modbus_slave_id != 1
+            or self._config.modbus_matrix_size is not None
+        ):
+            raise ValidationError("Modbus configuration requires protocol='modbus_rtu'")
+        if (
+            capabilities.protocol is ProtocolKind.MODBUS_RTU
+            and capabilities.model in {"L6", "O6"}
+            and self._config.modbus_matrix_size is not None
+        ):
+            raise ValidationError(
+                f"{capabilities.model} Modbus does not support configuring matrix size"
+            )
         if self._config.hop_transport is TransportKind.CAN:
             from linkerbot_transport.canfd import CANFDTransport
 
@@ -115,11 +128,11 @@ class _DeviceCore:
 
                 self._transport = ClassicMiniCAN(transport)
             if (
-                capabilities.model not in {"L6", "O6", "O30"}
+                capabilities.model not in {"L6", "O6", "O30", "A30"}
                 or capabilities.protocol is not ProtocolKind.HOP
             ):
                 raise ValidationError(
-                    "classic HOP CAN requires L6, O6 or O30 with protocol='hop'"
+                    "classic HOP CAN requires L6, O6, O30 or A30 with protocol='hop'"
                 )
             capabilities = get_declared_capabilities(
                 model, side=side, protocol=protocol, transport_kind=TransportKind.CAN

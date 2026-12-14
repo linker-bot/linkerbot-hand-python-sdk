@@ -25,12 +25,15 @@ def protocol_order(value: object) -> tuple[TransportKind, ...]:
         or not value
         or any(
             not isinstance(item, TransportKind)
-            or item not in {TransportKind.CAN, TransportKind.CAN_FD}
+            or item
+            not in {TransportKind.CAN, TransportKind.CAN_FD, TransportKind.RS485}
             for item in value
         )
         or len(set(value)) != len(value)
     ):
-        raise ValidationError("probe_protocols must contain unique CAN/CAN_FD values")
+        raise ValidationError(
+            "probe_protocols must contain unique CAN/CAN_FD/RS485 values"
+        )
     return cast(tuple[TransportKind, ...], value)
 
 
@@ -64,6 +67,8 @@ class PythonCANDiscoveryConfig:
                 raise ValidationError(f"{name} must be a positive integer")
         if self.probe_protocols is not None:
             protocol_order(self.probe_protocols)
+            if TransportKind.RS485 in self.probe_protocols:
+                raise ValidationError("Python CAN backends cannot probe RS485")
         if not isinstance(self.bus_options, Mapping):
             raise ValidationError("bus_options must be a mapping")
         options = dict(self.bus_options)
@@ -152,4 +157,39 @@ class MiniCANFDDiscoveryConfig:
             object.__setattr__(self, "linux_channels", MappingProxyType(layouts))
 
 
-__all__ = ["MiniCANFDDiscoveryConfig", "PythonCANDiscoveryConfig"]
+@dataclass(frozen=True, slots=True)
+class RS485DiscoveryConfig:
+    """Opt-in read-only Modbus discovery at one baudrate and bounded slave IDs.
+
+    ``ports=None`` enumerates serial ports only when the rs485 backend is
+    explicitly selected. IDs default to L20=1, right=39, left=40; no broadcast.
+    """
+
+    ports: tuple[str, ...] | None = None
+    baudrate: int = 115200
+    slave_ids: tuple[int, ...] = (1, 39, 40)
+
+    def __post_init__(self) -> None:
+        if self.ports is not None and (
+            not isinstance(self.ports, tuple)
+            or not self.ports
+            or any(not isinstance(p, str) or not p.strip() for p in self.ports)
+            or len(set(self.ports)) != len(self.ports)
+        ):
+            raise ValidationError("RS485 ports must be unique nonempty names or None")
+        if type(self.baudrate) is not int or self.baudrate <= 0:
+            raise ValidationError("RS485 baudrate must be a positive int")
+        if (
+            not isinstance(self.slave_ids, tuple)
+            or not self.slave_ids
+            or any(type(v) is not int or not 1 <= v <= 247 for v in self.slave_ids)
+            or len(set(self.slave_ids)) != len(self.slave_ids)
+        ):
+            raise ValidationError("RS485 slave_ids must be unique IDs within 1..247")
+
+
+__all__ = [
+    "MiniCANFDDiscoveryConfig",
+    "PythonCANDiscoveryConfig",
+    "RS485DiscoveryConfig",
+]

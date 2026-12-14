@@ -22,7 +22,12 @@ from .errors import (
     IncompleteIdentityError,
     NoHandFoundError,
 )
-from .options import MiniCANFDDiscoveryConfig, PythonCANDiscoveryConfig
+from .options import (
+    MiniCANFDDiscoveryConfig,
+    PythonCANDiscoveryConfig,
+    RS485DiscoveryConfig,
+)
+from .rs485 import RS485DiscoverySource
 from .socketcan import SocketCANDiscoverySource
 from .sources import (
     CompositeDiscoverySource,
@@ -54,6 +59,8 @@ __all__ = [
     "PCANDiscoverySource",
     "PlatformDiscoverySource",
     "PythonCANDiscoveryConfig",
+    "RS485DiscoveryConfig",
+    "RS485DiscoverySource",
     "SLCANDiscoverySource",
     "SocketCANDiscoverySource",
     "TransportSpec",

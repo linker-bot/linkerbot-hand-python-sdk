@@ -12,10 +12,11 @@ class HandSide(str, Enum):
 
 
 class ProtocolKind(str, Enum):
-    """Application protocol, independent of the physical CAN frame family."""
+    """Application protocol, independent of the physical transport family."""
 
     LEGACY = "legacy"
     HOP = "hop"
+    MODBUS_RTU = "modbus_rtu"
 
 
 class DataOrigin(str, Enum):
@@ -63,6 +64,7 @@ class TransportKind(str, Enum):
 
     CAN = "can"
     CAN_FD = "can_fd"
+    RS485 = "rs485"
     FAKE = "fake"
     CUSTOM = "custom"
 

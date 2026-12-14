@@ -271,6 +271,10 @@ def _probe_channel(
             or channel.nominal_bitrate in NOMINAL_BITRATES
         ):
             failed = _probe_classic(source, channel, config, candidates, failures)
+        elif wire is TransportKind.RS485:
+            from ._modbus import probe_modbus
+
+            failed = probe_modbus(source, channel, config, candidates, failures)
         elif wire is TransportKind.CAN_FD:
             failed = _probe_can_fd(source, channel, config, candidates, failures)
         if failed or any(
@@ -962,7 +966,7 @@ def _probe_hop(
     *,
     can_fd: bool = True,
 ) -> None:
-    # Defaults cover both sides; custom configured IDs do not encode a side.
+    # Preserve existing probe IDs; identity, never the request ID, selects side.
     for request_id in (
         config.hop_request_ids
         if config.hop_request_ids is not None
@@ -1086,7 +1090,7 @@ def _probe_hop_endpoint(
             )
         )
         return
-    # The product object selects the profile; addresses never encode L6/O6 side.
+    # The product object selects the profile; addresses never encode hand side.
     model = None
     try:
         assembler = HOPRangeAssembler(
@@ -1112,6 +1116,7 @@ def _probe_hop_endpoint(
             "lho6": "O6",
             "o30": "O30",
             "o30i": "O30",
+            "a30": "A30",
         }.get(prefix)
     except (UnicodeDecodeError, ProtocolError):
         pass  # The identity parser supplies the detailed malformed-product error.
@@ -1130,7 +1135,7 @@ def _probe_hop_endpoint(
             )
         )
         return
-    if not addressing.can_fd and model not in {"L6", "O6", "O30"}:
+    if not addressing.can_fd and model not in {"L6", "O6", "O30", "A30"}:
         return
     if model != "O30":
         address = replace(address, scheme="hop_endpoint")

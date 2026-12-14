@@ -21,7 +21,7 @@ def temperature_source(raw):
     )
 
 
-@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "L30"])
+@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "L30", "A30"])
 def test_known_celsius_units_are_present_in_default_samples(model):
     caps = get_declared_capabilities(model, side=None if model == "L30" else "left")
     source = temperature_source((25,) * len(caps.joints))

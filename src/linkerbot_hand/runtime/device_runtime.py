@@ -561,6 +561,10 @@ def _resolve_backend(
             hop_request_id=config.hop_request_id,
             hop_brs=config.hop_brs,
             o30_tactile_batch_reads=config.o30_tactile_batch_reads,
+            modbus_slave_id=config.modbus_slave_id,
+            modbus_matrix_size=config.modbus_matrix_size,
+            modbus_timeout_s=config.transaction_timeout_s or 0.2,
+            identity_timeout_s=config.identity_timeout_s,
         )
     for name in (
         "identity_transaction",

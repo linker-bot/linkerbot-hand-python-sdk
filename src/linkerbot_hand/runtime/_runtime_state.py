@@ -188,6 +188,34 @@ class RuntimeState:
 
     def observe_force_sample(self, sample: ForceSample) -> DeviceCapabilities:
         """Publish descriptor evidence only for the active generation."""
+        if sample.tactile:
+            with self._lock:
+                if (
+                    sample.meta.connection_generation != self._generation
+                    or not self._ready
+                ):
+                    raise DeviceNotReadyError(
+                        "tactile sample belongs to an inactive generation"
+                    )
+                force = self._capabilities.telemetry_channel(TelemetrySemantic.FORCE)
+                shapes = tuple(
+                    (matrix.rows, matrix.columns) for matrix in sample.tactile
+                )
+                if (
+                    force is not None
+                    and force.max_matrix_cells is not None
+                    and force.matrix_shapes != shapes
+                ):
+                    self._capabilities = replace(
+                        self._capabilities,
+                        telemetry=tuple(
+                            replace(channel, matrix_shapes=shapes)
+                            if channel is force
+                            else channel
+                            for channel in self._capabilities.telemetry
+                        ),
+                    )
+                return self._capabilities
         return self.observe_sensor_metadata(
             tuple(sensor.metadata for sensor in sample.sensors),
             generation=sample.meta.connection_generation,

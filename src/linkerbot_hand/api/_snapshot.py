@@ -32,3 +32,8 @@ class HandSnapshot:
     stall_thresholds: _RawVectorSample | None = None
     stall_hold_currents: _RawVectorSample | None = None
     limit_compensations: _RawVectorSample | None = None
+    voltage_limits: _RawVectorSample | None = None
+    temperature_limits: _RawVectorSample | None = None
+    configured_angles: _RawVectorSample | None = None
+    configured_torques: _RawVectorSample | None = None
+    stall_hold_torques: _RawVectorSample | None = None

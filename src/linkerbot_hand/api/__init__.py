@@ -56,7 +56,9 @@ from .health import (
 from .readings import (
     AngleSample,
     ConfiguredAccelerationSample,
+    ConfiguredAngleSample,
     ConfiguredSpeedSample,
+    ConfiguredTorqueSample,
     CurrentLimitSample,
     CurrentSample,
     FaultSample,
@@ -75,10 +77,12 @@ from .readings import (
     TactileSensorMetadata,
     TactileSensorSample,
     TactileValue,
+    TemperatureLimitSample,
     TemperatureSample,
     TorqueKdSample,
     TorqueLimitSample,
     TorqueSample,
+    VoltageLimitSample,
     VoltageSample,
 )
 from .sensor_info import SensorInfo
@@ -87,6 +91,7 @@ from .stall import (
     LimitCompensationSample,
     StallDetectionTimeSample,
     StallHoldCurrentSample,
+    StallHoldTorqueSample,
     StallThresholdSample,
 )
 from .time import SampleTimestamp
@@ -105,7 +110,9 @@ __all__ = [
     "CommandTransition",
     "Confidence",
     "ConfiguredAccelerationSample",
+    "ConfiguredAngleSample",
     "ConfiguredSpeedSample",
+    "ConfiguredTorqueSample",
     "ConnectionState",
     "CurrentLimitSample",
     "CurrentSample",
@@ -152,6 +159,7 @@ __all__ = [
     "SensorInfo",
     "StallDetectionTimeSample",
     "StallHoldCurrentSample",
+    "StallHoldTorqueSample",
     "StallThresholdSample",
     "TactileFieldDescriptor",
     "TactileFieldSample",
@@ -159,6 +167,7 @@ __all__ = [
     "TactileSensorMetadata",
     "TactileSensorSample",
     "TactileValue",
+    "TemperatureLimitSample",
     "TemperatureSample",
     "TimeoutError",
     "TorqueKdSample",
@@ -172,6 +181,7 @@ __all__ = [
     "ValidationError",
     "VersionField",
     "VersionRaw",
+    "VoltageLimitSample",
     "VoltageSample",
     "describe_fault",
 ]

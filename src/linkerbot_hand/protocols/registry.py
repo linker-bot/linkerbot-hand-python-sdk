@@ -46,6 +46,10 @@ def create_protocol_backend(
     hop_request_id: int | None = None,
     hop_brs: bool = False,
     o30_tactile_batch_reads: bool = True,
+    modbus_slave_id: int = 1,
+    modbus_matrix_size: tuple[int, int] | None = None,
+    modbus_timeout_s: float = 0.2,
+    identity_timeout_s: float = 0.2,
 ) -> ProtocolBackend:
     """Create the stateless backend declared by one capability profile.
 
@@ -62,6 +66,54 @@ def create_protocol_backend(
 
     if not isinstance(capabilities, DeviceCapabilities):
         raise ValidationError("capabilities must be DeviceCapabilities")
+    if capabilities.model == "A30":
+        if capabilities.protocol is not ProtocolKind.HOP:
+            raise ValidationError("A30 requires protocol='hop'")
+        if hop_request_id is None:
+            raise ValidationError("A30 requires an explicit hop_request_id")
+        if o30_request_id is not None:
+            raise ValidationError("o30_request_id is only valid for O30")
+        if capabilities.transport.kind not in (TransportKind.CAN_FD, TransportKind.CAN):
+            raise ValidationError("HOP requires a supported CAN or CAN FD profile")
+        if capabilities.side not in {HandSide.LEFT, HandSide.RIGHT}:
+            raise ValidationError("A30 protocol backend has an invalid side")
+        from .a30 import A30ProtocolBackend
+
+        return A30ProtocolBackend(
+            capabilities.side,
+            request_id=hop_request_id,
+            brs=hop_brs,
+            can_fd=capabilities.transport.kind is TransportKind.CAN_FD,
+        )
+    if capabilities.protocol is ProtocolKind.MODBUS_RTU:
+        from .l6.modbus import L6ModbusBackend
+        from .l20.modbus import L20ModbusBackend
+        from .o6.modbus import O6ModbusBackend
+
+        if (
+            capabilities.model not in {"L6", "O6", "L20"}
+            or capabilities.transport.kind is not TransportKind.RS485
+        ):
+            raise ValidationError("Modbus RTU requires a supported RS485 profile")
+        if o30_request_id is not None or hop_request_id is not None or hop_brs:
+            raise ValidationError("HOP endpoint settings cannot be used with Modbus")
+        if capabilities.model in {"L6", "O6"}:
+            if modbus_matrix_size is not None:
+                raise ValidationError(
+                    f"{capabilities.model} Modbus does not support configuring matrix size"
+                )
+            backend = L6ModbusBackend if capabilities.model == "L6" else O6ModbusBackend
+            return backend(
+                slave_id=modbus_slave_id,
+                response_timeout_s=modbus_timeout_s,
+                identity_timeout_s=identity_timeout_s,
+            )
+        return L20ModbusBackend(
+            slave_id=modbus_slave_id,
+            matrix_size=modbus_matrix_size,
+            response_timeout_s=modbus_timeout_s,
+            identity_timeout_s=identity_timeout_s,
+        )
     try:
         factory = _BACKEND_FACTORIES[capabilities.model]
     except KeyError as error:

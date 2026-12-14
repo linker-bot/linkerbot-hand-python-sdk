@@ -360,9 +360,12 @@ def _raw_identity(values: dict[str, bytes], *, layout: str) -> bytes:
 
 def _validate_identity_field(name: str, value: str, *, model: str) -> None:
     normalized = value.casefold()
-    prefixes = {"O30": ("o30", "o30i"), "L6": ("l6", "lhl6"), "O6": ("o6", "lho6")}[
-        model
-    ]
+    prefixes = {
+        "O30": ("o30", "o30i"),
+        "L6": ("l6", "lhl6"),
+        "O6": ("o6", "lho6"),
+        "A30": ("a30",),
+    }[model]
     if name == "product_model" and not any(
         normalized == prefix or normalized.startswith(prefix + "-")
         for prefix in prefixes

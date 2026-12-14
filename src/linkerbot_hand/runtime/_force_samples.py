@@ -11,6 +11,7 @@ from ..api._readings import (
     SampleMeta,
     TactileSensorMetadata,
 )
+from ..api.enums import ProtocolKind
 from ..capabilities.types import DeviceCapabilities
 from ..protocols.base import SamplePayload
 
@@ -135,11 +136,26 @@ class ForceSampleBuilder:
             encodings = (telemetry.raw_encoding,) * len(values)
             for name in names:
                 masks = None
-                if name == "fds" and any(
-                    not 0 <= value <= 0x7F for finger in values for value in finger
+                legacy_direction = (
+                    name == "fds"
+                    and capabilities.protocol is not ProtocolKind.MODBUS_RTU
+                )
+                if (telemetry.valid_raw_range is not None or legacy_direction) and any(
+                    not (
+                        telemetry.valid_raw_range.contains(value)
+                        if telemetry.valid_raw_range is not None
+                        else 0 <= value <= 0x7F
+                    )
+                    for finger in values
+                    for value in finger
                 ):
                     masks = tuple(
-                        tuple(0 <= value <= 0x7F for value in finger)
+                        tuple(
+                            telemetry.valid_raw_range.contains(value)
+                            if telemetry.valid_raw_range is not None
+                            else 0 <= value <= 0x7F
+                            for value in finger
+                        )
                         for finger in values
                     )
                 fields.append(

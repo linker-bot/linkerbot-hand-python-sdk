@@ -253,7 +253,11 @@ def project_sample(sample, capabilities, *, formats=(), semantic=None):
 
 
 def project_version(source) -> VersionField | None:
-    return None if source is None else bind_view(VersionField(source.text), source)
+    return (
+        None
+        if source is None or source.text.startswith("raw:")
+        else bind_view(VersionField(source.text), source)
+    )
 
 
 def project_device_info(source) -> DeviceInfo:

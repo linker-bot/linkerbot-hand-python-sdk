@@ -50,7 +50,7 @@ def test_default_fd_and_classic_validation():
     with pytest.raises(ValidationError, match="BRS"):
         DeviceConfig(hop_transport=TransportKind.CAN, hop_brs=True)
     for model in ("L6", "O6", "L20", "O20", "L30"):
-        with pytest.raises(ValidationError, match="requires L6, O6 or O30"):
+        with pytest.raises(ValidationError, match="requires L6, O6, O30 or A30"):
             HandDevice(
                 model=model,
                 side=None if model == "L30" else "right",

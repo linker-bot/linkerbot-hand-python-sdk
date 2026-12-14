@@ -34,7 +34,9 @@ from .errors import (
 from .readings import (
     AngleSample,
     ConfiguredAccelerationSample,
+    ConfiguredAngleSample,
     ConfiguredSpeedSample,
+    ConfiguredTorqueSample,
     CurrentLimitSample,
     CurrentSample,
     FaultSample,
@@ -45,10 +47,12 @@ from .readings import (
     PositionKdSample,
     PositionKpSample,
     RawNumber,
+    TemperatureLimitSample,
     TemperatureSample,
     TorqueKdSample,
     TorqueLimitSample,
     TorqueSample,
+    VoltageLimitSample,
     VoltageSample,
 )
 from .sensor_info import SensorInfo
@@ -57,6 +61,7 @@ from .stall import (
     LimitCompensationSample,
     StallDetectionTimeSample,
     StallHoldCurrentSample,
+    StallHoldTorqueSample,
     StallThresholdSample,
 )
 
@@ -159,6 +164,45 @@ class HandDevice(_DeviceCore):
             operation="get_speeds",
         )
 
+    def get_configured_angles(self, timeout: float) -> ConfiguredAngleSample:
+        """Read device position targets where supported, not measured angles."""
+        return self._read(
+            TelemetrySemantic.CONFIGURED_ANGLES,
+            timeout,
+            ConfiguredAngleSample,
+            operation="get_configured_angles",
+        )
+
+    def get_configured_torques(self, timeout: float) -> ConfiguredTorqueSample:
+        """Read device torque targets where supported, not measured torque."""
+        return self._read(
+            TelemetrySemantic.CONFIGURED_TORQUES,
+            timeout,
+            ConfiguredTorqueSample,
+            operation="get_configured_torques",
+        )
+
+    def set_stall_hold_torques(self, values: Iterable[RawNumber]) -> CommandHandle:
+        """Set L6 RS485 raw output torque after a detected stall (not current)."""
+        return self._submit_raw(
+            CommandSemantic.STALL_HOLD_TORQUES,
+            values,
+            operation="set_stall_hold_torques",
+        )
+
+    def get_stall_hold_torques(self, timeout: float) -> StallHoldTorqueSample:
+        """Read configured raw output torques after a detected stall."""
+        return self._read(
+            TelemetrySemantic.STALL_HOLD_TORQUES,
+            timeout,
+            StallHoldTorqueSample,
+            operation="get_stall_hold_torques",
+        )
+
+    def set_modbus_baudrate(self, baudrate: int, timeout: float = 1.0) -> None:
+        """Raise UnsupportedOperationError; device baudrate changes are unsupported."""
+        self._raise_unsupported("set_modbus_baudrate")
+
     def get_configured_speeds(self, timeout: float) -> ConfiguredSpeedSample:
         """Read device configuration or the explicit command-cache sample."""
 
@@ -213,6 +257,44 @@ class HandDevice(_DeviceCore):
             timeout,
             CurrentLimitSample,
             operation="get_current_limits",
+        )
+
+    def set_voltage_limits(self, values: Iterable[RawNumber]) -> CommandHandle:
+        """Submit exact voltage-limit protocol values where supported."""
+
+        return self._submit_raw(
+            CommandSemantic.VOLTAGE_LIMITS,
+            values,
+            operation="set_voltage_limits",
+        )
+
+    def get_voltage_limits(self, timeout: float) -> VoltageLimitSample:
+        """Read configured voltage limits, separate from measured voltages."""
+
+        return self._read(
+            TelemetrySemantic.VOLTAGE_LIMITS,
+            timeout,
+            VoltageLimitSample,
+            operation="get_voltage_limits",
+        )
+
+    def set_temperature_limits(self, values: Iterable[RawNumber]) -> CommandHandle:
+        """Submit exact temperature-limit protocol values where supported."""
+
+        return self._submit_raw(
+            CommandSemantic.TEMPERATURE_LIMITS,
+            values,
+            operation="set_temperature_limits",
+        )
+
+    def get_temperature_limits(self, timeout: float) -> TemperatureLimitSample:
+        """Read raw temperature limits without measured-temperature conversion."""
+
+        return self._read(
+            TelemetrySemantic.TEMPERATURE_LIMITS,
+            timeout,
+            TemperatureLimitSample,
+            operation="get_temperature_limits",
         )
 
     def set_torques_limits(self, values: Iterable[RawNumber]) -> CommandHandle:
