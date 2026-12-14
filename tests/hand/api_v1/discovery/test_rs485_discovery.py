@@ -1,8 +1,10 @@
 """Read-only register profile recognition, using actual serial frame parsing."""
 
+import ntpath
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +22,7 @@ from linkerbot_hand import (
     discover_hands,
 )
 from linkerbot_transport.modbus import ModbusRTUTransport, crc16
+from linkerbot_transport.rs485 import serial as serial_backend
 
 from ..runtime.test_l6_modbus import L6Slave
 from ..runtime.test_l20_modbus import RegisterSlave
@@ -197,6 +200,24 @@ def test_rs485_recipe_preserves_settings_and_deduplicates_port_aliases(tmp_path)
     assert transport.serial_config.baudrate == 921600
     assert transport.pool_key == recipe.connection_key
     assert not transport.get_health().connected
+
+
+def test_rs485_discovery_deduplicates_windows_com_names(monkeypatch):
+    monkeypatch.setattr(serial_backend, "os", SimpleNamespace(name="nt", path=ntpath))
+    config = DiscoveryConfig(
+        rs485=RS485DiscoveryConfig(
+            ports=("COM7", "com7", r"\\.\COM7", r"\\.\com7", "COM8"), baudrate=921600
+        )
+    )
+    channels = RS485DiscoverySource().list_channels(config)
+    assert len(channels) == 2
+    assert [channel.name for channel in channels] == ["rs485:COM7", "rs485:COM8"]
+    for channel in channels:
+        (recipe,) = channel.transport_specs
+        transport = recipe.create_transport()
+        assert transport.serial_config.baudrate == 921600
+        assert transport.pool_key == recipe.connection_key
+        assert not transport.get_health().connected
 
 
 def test_discovered_identity_is_rechecked_before_baseline_on_device_replacement():
