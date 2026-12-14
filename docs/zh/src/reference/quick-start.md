@@ -1,82 +1,45 @@
 # 快速开始
 
-## 1.获取源码
+从 [PyPI](https://pypi.org/project/linkerbot-hand/) 安装已发布的 SDK，准备通信接口后读取首组原始角度。要求 Python 3.10 或更新版本，无需 Git 或仓库访问权限。
 
-执行以下命令，获取两个仓库的当前源码。
+## 1. 在虚拟环境中安装
 
 ### Linux
 
+先确认 `python3 --version` 为 3.10 或更新版本，再执行：
+
 ```bash
-# 创建并进入源码存放目录
-mkdir -p linkerbot_sdk
-cd linkerbot_sdk
-# 获取两个源码仓库
-git clone https://github.com/linker-bot/linkerbot-transport.git
-git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install --upgrade linkerbot-hand
 ```
 
 ### Windows PowerShell
 
-```powershell
-# 创建并进入源码存放目录
-New-Item -ItemType Directory -Path linkerbot_sdk -Force
-cd linkerbot_sdk
-# 获取两个源码仓库
-git clone https://github.com/linker-bot/linkerbot-transport.git
-git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
-```
-
-## 2.安装
-
-在两个仓库共同的父目录（示例为 `linkerbot_sdk`）执行以下命令。命令使用新克隆的默认目录名；已有仓库的目录名若不同，请替换为实际路径。旧克隆的远程地址更新见[更新 SDK](./sdk-update.md)。
-
-### Linux
-
-请选择 `uv` 或 `pip` 中的一种方案安装 SDK。
-
-uv：
-
-```bash
-# 创建虚拟环境（SDK 支持 Python 3.10+）
-uv venv py-linkerbot --python 3.12
-# 激活虚拟环境
-source py-linkerbot/bin/activate
-# 安装两个源码包
-uv pip install -e "./linkerbot-transport[all]"
-uv pip install -e ./linkerbot-hand-python-sdk
-```
-
-pip：
-
-```bash
-# 创建虚拟环境（SDK 支持 Python 3.10+）
-python3.12 -m venv py-linkerbot
-# 激活虚拟环境
-source py-linkerbot/bin/activate
-# 更新安装工具
-python -m pip install --upgrade pip setuptools wheel
-# 安装两个源码包
-python -m pip install -e "./linkerbot-transport[all]"
-python -m pip install -e ./linkerbot-hand-python-sdk
-```
-
-### Windows
+先确认 `py -3 --version` 为 3.10 或更新版本，再执行：
 
 ```powershell
-# 创建虚拟环境（SDK 支持 Python 3.10+）
-py -3.12 -m venv py-linkerbot
-# 激活虚拟环境
-.\py-linkerbot\Scripts\Activate.ps1
-# 更新安装工具
-python -m pip install --upgrade pip setuptools wheel
-# 安装两个源码包
-python -m pip install -e "./linkerbot-transport[all]"
-python -m pip install -e ./linkerbot-hand-python-sdk
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install --upgrade linkerbot-hand
 ```
 
-## 3.配置通信接口
+若 PowerShell 阻止激活脚本，可将 `python -m pip` 替换为 `.\.venv\Scripts\python.exe -m pip`，并用同一解释器运行程序。
 
-以下以经典 CAN 为例，使用 Linux SocketCAN 配置并启用通信接口。CAN FD 使用对应的 CAN FD 配置；Windows 的 PCAN、SLCAN，以及两平台的 MiniCANFD 无需执行这些命令。
+`linkerbot-hand` 自动安装兼容的 `linkerbot-transport` 及 CAN / CAN FD 的 Python 依赖，代码中的导入名为 `linkerbot_hand`。可以检查安装结果：
+
+```bash
+python -m pip show linkerbot-hand linkerbot-transport
+python -m pip check
+```
+
+A30 协议预览和 RS485 自 1.0.1 起支持。需要修改 SDK 源码时，参阅单独的[源码安装教程](./source-install.md)。
+
+## 2. 准备通信接口
+
+以下以 Linux SocketCAN 的经典 CAN、1 Mbps 为例：
 
 ```bash
 sudo ip link set can0 down
@@ -84,26 +47,30 @@ sudo ip link set can0 type can bitrate 1000000
 sudo ip link set can0 up
 ```
 
+CAN FD 手请使用 CAN FD 配置，波特率需与设备一致。Windows 的 PCAN、SLCAN，以及两平台的 MiniCANFD 无需执行上述 SocketCAN 命令。适配器驱动与 MiniCANFD 厂商库需在 Python 包之外另行准备。
+
+适配器要求见[准备通信接口](./connection/prepare.md)和[手动连接](./connection/manual.md)；发现范围与参数见[自动连接](./connection/automatic.md)。
+
 <a id="first-read"></a>
 
-详细配置见[准备通信接口](./connection/prepare.md)。自动发现的适配器范围及 MiniCANFD 通道回退见[自动连接](./connection/automatic.md)。
+## 3. 读取首组角度值
 
-## 4.读取首组角度值
-
-确认当前仅连接一只灵巧手后，运行以下命令读取首组角度值：
+只连接一只灵巧手，使用虚拟环境中的 Python 运行：
 
 ```python
 from linkerbot_hand import discover_hands
-# 自动识别设备参数；require_one() 要求只接入一台设备
+
+# 此示例要求只连接一只手。
 hand = discover_hands().require_one().create_hand_device()
 try:
-    # 打开通道，验证身份并读取基线
     hand.open()
-    #读取原始角度
     print(hand.get_angles(timeout=1.0).raw)
 finally:
-    # 释放连接和后台资源
     hand.close()
 ```
+
+此示例只读取 raw 角度，不发送运动目标。多手连接时，按[自动连接](./connection/automatic.md)选择对应设备。
+
+后续升级见[更新 SDK](./sdk-update.md)。
 
 [返回总览](./README.md#连接设备)

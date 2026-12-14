@@ -26,7 +26,9 @@ rs485 = ["linkerbot-transport[rs485]>=1.0.1,<2.0.0"]
 
 [project.urls]
 Documentation = "https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/README.md"
+Issues = "https://github.com/linker-bot/linkerbot-hand-python-sdk/issues"
 Repository = "https://github.com/linker-bot/linkerbot-hand-python-sdk"
+Changelog = "https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["setuptools>=77", "wheel"]
