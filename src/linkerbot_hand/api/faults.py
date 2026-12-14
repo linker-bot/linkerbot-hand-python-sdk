@@ -9,6 +9,7 @@ _DESCRIPTIONS = {
     "over_temperature": "过温",
     "actuator_abnormal": "执行器异常",
     "actuator_offline": "执行器离线",
+    "actuator_reconnected": "执行器重新上线（通信不稳定）",
     "load_overload": "负载过载",
     "magnetic_encoder_abnormal": "磁编码器异常",
     "voltage_abnormal": "电压异常（协议可能不区分过压与欠压）",

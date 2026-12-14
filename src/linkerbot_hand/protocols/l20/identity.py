@@ -4,6 +4,8 @@ from ...capabilities.types import DeviceCapabilities
 from ..base import ProtocolTransaction
 from ..common.classic_identity import basic_classic_identity_transaction
 
+L20_FACTORY_MODELS = ("L20", "LHT20", "L25", "LHL25", "LHG20")
+
 
 def l20_identity_transaction(
     capabilities: DeviceCapabilities,
@@ -16,7 +18,7 @@ def l20_identity_transaction(
         # These are factory identifiers found in deployed devices.  They are
         # deliberately kept as wire-level aliases while the public model is
         # normalized to L20.
-        factory_models=("L20", "LHT20", "L25", "LHL25", "LHG20"),
+        factory_models=L20_FACTORY_MODELS,
     )
 
 

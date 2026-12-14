@@ -21,16 +21,20 @@ def test_runtime_dependency_surface_is_transport_only() -> None:
     assert all(requirement.name != "numpy" for requirement in requirements)
 
 
-def test_transport_dependency_requests_can_backends_on_compatible_versions() -> None:
+def test_transport_dependencies_request_backends_on_compatible_versions() -> None:
     project = _project_metadata()
-    requirement = Requirement(project["dependencies"][0])
-
-    assert requirement.extras == {"can", "canfd"}
-    assert requirement.marker is None
-    assert "0.9.9" not in requirement.specifier
-    assert "1.0.0" in requirement.specifier
-    assert "1.1.0" in requirement.specifier
-    assert "2.0.0" not in requirement.specifier
+    for value, extras in (
+        (project["dependencies"][0], {"can", "canfd"}),
+        (project["optional-dependencies"]["rs485"][0], {"rs485"}),
+    ):
+        requirement = Requirement(value)
+        assert requirement.name == "linkerbot-transport"
+        assert requirement.extras == extras
+        assert requirement.marker is None
+        assert "1.0.0" not in requirement.specifier
+        assert "1.0.1" in requirement.specifier
+        assert "1.1.0" in requirement.specifier
+        assert "2.0.0" not in requirement.specifier
 
 
 def test_distribution_discovers_only_the_linkerbot_hand_namespace() -> None:

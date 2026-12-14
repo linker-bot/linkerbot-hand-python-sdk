@@ -1,13 +1,15 @@
 # linkerbot-hand 使用手册
 
-`linkerbot-hand` 是用于连接和控制 LinkerHand 系列灵巧手的 Python SDK。支持型号有：L6、O6、L20Lite、L20、O20、L30 和 O30。
+`linkerbot-hand` 是用于连接和控制 LinkerHand 系列灵巧手的 Python SDK。支持型号有：L6、O6、L20Lite、L20、O20、L30 和 O30；另提供 A30 协议预览支持，尚未经过实机验证。
 
 > [!TIP]
 > 首次使用时，请完整阅读使用手册
 
 ## 快速开始
 
-[快速开始](./quick-start.md)：获取源码、安装 SDK，并快速读取设备角度。
+[快速开始](./quick-start.md)：从 PyPI 安装 SDK，并快速读取设备角度。
+
+A30 协议预览和 RS485 自 1.0.1 起支持。需要开发 SDK 时，参阅独立的[源码安装教程](./source-install.md)。
 
 ## 连接设备
 
@@ -29,6 +31,7 @@
 | [O20](./tutorials/o20.md) | 身份识别、角度控制、速度控制、传感器数据读取 |
 | [L30](./tutorials/l30.md) | 身份识别、角度控制、速度控制、传感器数据读取、使能与失能、设备标定 |
 | [O30](./tutorials/o30.md) | 身份识别、角度控制、速度控制、电流限制、传感器数据读取 |
+| [A30（协议预览）](./tutorials/a30.md) | HOP 经典 CAN / CAN FD、21 关节原始读写、限制值与描述符触觉；显式请求 ID，实机未验证 |
 
 ## 补充说明
 
@@ -44,7 +47,11 @@ from dataclasses import asdict
 import json
 
 information = hand.get_sensor_info(timeout=1.0)
-print(json.dumps({name: asdict(info) for name, info in information.items()}, ensure_ascii=False))
+print(
+    json.dumps(
+        {name: asdict(info) for name, info in information.items()}, ensure_ascii=False
+    )
+)
 for name, info in information.items():
     print(name, info.sensor_type, info.layout, info.fields)
 force = hand.get_force(timeout=1.0)  # 沿用原来的调用与原始数值，不重复查询信息
@@ -58,7 +65,7 @@ HOP 使用 0x31 读取描述符并缓存；经典 L20V10 使用 B0，其他经�
 
 ## 温度单位与可选格式
 
-`get_temperatures()` 默认只返回 `raw`、`meta` 和已知的 `unit`；`unit` 始终描述 `raw` 的单位。经典 L6、O6、L20Lite、L20 和 L30 的温度单位为 `degree_celsius`（摄氏度），不会重复生成一份摄氏度数组。
+`get_temperatures()` 默认只返回 `raw`、`meta` 和已知的 `unit`；`unit` 始终描述 `raw` 的单位。经典 L6、O6、L20Lite、L20、L30 和 HOP [A30](tutorials/a30.md) 的温度单位为 `degree_celsius`（摄氏度），不会重复生成一份摄氏度数组。
 
 ```python
 sample = hand.get_temperatures(timeout=1.0)
@@ -66,7 +73,7 @@ print(sample.raw, sample.unit)  # 原始摄氏温度、degree_celsius
 
 sample = hand.get_temperatures(timeout=1.0, formats=("fahrenheit",))
 print(sample.raw, sample.unit)  # 原始值及单位保持不变
-print(sample.fahrenheit)       # 同一次设备回复换算的华氏温度
+print(sample.fahrenheit)  # 同一次设备回复换算的华氏温度
 ```
 
 `formats` 可包含 `raw`、`fahrenheit`；不请求时不换算，也不把换算值写入内部缓存或后续快照。O20、O30 及 HOP L6/O6 当前的关节温度物理单位尚未确认，仍保留原来的 `count` 或未知单位；请求华氏度会在发送报文前抛出 `UnsupportedOperationError`，不会猜测单位。本节针对关节温度，触觉传感器的 `get_force("t")` 行为不变。
@@ -84,3 +91,4 @@ print(sample.fahrenheit)       # 同一次设备回复换算的华氏温度
 `get_normal_force_resultant()` 和 `NormalForceResultantSample.from_force_sample()` 的默认序列化均包含 `units`，与 `raw` 按传感器顺序对齐。未知单位保留为 `None`，不同传感器的单位不强行合并。
 
 独立轴触觉描述符 `x/y/z` 保留同名字段：通过 `get_force("x", "y", "z")` 或默认 `get_force()` 读取，单位沿用传感器声明；`force_x_hz`、`force_y_hz`、`force_z_hz` 共享完整触觉查询，取最高请求频率，不转换为 `fn/fd` 或拼造 `xyz`。
+RS485：参见 [连接与自动发现](connection/rs485.md) 及 [协议功能覆盖](connection/rs485-coverage.md)。`get_sensor_info()` 在第一次完整点阵读取后返回设备实际布局，读取布局本身不会采集触觉。

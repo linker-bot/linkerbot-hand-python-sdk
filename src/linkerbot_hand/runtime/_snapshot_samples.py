@@ -17,12 +17,17 @@ from ..protocols.base import SamplePayload, sample_within_range
 from ._force_samples import ForceSampleBuilder
 
 SAMPLE_ATTRIBUTES = {
+    TelemetrySemantic.CONFIGURED_ANGLES: "configured_angles",
+    TelemetrySemantic.CONFIGURED_TORQUES: "configured_torques",
+    TelemetrySemantic.STALL_HOLD_TORQUES: "stall_hold_torques",
     TelemetrySemantic.ANGLES: "angles",
     TelemetrySemantic.MEASURED_SPEEDS: "measured_speeds",
     TelemetrySemantic.CONFIGURED_SPEEDS: "configured_speeds",
     TelemetrySemantic.CONFIGURED_ACCELERATIONS: "configured_accelerations",
     TelemetrySemantic.CURRENTS: "currents",
     TelemetrySemantic.CURRENT_LIMITS: "current_limits",
+    TelemetrySemantic.VOLTAGE_LIMITS: "voltage_limits",
+    TelemetrySemantic.TEMPERATURE_LIMITS: "temperature_limits",
     TelemetrySemantic.POSITION_KP: "position_kp",
     TelemetrySemantic.POSITION_KD: "position_kd",
     TelemetrySemantic.TORQUE_KD: "torque_kd",
@@ -46,11 +51,16 @@ SAMPLE_ATTRIBUTES = {
 }
 
 _VECTOR_NAMES = {
+    TelemetrySemantic.CONFIGURED_ANGLES: "ConfiguredAngleSample",
+    TelemetrySemantic.CONFIGURED_TORQUES: "ConfiguredTorqueSample",
+    TelemetrySemantic.STALL_HOLD_TORQUES: "StallHoldTorqueSample",
     TelemetrySemantic.MEASURED_SPEEDS: "MeasuredSpeedSample",
     TelemetrySemantic.CONFIGURED_SPEEDS: "ConfiguredSpeedSample",
     TelemetrySemantic.CONFIGURED_ACCELERATIONS: "ConfiguredAccelerationSample",
     TelemetrySemantic.CURRENTS: "CurrentSample",
     TelemetrySemantic.CURRENT_LIMITS: "CurrentLimitSample",
+    TelemetrySemantic.VOLTAGE_LIMITS: "VoltageLimitSample",
+    TelemetrySemantic.TEMPERATURE_LIMITS: "TemperatureLimitSample",
     TelemetrySemantic.POSITION_KP: "PositionKpSample",
     TelemetrySemantic.POSITION_KD: "PositionKdSample",
     TelemetrySemantic.TORQUE_KD: "TorqueKdSample",
@@ -135,6 +145,18 @@ def validate_payload_shape(
                 )
             return
         expected = telemetry.shape
+        if telemetry.max_matrix_cells is not None:
+            if len(payload.tactile) != len(telemetry.channels):
+                raise ProtocolError("tactile sensor count does not match capability")
+            for channel, matrix in zip(
+                telemetry.channels, payload.tactile, strict=True
+            ):
+                if (
+                    matrix.name != channel
+                    or matrix.rows * matrix.columns > telemetry.max_matrix_cells
+                ):
+                    raise ProtocolError("tactile matrix exceeds declared capacity")
+            return
         if len(expected) != 3 or len(payload.tactile) != expected[0]:
             raise ProtocolError("tactile payload does not match declared shape")
         for channel, matrix in zip(telemetry.channels, payload.tactile, strict=True):

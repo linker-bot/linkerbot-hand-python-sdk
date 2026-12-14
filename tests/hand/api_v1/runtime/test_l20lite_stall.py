@@ -100,8 +100,11 @@ def test_configurations_are_fifo_acknowledged_and_cache_only(side):
         assert isinstance(
             hand.get_stall_hold_currents(timeout=1), StallHoldCurrentSample
         )
-        assert not hasattr(hand, "set_stall_hold_torques")
-        assert not hasattr(hand, "get_stall_hold_torques")
+        with pytest.raises(UnsupportedOperationError):
+            hand.set_stall_hold_torques(VALUES)
+        with pytest.raises(UnsupportedOperationError):
+            hand.get_stall_hold_torques(timeout=1)
+        assert len(script.sent_payloads) == count
         for invalid in [
             VALUES[:-1],
             VALUES + (0,),

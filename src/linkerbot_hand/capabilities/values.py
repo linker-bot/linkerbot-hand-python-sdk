@@ -28,13 +28,17 @@ class CommandSemantic(str, Enum):
     STALL_DETECTION_TIMES = "stall_detection_times"
     STALL_THRESHOLDS = "stall_thresholds"
     STALL_HOLD_CURRENTS = "stall_hold_currents"
+    STALL_HOLD_TORQUES = "stall_hold_torques"
     LIMIT_COMPENSATIONS = "limit_compensations"
+    VOLTAGE_LIMITS = "voltage_limits"
+    TEMPERATURE_LIMITS = "temperature_limits"
 
 
 class TelemetrySemantic(str, Enum):
     """Meaning of one readable or cached device state channel."""
 
     ANGLES = "angles"
+    CONFIGURED_ANGLES = "configured_angles"
     MEASURED_SPEEDS = "measured_speeds"
     CONFIGURED_SPEEDS = "configured_speeds"
     CONFIGURED_ACCELERATIONS = "configured_accelerations"
@@ -45,6 +49,7 @@ class TelemetrySemantic(str, Enum):
     CURRENT_LIMITS = "current_limits"
     TORQUES_LIMITS = "torques_limits"
     TORQUES = "torques"
+    CONFIGURED_TORQUES = "configured_torques"
     TEMPERATURES = "temperatures"
     FORCE = "force"
     FORCE_FNS = "force_fns"
@@ -59,7 +64,10 @@ class TelemetrySemantic(str, Enum):
     STALL_DETECTION_TIMES = "stall_detection_times"
     STALL_THRESHOLDS = "stall_thresholds"
     STALL_HOLD_CURRENTS = "stall_hold_currents"
+    STALL_HOLD_TORQUES = "stall_hold_torques"
     LIMIT_COMPENSATIONS = "limit_compensations"
+    VOLTAGE_LIMITS = "voltage_limits"
+    TEMPERATURE_LIMITS = "temperature_limits"
 
 
 def _validate_channels(channels: tuple[str, ...]) -> None:
@@ -173,6 +181,13 @@ class TelemetryCapability:
     # this rather than reverse-engineer the format.
     payload_projection: SampleProjection = SampleProjection.RAW_VECTOR
     force_fields: tuple[str, ...] = ()
+    # Variable matrix geometry: shape declares only the sensor count and each
+    # sample carries rows/columns, bounded by this per-sensor register capacity.
+    max_matrix_cells: int | None = None
+    # Device-reported per-sensor geometry cached after a complete matrix read.
+    matrix_shapes: tuple[tuple[int, int], ...] = ()
+    # Optional meaningful subset of the wire range, e.g. direction sentinels.
+    valid_raw_range: NumericRange | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.semantic, TelemetrySemantic):
@@ -190,6 +205,10 @@ class TelemetryCapability:
             raise ValidationError("shape must contain positive ints")
         if self.raw_range is not None and not isinstance(self.raw_range, NumericRange):
             raise ValidationError("raw_range must be NumericRange or None")
+        if self.valid_raw_range is not None and not isinstance(
+            self.valid_raw_range, NumericRange
+        ):
+            raise ValidationError("valid_raw_range must be NumericRange or None")
         _validate_unit_metadata(
             self.raw_unit,
             self.raw_scale_note,
@@ -219,6 +238,31 @@ class TelemetryCapability:
             raise ValidationError("decoded_statuses must be bool")
         if not isinstance(self.payload_projection, SampleProjection):
             raise ValidationError("payload_projection must be SampleProjection")
+        if self.max_matrix_cells is not None:
+            if type(self.max_matrix_cells) is not int or self.max_matrix_cells <= 0:
+                raise ValidationError("max_matrix_cells must be a positive int or None")
+            if (
+                self.payload_projection is not SampleProjection.TACTILE_MATRIX
+                or len(self.shape) != 1
+                or self.shape[0] != len(self.channels)
+            ):
+                raise ValidationError(
+                    "variable matrices must declare sensor count as shape"
+                )
+        if self.matrix_shapes and (
+            self.max_matrix_cells is None
+            or len(self.matrix_shapes) != len(self.channels)
+            or any(
+                not isinstance(shape, tuple)
+                or len(shape) != 2
+                or any(type(n) is not int or n <= 0 for n in shape)
+                or shape[0] * shape[1] > self.max_matrix_cells
+                for shape in self.matrix_shapes
+            )
+        ):
+            raise ValidationError(
+                "observed matrix dimensions must match sensors and capacity"
+            )
         if not isinstance(self.force_fields, tuple) or len(
             set(self.force_fields)
         ) != len(self.force_fields):

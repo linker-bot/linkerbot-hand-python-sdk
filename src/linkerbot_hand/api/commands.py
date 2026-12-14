@@ -58,6 +58,8 @@ class CommandFamily(str, Enum):
     STALL_CONFIGURATION = "stall_configuration"
     LIMIT_COMPENSATION = "limit_compensation"
     DISCRETE_OPERATION = "discrete_operation"
+    VOLTAGE_LIMIT = "voltage_limit"
+    TEMPERATURE_LIMIT = "temperature_limit"
 
 
 @dataclass(frozen=True, slots=True)

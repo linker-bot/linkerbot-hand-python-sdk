@@ -13,7 +13,9 @@ from .faults import describe_fault
 from .readings import (
     AngleSample,
     ConfiguredAccelerationSample,
+    ConfiguredAngleSample,
     ConfiguredSpeedSample,
+    ConfiguredTorqueSample,
     CurrentLimitSample,
     CurrentSample,
     FaultSample,
@@ -23,16 +25,19 @@ from .readings import (
     PositionKdSample,
     PositionKpSample,
     RawNumber,
+    TemperatureLimitSample,
     TemperatureSample,
     TorqueKdSample,
     TorqueLimitSample,
     TorqueSample,
+    VoltageLimitSample,
     VoltageSample,
 )
 from .stall import (
     LimitCompensationSample,
     StallDetectionTimeSample,
     StallHoldCurrentSample,
+    StallHoldTorqueSample,
     StallThresholdSample,
 )
 
@@ -102,6 +107,11 @@ class HandSnapshot(_SnapshotViews):
     stall_thresholds: StallThresholdSample | None = None
     stall_hold_currents: StallHoldCurrentSample | None = None
     limit_compensations: LimitCompensationSample | None = None
+    voltage_limits: VoltageLimitSample | None = None
+    temperature_limits: TemperatureLimitSample | None = None
+    stall_hold_torques: StallHoldTorqueSample | None = None
+    configured_angles: ConfiguredAngleSample | None = None
+    configured_torques: ConfiguredTorqueSample | None = None
 
     def __post_init__(self) -> None:
         for name, expected in _CHANNEL_TYPES.items():

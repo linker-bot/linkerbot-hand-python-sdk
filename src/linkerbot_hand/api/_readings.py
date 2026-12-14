@@ -170,6 +170,19 @@ class L20FaultStatus(_FaultStatus):
     }
 
 
+class L20ModbusFaultStatus(L20FaultStatus):
+    __slots__ = ()
+    label = "L20 Modbus"
+    bits: ClassVar[dict[str, tuple[int, str]]] = {
+        **L20FaultStatus.bits,
+        "soft_rotor_lock": (0x40, "Software overcurrent or equivalent protection"),
+    }
+
+    @property
+    def software_over_current(self) -> bool:
+        return self.soft_rotor_lock
+
+
 @dataclass(frozen=True, slots=True)
 class FaultSample(_RawVectorSample):
     statuses: tuple[_FaultStatus, ...] = ()

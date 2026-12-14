@@ -34,6 +34,8 @@ _COMMAND_FAMILIES = {
     CommandSemantic.SPEEDS: CommandFamily.SPEED_SETTING,
     CommandSemantic.ACCELERATIONS: CommandFamily.ACCELERATION_SETTING,
     CommandSemantic.CURRENT_LIMITS: CommandFamily.CURRENT_LIMIT,
+    CommandSemantic.VOLTAGE_LIMITS: CommandFamily.VOLTAGE_LIMIT,
+    CommandSemantic.TEMPERATURE_LIMITS: CommandFamily.TEMPERATURE_LIMIT,
     CommandSemantic.POSITION_KP: CommandFamily.CONTROL_GAIN,
     CommandSemantic.POSITION_KD: CommandFamily.CONTROL_GAIN,
     CommandSemantic.TORQUE_KD: CommandFamily.CONTROL_GAIN,
@@ -43,6 +45,7 @@ _COMMAND_FAMILIES = {
     CommandSemantic.STALL_DETECTION_TIMES: CommandFamily.STALL_CONFIGURATION,
     CommandSemantic.STALL_THRESHOLDS: CommandFamily.STALL_CONFIGURATION,
     CommandSemantic.STALL_HOLD_CURRENTS: CommandFamily.STALL_CONFIGURATION,
+    CommandSemantic.STALL_HOLD_TORQUES: CommandFamily.STALL_CONFIGURATION,
     CommandSemantic.LIMIT_COMPENSATIONS: CommandFamily.LIMIT_COMPENSATION,
 }
 

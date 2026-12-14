@@ -81,6 +81,11 @@ class MeasuredSpeedSample(_RawVectorSample):
 
 
 @dataclass(frozen=True, slots=True)
+class ConfiguredAngleSample(_RawVectorSample):
+    """Configured protocol angle targets."""
+
+
+@dataclass(frozen=True, slots=True)
 class ConfiguredSpeedSample(_RawVectorSample):
     """Configured speed values, distinct from measured speeds."""
 
@@ -113,6 +118,11 @@ class PositionKdSample(_RawVectorSample):
 @dataclass(frozen=True, slots=True)
 class TorqueKdSample(_RawVectorSample):
     """Configured derivative torque gains."""
+
+
+@dataclass(frozen=True, slots=True)
+class ConfiguredTorqueSample(_RawVectorSample):
+    """Configured protocol torque targets."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +162,16 @@ class TemperatureSample(_RawVectorSample):
 @dataclass(frozen=True, slots=True)
 class VoltageSample(_RawVectorSample):
     """Device voltage values."""
+
+
+@dataclass(frozen=True, slots=True)
+class VoltageLimitSample(_RawVectorSample):
+    """Configured voltage limits in the device's original units."""
+
+
+@dataclass(frozen=True, slots=True)
+class TemperatureLimitSample(_RawVectorSample):
+    """Configured temperature limits without derived representations."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,7 +472,9 @@ class NormalForceResultantSample(_RawVectorSample):
 __all__ = [
     "AngleSample",
     "ConfiguredAccelerationSample",
+    "ConfiguredAngleSample",
     "ConfiguredSpeedSample",
+    "ConfiguredTorqueSample",
     "CurrentLimitSample",
     "CurrentSample",
     "FaultSample",
@@ -471,9 +493,11 @@ __all__ = [
     "TactileSensorMetadata",
     "TactileSensorSample",
     "TactileValue",
+    "TemperatureLimitSample",
     "TemperatureSample",
     "TorqueKdSample",
     "TorqueLimitSample",
     "TorqueSample",
+    "VoltageLimitSample",
     "VoltageSample",
 ]

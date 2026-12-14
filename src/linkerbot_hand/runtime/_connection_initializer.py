@@ -107,7 +107,11 @@ class ConnectionInitializer:
             self._commands.activate(generation=generation)
             self._transactions.activate()
             self._snapshot_store.commit_generation(generation=generation)
-            self._metrics.ready(generation=generation, recovered=recovery)
+            self._metrics.ready(
+                generation=generation,
+                recovered=recovery,
+                identity_verified=identity.capabilities.identity.verified,
+            )
 
         self._state.commit_identity(identity, generation=generation, activate=activate)
 

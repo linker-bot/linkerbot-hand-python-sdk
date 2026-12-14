@@ -1,84 +1,45 @@
 # Quick Start
 
-Follow these steps to get started with LinkerHand.
+Install the published SDK from [PyPI](https://pypi.org/project/linkerbot-hand/), prepare the interface, then read the first raw angle sample. Python 3.10 or newer is required; Git and repository access are not needed.
 
-## 1. Get the Source
-
-Obtain the current source of both repositories using the commands below. Access to the private repositories requires Gitea credentials. Skip this step if you already have local source repositories.
+## 1. Install in a virtual environment
 
 ### Linux
 
+Check that `python3 --version` is 3.10 or newer, then run:
+
 ```bash
-# 创建并进入源码存放目录
-mkdir -p linkerbot_sdk
-cd linkerbot_sdk
-# 获取两个源码仓库
-git clone https://github.com/linker-bot/linkerbot-transport.git
-git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install --upgrade linkerbot-hand
 ```
 
 ### Windows PowerShell
 
-```powershell
-# 创建并进入源码存放目录
-New-Item -ItemType Directory -Path linkerbot_sdk -Force
-cd linkerbot_sdk
-# 获取两个源码仓库
-git clone https://github.com/linker-bot/linkerbot-transport.git
-git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
-```
-
-## 2. Install
-
-Run the following commands from the shared parent directory of both repositories (`linkerbot_sdk` in this example). The commands use the default directory names for new clones; substitute your actual paths if they differ. For updating old clone URLs, see [Updating the SDK](./sdk-update.md).
-
-### Linux
-
-Choose either `uv` or `pip` to install the SDK.
-
-uv：
-
-```bash
-# 创建虚拟环境（SDK 支持 Python 3.10+）
-uv venv py-linkerbot --python 3.12
-# 激活虚拟环境
-source py-linkerbot/bin/activate
-# 安装两个源码包
-uv pip install -e "./linkerbot-transport[all]"
-uv pip install -e ./linkerbot-hand-python-sdk
-```
-
-pip：
-
-```bash
-# 创建虚拟环境（SDK 支持 Python 3.10+）
-python3.12 -m venv py-linkerbot
-# 激活虚拟环境
-source py-linkerbot/bin/activate
-# 更新安装工具
-python -m pip install --upgrade pip setuptools wheel
-# 安装两个源码包
-python -m pip install -e "./linkerbot-transport[all]"
-python -m pip install -e ./linkerbot-hand-python-sdk
-```
-
-### Windows
+Check that `py -3 --version` is 3.10 or newer, then run:
 
 ```powershell
-# 创建虚拟环境（SDK 支持 Python 3.10+）
-py -3.12 -m venv py-linkerbot
-# 激活虚拟环境
-.\py-linkerbot\Scripts\Activate.ps1
-# 更新安装工具
-python -m pip install --upgrade pip setuptools wheel
-# 安装两个源码包
-python -m pip install -e "./linkerbot-transport[all]"
-python -m pip install -e ./linkerbot-hand-python-sdk
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install --upgrade linkerbot-hand
 ```
 
-## 3. Configure the Communication Interface
+If PowerShell blocks activation, use `.\.venv\Scripts\python.exe -m pip` in place of `python -m pip`, and run your program with the same interpreter.
 
-The following example configures and enables a Linux SocketCAN interface for Classical CAN:
+`linkerbot-hand` automatically installs a compatible `linkerbot-transport` with CAN / CAN FD Python dependencies. The import name is `linkerbot_hand`. Check the installed packages with:
+
+```bash
+python -m pip show linkerbot-hand linkerbot-transport
+python -m pip check
+```
+
+A30 protocol preview and RS485 support are available starting with version 1.0.1. For SDK development, see the separate [source installation guide](./source-install.md).
+
+## 2. Prepare the communication interface
+
+For a Classical CAN hand using Linux SocketCAN at 1 Mbps:
 
 ```bash
 sudo ip link set can0 down
@@ -86,25 +47,30 @@ sudo ip link set can0 type can bitrate 1000000
 sudo ip link set can0 up
 ```
 
-Use the CAN FD configuration for CAN FD hands. Windows PCAN and SLCAN, and MiniCANFD on both platforms, do not require these SocketCAN commands. See [Interface Preparation](./connection/prepare.md) and [Automatic Connection](./connection/automatic.md) for adapter selection and MiniCANFD channel fallback.
+Use the CAN FD configuration for CAN FD hands, and match the hand's bitrates. Windows PCAN and SLCAN, and MiniCANFD on both platforms, do not require these SocketCAN commands. Adapter drivers and the MiniCANFD vendor library are installed separately from the Python packages.
+
+See [Interface preparation](./connection/prepare.md) and [Manual connection](./connection/manual.md) for adapter requirements. [Automatic connection](./connection/automatic.md) describes supported adapters and discovery options.
+
 <a id="first-read"></a>
 
-## 4. Read the First Set of Angles
+## 3. Read the first angles
 
-Make sure exactly one dexterous hand is connected, then run the commands below to read its first set of angles:
+Connect exactly one hand and run this code with the virtual environment's Python:
 
 ```python
 from linkerbot_hand import discover_hands
-# 自动识别设备参数；require_one() 要求只接入一台设备
+
+# Connect exactly one hand for this example.
 hand = discover_hands().require_one().create_hand_device()
 try:
-    # 打开通道，验证身份并读取基线
     hand.open()
-    #读取原始角度
     print(hand.get_angles(timeout=1.0).raw)
 finally:
-    # 释放连接和后台资源
     hand.close()
 ```
+
+The sample only reads raw angles; it sends no motion target. For multiple hands, select a candidate as described in [Automatic connection](./connection/automatic.md).
+
+To upgrade later, see [Updating the SDK](./sdk-update.md).
 
 [Back to overview](./README.md#connecting-devices)

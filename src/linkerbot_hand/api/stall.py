@@ -21,6 +21,11 @@ class StallHoldCurrentSample(_RawVectorSample):
 
 
 @dataclass(frozen=True, slots=True)
+class StallHoldTorqueSample(_RawVectorSample):
+    """Raw output torque maintained after a detected stall, distinct from current."""
+
+
+@dataclass(frozen=True, slots=True)
 class LimitCompensationSample(_RawVectorSample):
     """Configured angle-limit compensation."""
 
@@ -29,5 +34,6 @@ __all__ = [
     "LimitCompensationSample",
     "StallDetectionTimeSample",
     "StallHoldCurrentSample",
+    "StallHoldTorqueSample",
     "StallThresholdSample",
 ]

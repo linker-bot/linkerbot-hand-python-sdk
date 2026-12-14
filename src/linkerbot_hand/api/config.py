@@ -93,9 +93,10 @@ class DeviceConfig:
 
     ``hop_request_id`` selects a host-side standard HOP endpoint. ``hop_brs``
     defaults off and sets outgoing FD frame BRS; neither field writes device
-    registers. ``hop_transport`` selects L6/O6/O30 HOP over classic CAN or CAN FD
-    (default); it does not switch device or adapter mode. ``o30_request_id`` is
-    retained as a compatible O30-only alias.
+    registers. ``hop_transport`` selects L6/O6/O30/A30 HOP over classic CAN or
+    CAN FD (default); it does not switch device or adapter mode. A30 requires
+    an explicit ``hop_request_id``; no side-based ID default is assumed.
+    ``o30_request_id`` is retained as a compatible O30-only alias.
 
     ``o30_tactile_batch_reads`` enables one read per YuanChu (241-byte) or HWK
     (78-byte) finger on O30 CAN FD. Set false before opening to use legacy
@@ -112,6 +113,14 @@ class DeviceConfig:
     ``recovery_max_attempts`` attempts (including the first). The retry quiet
     interval is at least ``recovery_retry_delay_s`` and the failed response/guard
     windows, and restarts on incoming frames from this endpoint.
+
+    ``modbus_slave_id`` selects the explicitly configured RTU slave (1..247).
+    ``modbus_matrix_size=None`` preserves device-reported tactile dimensions;
+    a tuple requests rows/columns through the L20 sensor configuration.
+    L6/O6 do not document size configuration and reject a non-None value.
+    These options require ``protocol='modbus_rtu'``. ``command_rate_hz`` has the
+    same default for every protocol; for RS485, explicitly start with 20.
+    This is an admission limit, not a background sender or a hardware rating.
     """
 
     command_rate_hz: float = 250.0
@@ -132,8 +141,25 @@ class DeviceConfig:
     hop_brs: bool = False
     hop_transport: TransportKind = TransportKind.CAN_FD
     o30_tactile_batch_reads: bool = True
+    modbus_slave_id: int = 1
+    modbus_matrix_size: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
+        if (
+            type(self.modbus_slave_id) is not int
+            or not 1 <= self.modbus_slave_id <= 247
+        ):
+            raise ValidationError("modbus_slave_id must be within 1..247")
+        size = self.modbus_matrix_size
+        if size is not None and (
+            not isinstance(size, tuple)
+            or len(size) != 2
+            or any(type(value) is not int or not 1 <= value <= 15 for value in size)
+            or size[0] * size[1] > 96
+        ):
+            raise ValidationError(
+                "modbus_matrix_size must be (rows, columns) within 1..15, at most 96 cells"
+            )
         if type(self.o30_tactile_batch_reads) is not bool:
             raise ValidationError("o30_tactile_batch_reads must be bool")
         if self.hop_transport not in (

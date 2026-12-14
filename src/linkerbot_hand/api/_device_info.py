@@ -66,6 +66,10 @@ class DeviceInfo:
     protocol_version: str | None = None
     power_supply_range: str | None = None
     microcontroller_uid: str | None = None
+    degrees_of_freedom: int | None = None
+    hand_version: VersionField | None = None
+    serial_number_parts: tuple[int, ...] | None = None
+    identification_method: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model:
@@ -85,6 +89,7 @@ class DeviceInfo:
             "adapter_board_version",
             "control_board_version",
             "bootloader_version",
+            "hand_version",
         ):
             value = getattr(self, name)
             if value is not None and not isinstance(value, VersionField):
@@ -96,6 +101,7 @@ class DeviceInfo:
             "protocol_version",
             "power_supply_range",
             "microcontroller_uid",
+            "identification_method",
         ):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value):
@@ -117,6 +123,19 @@ class DeviceInfo:
             raise ValidationError("raw_identity must be bytes, tuple, or None")
         if not isinstance(self.meta, SampleMeta):
             raise ValidationError("meta must be SampleMeta")
+        if self.degrees_of_freedom is not None and (
+            type(self.degrees_of_freedom) is not int or self.degrees_of_freedom <= 0
+        ):
+            raise ValidationError("degrees_of_freedom must be a positive int or None")
+        if self.serial_number_parts is not None and (
+            not isinstance(self.serial_number_parts, tuple)
+            or not self.serial_number_parts
+            or any(
+                type(v) is not int or not 0 <= v <= 65535
+                for v in self.serial_number_parts
+            )
+        ):
+            raise ValidationError("serial_number_parts must contain uint16 values")
 
 
 __all__ = ["DeviceInfo", "VersionField", "VersionRaw"]

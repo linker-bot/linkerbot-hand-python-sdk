@@ -1,60 +1,20 @@
 # Updating the SDK
 
-If you have already installed or used the SDK and need to update the local source, run the following commands from the shared parent directory of both repositories (for example, `linkerbot_sdk`). The commands use the default directory names for new clones. If your existing hand directory is still named `linkerbot-hand`, substitute that name for `linkerbot-hand-python-sdk` in the commands; you do not need to rename the local directory.
+## Update a PyPI installation
 
-If your existing clones still use the old repository URLs, update `origin` first:
-
-```bash
-git -C linkerbot-transport remote set-url origin https://github.com/linker-bot/linkerbot-transport.git
-git -C linkerbot-hand-python-sdk remote set-url origin https://github.com/linker-bot/linkerbot-hand-python-sdk.git
-```
-
-Update the current branch of both repositories:
+Activate the environment where the SDK is installed, then run:
 
 ```bash
-# Update the transport source
-git -C linkerbot-transport pull --ff-only
-# Update the hand SDK source
-git -C linkerbot-hand-python-sdk pull --ff-only
+python -m pip install --upgrade linkerbot-hand linkerbot-transport
+python -m pip check
+python -m pip show linkerbot-hand linkerbot-transport
 ```
 
-If Git reports local changes or diverging branches, resolve those issues before continuing.
+This installs the latest compatible published versions of the SDK and Transport. It does not fetch changes that exist only in Git. Restart programs using the SDK after updating.
 
-After updating the source, run the appropriate commands from the current directory to update the SDK in your environment.
+## Update a source installation
 
-## Linux
-
-If originally installed with uv:
-
-```bash
-# Activate the SDK virtual environment
-source py-linkerbot/bin/activate
-# Install both source packages and adapter dependencies
-uv pip install -e "./linkerbot-transport[all]"
-uv pip install -e ./linkerbot-hand-python-sdk
-```
-
-If originally installed with pip:
-
-```bash
-# Activate the SDK virtual environment
-source py-linkerbot/bin/activate
-# Install both source packages and adapter dependencies
-python -m pip install -e "./linkerbot-transport[all]"
-python -m pip install -e ./linkerbot-hand-python-sdk
-```
-
-## Windows PowerShell
-
-```powershell
-# Activate the SDK virtual environment
-.\py-linkerbot\Scripts\Activate.ps1
-# Install both source packages and adapter dependencies
-python -m pip install -e "./linkerbot-transport[all]"
-python -m pip install -e ./linkerbot-hand-python-sdk
-```
-
-After updating the SDK, restart any Python programs that use it.
+For editable installs, follow [Installing from source](./source-install.md#3-update-an-existing-source-installation). That guide covers updating both repositories, old repository URLs and returning to PyPI packages. A package-index upgrade does not update a source checkout.
 
 ## Migrating to minimal samples
 

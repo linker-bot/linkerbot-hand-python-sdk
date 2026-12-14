@@ -35,6 +35,7 @@ from .contracts import (
 )
 from .errors import DiscoveryError
 from .options import MiniCANFDDiscoveryConfig, PythonCANDiscoveryConfig
+from .rs485 import RS485DiscoverySource
 from .socketcan import SocketCANDiscoverySource
 
 
@@ -492,6 +493,7 @@ class PlatformDiscoverySource(CompositeDiscoverySource):
 
     def __init__(self) -> None:
         system = platform.system()
+        sources: dict[str, DiscoverySource]
         if system == "Linux":
             sources = {
                 "socketcan": SocketCANDiscoverySource(),
@@ -505,9 +507,15 @@ class PlatformDiscoverySource(CompositeDiscoverySource):
             }
         else:
             raise DiscoveryError(f"default discovery is unavailable on {system}")
+        sources["rs485"] = RS485DiscoverySource()
         super().__init__(sources)
 
     def enumerate_channels(self, config: DiscoveryConfig) -> DiscoveryEnumeration:
+        if config.backends is None and config.channels is None:
+            config = replace(
+                config,
+                backends=tuple(name for name in self._sources if name != "rs485"),
+            )
         if config.backends is not None or config.channels is None:
             return super().enumerate_channels(config)
         # Global channel names identify the platform adapter. Do not load an

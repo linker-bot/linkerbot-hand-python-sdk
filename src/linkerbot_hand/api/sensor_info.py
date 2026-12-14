@@ -117,10 +117,18 @@ def sensor_info_from_profile(profile: DeviceCapabilities) -> dict[str, SensorInf
         telemetry = profile.telemetry_channel(field.query_channel)
         assert telemetry is not None
         layout = None
-        if telemetry.payload_projection is SampleProjection.TACTILE_MATRIX:
+        if (
+            telemetry.payload_projection is SampleProjection.TACTILE_MATRIX
+            and len(telemetry.shape) == 3
+        ):
             rows, columns = telemetry.shape[-2:]
             layout = tuple((1,) * columns for _ in range(rows))
-        for name in field.sensor_names:
+        for index, name in enumerate(field.sensor_names):
+            if telemetry.max_matrix_cells is not None:
+                layout = None
+                if telemetry.matrix_shapes:
+                    rows, columns = telemetry.matrix_shapes[index]
+                    layout = tuple((1,) * columns for _ in range(rows))
             previous = result.get(name)
             result[name] = SensorInfo(
                 sensor_type=None,

@@ -49,6 +49,7 @@ class DeviceInfo(SampleView):
     pcb_version: VersionField | None = None
     firmware_version: VersionField | None = None
     mechanical_version: VersionField | None = None
+    hand_version: VersionField | None = None
     product_code: str | None = None
     sensor_variant: str | None = None
     adapter_board_version: VersionField | None = None
@@ -82,6 +83,21 @@ class DeviceInfo(SampleView):
                     raise ValidationError(f"{name} must be VersionField or None")
             elif not isinstance(value, str) or not value:
                 raise ValidationError(f"{name} must be a non-empty str or None")
+
+    @property
+    def degrees_of_freedom(self) -> int | None:
+        """Explicit identity evidence; static joint layout is in capabilities."""
+        return self._native("degrees_of_freedom")
+
+    @property
+    def serial_number_parts(self) -> tuple[int, ...] | None:
+        """Original serial components, excluded from default serialization."""
+        return self._native("serial_number_parts")
+
+    @property
+    def identification_method(self) -> str | None:
+        """Explicit discovery evidence, excluded from identity business fields."""
+        return self._native("identification_method")
 
     @property
     def raw_identity(self) -> bytes | tuple[int, ...] | None:

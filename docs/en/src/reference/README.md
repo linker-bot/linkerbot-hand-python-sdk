@@ -1,17 +1,19 @@
 # linkerbot-hand User Manual
 
-`linkerbot-hand` is a Python SDK for connecting to and controlling LinkerHand dexterous hands. It supports L6, O6, L20Lite, L20, O20, L30, and O30.
+`linkerbot-hand` is a Python SDK for connecting to and controlling LinkerHand dexterous hands. It supports L6, O6, L20Lite, L20, O20, L30, and O30, with A30 available as a protocol preview pending hardware validation.
 
 > [!TIP]
 > For your first session, follow this workflow:
 >
-> 1. [Quick Start](./quick-start.md): get the source and install the SDK.
+> 1. [Quick Start](./quick-start.md): install the SDK from PyPI.
 > 2. [Connecting Devices](#connecting-devices): [prepare the communication interface](./connection/prepare.md), then choose [manual connection](./connection/manual.md) or [automatic connection](./connection/automatic.md).
 > 3. [Device Features](#models): choose your model to open its feature guide.
 
 ## Quick Start
 
-[Quick Start](./quick-start.md): get the source, install the SDK, and read device angles.
+[Quick Start](./quick-start.md): install the SDK from PyPI and read device angles.
+
+A30 protocol preview and RS485 support are available starting with version 1.0.1. For SDK development, see [Installing from source](./source-install.md).
 
 ## Connecting Devices
 
@@ -33,6 +35,7 @@ Linux SocketCAN users should [prepare the communication interface](./connection/
 | [O20](./tutorials/o20.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data |
 | [L30](./tutorials/l30.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data, Enabling and Disabling, Device Calibration |
 | [O30](./tutorials/o30.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Current Limits, Reading Sensor Data |
+| [A30 (Protocol Preview)](./tutorials/a30.md) | HOP Classic CAN / CAN FD, 21-Joint Raw Reads/Writes, Limits and Descriptor-Based Tactile Data; Explicit Request ID, Hardware Unverified |
 
 ## Further Information
 
@@ -59,6 +62,7 @@ remains unsupported, even when its sensor type can be read.
 
 ```python
 from dataclasses import asdict
+
 information = hand.get_sensor_info(timeout=1.0)
 print({name: asdict(info) for name, info in information.items()})
 force = hand.get_force(timeout=1.0)  # Reuses information; values are unchanged.
@@ -73,8 +77,8 @@ protocol byte; that byte remains excluded from the touchpoint values.
 ## Temperature units and optional formats
 
 `get_temperatures()` returns `raw`, `meta` and the known `unit` by default.
-`unit` always describes `raw`. Legacy L6, O6, L20Lite, L20 and L30 use
-`degree_celsius`; no duplicate Celsius array is generated.
+`unit` always describes `raw`. Legacy L6, O6, L20Lite, L20 and L30, plus HOP
+[A30](tutorials/a30.md), use `degree_celsius`; no duplicate Celsius array is generated.
 
 ```python
 sample = hand.get_temperatures(timeout=1.0)
@@ -82,7 +86,7 @@ print(sample.raw, sample.unit)  # Original Celsius values, degree_celsius
 
 sample = hand.get_temperatures(timeout=1.0, formats=("fahrenheit",))
 print(sample.raw, sample.unit)  # Unchanged raw values and unit
-print(sample.fahrenheit)       # Converted from the same device reply
+print(sample.fahrenheit)  # Converted from the same device reply
 ```
 
 `formats` accepts `raw` and `fahrenheit`. Conversion runs only when requested
@@ -105,3 +109,4 @@ Discovery's `candidate.device_info` and `hand.get_device_info()` share the publi
 Both `get_normal_force_resultant()` and `NormalForceResultantSample.from_force_sample()` serialize per-sensor `units`, aligned with `raw`. Unknown units remain `None`, and heterogeneous sensor units are not collapsed into one unit.
 
 Independent tactile axis descriptors retain their `x/y/z` names. Read them through `get_force("x", "y", "z")` or default `get_force()`; units come from sensor metadata. `force_x_hz`, `force_y_hz` and `force_z_hz` share the complete tactile query at the highest requested rate. Axes are neither renamed to `fn/fd` nor combined into a fabricated `xyz` field.
+RS485: see [connection and discovery](connection/rs485.md) and [protocol coverage](connection/rs485-coverage.md). After the first complete matrix read, `get_sensor_info()` returns the device-reported layout without acquiring live force data.

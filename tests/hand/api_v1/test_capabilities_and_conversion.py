@@ -92,6 +92,7 @@ def test_supported_model_names_are_canonical_and_stable() -> None:
         "O20",
         "L30",
         "O30",
+        "A30",
     )
 
 
@@ -100,6 +101,8 @@ def test_supported_model_names_are_canonical_and_stable() -> None:
     (
         ("O30", "O30"),
         ("o30", "O30"),
+        ("A30", "A30"),
+        ("a30", "A30"),
         ("L20", "L20"),
         ("l20", "L20"),
         ("L20Lite", "L20Lite"),
@@ -126,6 +129,7 @@ def test_public_model_spellings_return_canonical_capabilities(
         "LHG20",
         "O30-20-001-R-B",
         "O30i-20-001-R-B",
+        "A30-30-001-R-B",
         "LHT20-10-499-L-B-1-D",
     ),
 )

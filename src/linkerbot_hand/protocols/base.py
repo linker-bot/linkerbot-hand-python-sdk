@@ -171,12 +171,17 @@ class IdentityResult:
     capabilities: DeviceCapabilities
     device_info: DeviceInfo
     fingerprint: Hashable
+    configured_identity: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.capabilities, DeviceCapabilities):
             raise ValidationError("capabilities must be DeviceCapabilities")
-        if not self.capabilities.identity.verified:
+        if type(self.configured_identity) is not bool:
+            raise ValidationError("configured_identity must be bool")
+        if not self.capabilities.identity.verified and not self.configured_identity:
             raise ValidationError("identity capabilities must be verified")
+        if self.configured_identity and self.capabilities.identity.verified:
+            raise ValidationError("configured identity must remain unverified")
         if not isinstance(self.device_info, DeviceInfo):
             raise ValidationError("device_info must be DeviceInfo")
         _require_hashable(self.fingerprint, "fingerprint")
