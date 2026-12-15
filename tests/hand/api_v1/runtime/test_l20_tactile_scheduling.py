@@ -35,8 +35,9 @@ def device(request):
 
 
 @pytest.mark.parametrize("query_delay_s", (0.0, 0.02))
+@pytest.mark.parametrize("first_finger_delay_s", (0.0, 0.02))
 def test_tactile_yields_to_complete_angle_write_and_query(
-    device, monkeypatch, query_delay_s
+    device, monkeypatch, query_delay_s, first_finger_delay_s
 ):
     hand, transport = device
     original_send = transport.send
@@ -68,7 +69,12 @@ def test_tactile_yields_to_complete_angle_write_and_query(
             time.sleep(query_delay_s)
         if bytes(message.data) in tuple(bytes((i, 0xC6)) for i in range(0xB1, 0xB6)):
             snapshots.append(hand.get_snapshot().force)
-        return original_send(message)
+        result = original_send(message)
+        if first_finger_delay_s and bytes(message.data) == b"\xb1\xc6":
+            # A slow tactile stage must not reserve a second query after the
+            # command/query pair has already used this boundary's allowance.
+            time.sleep(first_finger_delay_s)
+        return result
 
     monkeypatch.setattr(transport, "send", send)
     force = hand.get_force(timeout=2)

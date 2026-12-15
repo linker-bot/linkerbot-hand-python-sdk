@@ -671,6 +671,7 @@ class DeviceActor:
                 estimated_duration_s: float, observed_duration_s: float | None
             ) -> None:
                 nonlocal reservations
+                command_deadline = self._next_command_at
                 if self._dispatch_interstage_angle_work(
                     runner,
                     next_stage_duration_s=estimated_duration_s,
@@ -679,6 +680,9 @@ class DeviceActor:
                     reservations += 1
                 if (
                     semantic in FORCE_QUERIES
+                    # A dispatched target already consumed this boundary's
+                    # command/query allowance. Keep pure-query reservations.
+                    and self._next_command_at == command_deadline
                     and observed_duration_s is not None
                     and reservations < _MAX_ANGLE_POLL_RESERVATIONS_PER_READ
                     and self._wait_for_interstage_angle_poll(
@@ -799,12 +803,13 @@ class DeviceActor:
             if self._dispatch_one_interstage_angle_transaction(runner):
                 self._raise_if_generation_ended()
                 dispatched += 1
+                command_dispatched = self._next_command_at != previous_command_deadline
                 handoff = (
                     allow_handoff
-                    and self._next_command_at != previous_command_deadline
+                    and command_dispatched
                     and self._polling.angle_command_can_fulfill_feedback
                 )
-                if handoff:
+                if command_dispatched:
                     limit = min(limit, _MAX_INTERSTAGE_COMMAND_TRANSACTIONS)
                 continue
             # ACK wakes a single-in-flight producer, but this actor can reach
