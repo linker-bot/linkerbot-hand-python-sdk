@@ -337,6 +337,31 @@ def test_query_only_boundaries_keep_their_existing_allowance(monkeypatch):
     assert len(dispatched) == 4
 
 
+@pytest.mark.parametrize("command_feedback", (False, True))
+def test_target_arriving_during_queries_uses_the_command_boundary_allowance(
+    monkeypatch, command_feedback
+):
+    actor = object.__new__(DeviceActor)
+    actor._commands = SimpleNamespace(has_pending=lambda _: False)
+    actor._polling = SimpleNamespace(
+        angle_command_can_fulfill_feedback=command_feedback
+    )
+    actor._next_command_at = 0.0
+    dispatched = []
+
+    def dispatch(_runner):
+        dispatched.append(True)
+        if len(dispatched) == 2:
+            # The first dispatch was a query; a newly arrived target runs next.
+            actor._next_command_at += 0.001
+        return True
+
+    monkeypatch.setattr(actor, "_dispatch_one_interstage_angle_transaction", dispatch)
+    monkeypatch.setattr(actor, "_raise_if_generation_ended", lambda: None)
+    actor._dispatch_interstage_angle_work(None, next_stage_duration_s=0.003)
+    assert len(dispatched) == 2
+
+
 def test_active_read_satisfies_the_next_poll_without_creating_backlog() -> None:
     scheduler = PollScheduler(get_declared_capabilities("l6", side="left"))
     scheduler.replace(PollingPlan(angles_hz=10), now=0.0)
