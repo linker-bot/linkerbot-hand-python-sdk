@@ -5,16 +5,16 @@
 激活原先安装 SDK 的环境后执行：
 
 ```bash
-python -m pip install --upgrade linkerbot-hand linkerbot-transport
+python -m pip install --upgrade linkerbot-hand
 python -m pip check
 python -m pip show linkerbot-hand linkerbot-transport
 ```
 
-此操作安装相互兼容的 SDK 和 Transport 最新已发布版本，不会获取只存在于 Git 中的未发布改动。更新后重启使用 SDK 的程序。
+此命令更新到与当前 Python 环境兼容的最新已发布版 SDK，按需更新 Transport，不会获取仅存在于 Git 中的改动。更新后重启使用 SDK 的程序。
 
 ## 更新源码安装
 
-可编辑安装请按[源码安装教程](./source-install.md#3-更新已有源码安装)更新，其中集中说明两个仓库的更新、旧仓库地址及切回 PyPI 的方法。通过包索引升级不会更新源码仓库。
+可编辑安装请按[源码安装教程](./source-install.md#3-更新已有源码安装)更新，其中说明如何更新 SDK、按需更新 Transport 以及切回 PyPI。通过包索引升级不会更新源码仓库。
 
 ## 精简读数接口迁移
 

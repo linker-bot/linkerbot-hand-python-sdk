@@ -2,11 +2,11 @@
 
 需要从源码开发或调试 SDK 时，使用本教程。普通使用直接按[快速开始](./quick-start.md)安装即可。
 
-以下命令使用公开 GitHub 仓库，要求已安装 Python 3.10 或更新版本及 Git。请使用配套的 Hand、Transport 源码。A30 协议预览和 RS485 自 1.0.1 起支持。A30 仍是未经实机验证的协议预览。
+以下命令使用公开 GitHub 仓库，要求已安装 Python 3.10 或更新版本及 Git。A30 协议预览和 RS485 自 1.0.1 起支持。A30 仍是未经实机验证的协议预览。
 
 ## 1. 创建虚拟环境
 
-选择一个空工作目录存放两个仓库和虚拟环境，在该目录执行对应平台的命令。
+选择一个空工作目录存放源码和虚拟环境，在该目录执行对应平台的命令。
 
 Linux：
 
@@ -26,37 +26,52 @@ python -m pip install --upgrade pip
 
 若激活脚本被阻止，后续命令中的 `python` 可替换为 `.\.venv\Scripts\python.exe`。
 
-## 2. 克隆并安装配套源码
+## 2. 克隆并安装 Hand SDK
 
-以下命令可在 Bash 或 PowerShell 中执行，运行位置仍为上述工作目录：
+在上述目录用 Bash 或 PowerShell 执行以下命令。pip 会自动从 PyPI 安装兼容的 Transport：
 
 ```bash
-git clone https://github.com/linker-bot/linkerbot-transport.git
 git clone https://github.com/linker-bot/linkerbot-hand-python-sdk.git
-python -m pip install -e "./linkerbot-transport[all]" -e ./linkerbot-hand-python-sdk
+python -m pip install -e ./linkerbot-hand-python-sdk
 python -m pip check
 python -m pip show linkerbot-hand linkerbot-transport
 ```
 
-两个包均为可编辑安装。`linkerbot-transport[all]` 安装 CAN、CAN FD 和 RS485 的 Python 依赖；适配器驱动与 MiniCANFD 厂商库仍需另行准备。
-
-新克隆默认使用仓库的默认分支。复现某个版本或测试结果时，应先切换到配套的标签或已验证提交，再执行安装命令。开发源码的版本号可能与 PyPI 相同，不能仅凭版本号区分；可记录两个仓库的提交：
+如果还需要修改 Transport，可在同一目录中克隆配套源码，以可编辑模式安装两个包：
 
 ```bash
-git -C linkerbot-transport rev-parse HEAD
+git clone https://github.com/linker-bot/linkerbot-transport.git
+python -m pip install -e ./linkerbot-transport -e ./linkerbot-hand-python-sdk
+python -m pip check
+```
+
+适配器驱动与 MiniCANFD 厂商库仍需另行准备。
+
+新克隆默认使用仓库的默认分支。复现某个版本或测试结果时，应先切换到配套的标签或已验证提交，再执行安装命令。开发源码的版本号可能与 PyPI 相同，不能仅凭版本号区分；可记录所用仓库的提交：
+
+```bash
 git -C linkerbot-hand-python-sdk rev-parse HEAD
+git -C linkerbot-transport rev-parse HEAD  # 仅在已克隆 Transport 时执行
 ```
 
 适配器配置见[准备通信接口](./connection/prepare.md)、[手动连接](./connection/manual.md)及 [RS485 连接](./connection/rs485.md)。随后按[读取首组角度值](./quick-start.md#first-read)验证连接。
 
 ## 3. 更新已有源码安装
 
-激活原来的环境，先停止使用该环境的程序。在两个仓库共同的父目录更新各自的当前分支：
+激活原来的环境，先停止使用该环境的程序。在源码目录的上一级更新当前分支：
+
+```bash
+git -C linkerbot-hand-python-sdk pull --ff-only
+python -m pip install -e ./linkerbot-hand-python-sdk
+python -m pip check
+```
+
+若 Transport 也是可编辑安装，则改用以下命令更新两个仓库：
 
 ```bash
 git -C linkerbot-transport pull --ff-only
 git -C linkerbot-hand-python-sdk pull --ff-only
-python -m pip install -e "./linkerbot-transport[all]" -e ./linkerbot-hand-python-sdk
+python -m pip install -e ./linkerbot-transport -e ./linkerbot-hand-python-sdk
 python -m pip check
 ```
 
@@ -71,10 +86,10 @@ git -C linkerbot-hand-python-sdk remote set-url origin https://github.com/linker
 
 ## 切回 PyPI 安装
 
-在已激活的环境中从包索引重新安装两个包，替换可编辑安装；即使版本号相同也会重新安装：
+在已激活的环境中从 PyPI 重新安装 SDK 及其依赖，替换可编辑安装。即使版本号相同也会重新安装：
 
 ```bash
-python -m pip install --upgrade --force-reinstall linkerbot-hand linkerbot-transport
+python -m pip install --upgrade --force-reinstall linkerbot-hand
 python -m pip check
 ```
 

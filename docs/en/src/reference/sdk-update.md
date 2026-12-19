@@ -5,16 +5,16 @@
 Activate the environment where the SDK is installed, then run:
 
 ```bash
-python -m pip install --upgrade linkerbot-hand linkerbot-transport
+python -m pip install --upgrade linkerbot-hand
 python -m pip check
 python -m pip show linkerbot-hand linkerbot-transport
 ```
 
-This installs the latest compatible published versions of the SDK and Transport. It does not fetch changes that exist only in Git. Restart programs using the SDK after updating.
+This installs the latest compatible SDK release and updates Transport only when needed. It does not fetch changes that exist only in Git. Restart programs using the SDK after updating.
 
 ## Update a source installation
 
-For editable installs, follow [Installing from source](./source-install.md#3-update-an-existing-source-installation). That guide covers updating both repositories, old repository URLs and returning to PyPI packages. A package-index upgrade does not update a source checkout.
+For editable installs, follow [Installing from source](./source-install.md#3-update-an-existing-source-installation). That guide covers updating the SDK, optionally updating Transport and returning to PyPI packages. A package-index upgrade does not update a source checkout.
 
 ## Migrating to minimal samples
 

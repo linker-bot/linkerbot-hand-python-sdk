@@ -28,7 +28,7 @@ python -m pip install --upgrade linkerbot-hand
 
 If PowerShell blocks activation, use `.\.venv\Scripts\python.exe -m pip` in place of `python -m pip`, and run your program with the same interpreter.
 
-`linkerbot-hand` automatically installs a compatible `linkerbot-transport` with CAN / CAN FD Python dependencies. The import name is `linkerbot_hand`. Check the installed packages with:
+Starting with 1.1.0, `linkerbot-hand` automatically installs a compatible version of `linkerbot-transport` and the Python dependencies for CAN, CAN FD and RS485. The import name is `linkerbot_hand`. Check the installed packages with:
 
 ```bash
 python -m pip show linkerbot-hand linkerbot-transport
