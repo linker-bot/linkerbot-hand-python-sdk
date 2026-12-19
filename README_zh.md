@@ -1,6 +1,6 @@
 # 快速开始
 
-[English](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/README.md) | 简体中文
+[English](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/1.1.0/README.md) | 简体中文
 
 ## 1. 从 PyPI 安装
 
@@ -15,6 +15,8 @@ python -m pip install --upgrade linkerbot-hand
 Linux、Windows 的虚拟环境步骤见[快速开始](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/quick-start.md)。需要开发 SDK 时，参阅独立的[源码安装教程](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/source-install.md)。
 
 A30 协议预览和 RS485 自 1.0.1 起支持。
+
+自 1.1.0 起，A30 支持按需读取目标角度。已确认使用 HOP `0.0.4` 的 O30 还支持全关节清错，以及收到清错应答后下发一次目标角度。
 
 ## 2. 配置通信接口
 

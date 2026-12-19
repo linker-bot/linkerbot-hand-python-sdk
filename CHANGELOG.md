@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-19
+
+### Added
+- On O30 devices verified as HOP `0.0.4`, use `clear_faults()` to request a fault clear for all installed joints.
+- Use `force_set_angles(values, percent=False)` on the same devices to validate 20 targets, clear once, then send one angle command only after a matching acknowledgment. Later angle commands stay behind the queued target. A failed clear prevents the angle write; there is no automatic retry. An acknowledgment does not confirm fault resolution or mechanical arrival. Ordinary `set_angles()` still does not clear faults.
+
+### Fixed
+- Enable `get_configured_angles(timeout=1)` on A30 for all 21 joints over Classical CAN and CAN FD. This on-demand read is separate from measured `get_angles()` feedback and adds no background polling.
+
 ## [1.0.1] - 2026-12-14
 
 ### Added
