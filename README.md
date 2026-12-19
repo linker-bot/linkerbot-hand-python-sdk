@@ -1,6 +1,6 @@
 # Quick Start
 
-English | [简体中文](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/README_zh.md)
+English | [简体中文](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/1.1.0/README_zh.md)
 
 ## 1. Install from PyPI
 
@@ -15,6 +15,8 @@ This installs the published SDK, `linkerbot-transport` and its CAN / CAN FD Pyth
 For virtual environment setup on Linux or Windows, see [Quick Start](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/quick-start.md). For SDK development, see [Installing from source](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/source-install.md).
 
 A30 protocol preview and RS485 support are available starting with version 1.0.1.
+
+Starting with 1.1.0, A30 supports on-demand target angle reads. O30 devices verified as HOP `0.0.4` also support clearing faults and sending a single angle target after the clear acknowledgment.
 
 ## 2. Configure the communication interface
 
