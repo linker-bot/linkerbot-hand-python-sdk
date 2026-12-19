@@ -28,7 +28,7 @@ python -m pip install --upgrade linkerbot-hand
 
 若 PowerShell 阻止激活脚本，可将 `python -m pip` 替换为 `.\.venv\Scripts\python.exe -m pip`，并用同一解释器运行程序。
 
-`linkerbot-hand` 自动安装兼容的 `linkerbot-transport` 及 CAN / CAN FD 的 Python 依赖，代码中的导入名为 `linkerbot_hand`。可以检查安装结果：
+自 1.1.0 起，`linkerbot-hand` 默认安装兼容的 `linkerbot-transport` 及 CAN、CAN FD 和 RS485 的 Python 依赖。代码中的导入名为 `linkerbot_hand`。检查安装结果：
 
 ```bash
 python -m pip show linkerbot-hand linkerbot-transport

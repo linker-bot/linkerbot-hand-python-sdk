@@ -24,7 +24,7 @@ def test_runtime_dependency_surface_is_transport_only() -> None:
 def test_transport_dependencies_request_backends_on_compatible_versions() -> None:
     project = _project_metadata()
     for value, extras in (
-        (project["dependencies"][0], {"can", "canfd"}),
+        (project["dependencies"][0], {"all"}),
         (project["optional-dependencies"]["rs485"][0], {"rs485"}),
     ):
         requirement = Requirement(value)

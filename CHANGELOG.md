@@ -11,6 +11,9 @@
 ### Fixed
 - Enable `get_configured_angles(timeout=1)` on A30 for all 21 joints over Classical CAN and CAN FD. This on-demand read is separate from measured `get_angles()` feedback and adds no background polling.
 
+### Changed
+- Installing `linkerbot-hand` now includes the Python dependencies for CAN, CAN FD and RS485 by default. Existing `linkerbot-hand[rs485]` installs remain supported.
+
 ## [1.0.1] - 2026-12-14
 
 ### Added

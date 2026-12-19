@@ -10,7 +10,7 @@
 python -m pip install --upgrade linkerbot-hand
 ```
 
-该命令安装已发布的 SDK，并自动安装 `linkerbot-transport` 及 CAN / CAN FD 的 Python 依赖。代码中使用 `import linkerbot_hand` 导入。
+自 1.1.0 起，这一条命令会自动安装 `linkerbot-transport` 及 CAN、CAN FD 和 RS485 的 Python 依赖。代码中使用 `import linkerbot_hand` 导入。
 
 Linux、Windows 的虚拟环境步骤见[快速开始](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/quick-start.md)。需要开发 SDK 时，参阅独立的[源码安装教程](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/source-install.md)。
 

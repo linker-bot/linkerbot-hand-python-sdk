@@ -10,7 +10,7 @@ Use Python 3.10 or newer. In your Python virtual environment, run:
 python -m pip install --upgrade linkerbot-hand
 ```
 
-This installs the published SDK, `linkerbot-transport` and its CAN / CAN FD Python dependencies. Import the SDK as `linkerbot_hand`.
+Starting with 1.1.0, this command installs `linkerbot-transport` and the Python dependencies for CAN, CAN FD and RS485 by default. Import the SDK as `linkerbot_hand`.
 
 For virtual environment setup on Linux or Windows, see [Quick Start](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/quick-start.md). For SDK development, see [Installing from source](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/source-install.md).
 

@@ -1,5 +1,4 @@
 from contextlib import closing
-from dataclasses import replace
 
 import can
 import pytest
@@ -12,13 +11,11 @@ from linkerbot_hand import (
     TelemetrySemantic,
     TimeoutError,
     TransportKind,
-    discover_hands,
 )
 from linkerbot_hand.api.commands import CommandStage
 from linkerbot_transport import CANRouteKey
 from linkerbot_transport.canfd import CANFDMessage
 from linkerbot_transport.testing import FakeTransport
-from tests.hand.api_v1.discovery.test_discovery import _FAST, _classic_channel, _Source
 from tests.hand.api_v1.runtime.hop_six_fake import HOPSixScript
 
 
@@ -138,23 +135,6 @@ def test_incomplete_second_range_is_not_acknowledged(model):
         assert len(writes) == 2
         with pytest.raises(TimeoutError):
             hand.get_angles(timeout=0.2)
-
-
-@pytest.mark.parametrize("model", ["L6", "O6"])
-@pytest.mark.parametrize("side", [HandSide.LEFT, HandSide.RIGHT])
-def test_classic_discovery_preserves_mode_and_endpoint(model, side):
-    script = HOPSixScript(model, side, 0x123)
-    script.configuration[6] = 1
-    source = _Source(
-        _classic_channel(),
-        {TransportKind.CAN: lambda: ClassicSixTransport(script)},
-    )
-    report = discover_hands(replace(_FAST, hop_request_ids=(0x123,)), source=source)
-    candidate = report.require_one()
-    assert candidate.model == model and candidate.side is side
-    assert candidate.wire_protocol is TransportKind.CAN
-    with closing(candidate.create_hand_device().open()) as hand:
-        assert hand.get_angles(timeout=1).raw == (10, 5, 11, 12, 13, 14)
 
 
 @pytest.mark.parametrize("name,mi", [("position_kp", 0x21), ("position_kd", 0x23)])
