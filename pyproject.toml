@@ -8,7 +8,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Linkerbot" }]
 dependencies = [
-  "linkerbot-transport[can,canfd]>=1.0.1,<2.0.0",
+  "linkerbot-transport[all]>=1.0.1,<2.0.0",
 ]
 classifiers = [
   "Intended Audience :: Developers",
