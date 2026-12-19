@@ -303,7 +303,21 @@ def _identity_result(
         supported_interfaces=supported_interfaces,
         reported_side=reported_side,
     )
-    verified = replace(declared, identity=verified_identity)
+    operations = declared.operations
+    if declared.model == "O30" and protocol_version != "0.0.4":
+        # Older HOP revisions assign 0x0C to a different register. Leave
+        # discovery and ordinary operations available, but never write it.
+        operations = replace(
+            operations,
+            clear_faults=False,
+            force_set_angles=False,
+            acknowledged_operations=tuple(
+                op
+                for op in operations.acknowledged_operations
+                if op not in ("clear_faults", "force_set_angles")
+            ),
+        )
+    verified = replace(declared, identity=verified_identity, operations=operations)
     info = DeviceInfo(
         model=verified.model,
         serial_number=device_uid,

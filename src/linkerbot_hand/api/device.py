@@ -8,6 +8,7 @@ from time import monotonic
 
 from ..capabilities.force import default_force_fields
 from ..capabilities.types import CommandSemantic, TelemetrySemantic
+from ..conversion.values import percent_to_raw_values, validate_command_values
 from . import _readings as cached
 from ._device_core import _coerce_timeout, _DeviceCore
 from ._force import merge_force_samples
@@ -117,6 +118,31 @@ class HandDevice(_DeviceCore):
             values,
             operation="set_percent_angles",
         )
+
+    def force_set_angles(
+        self, values: Iterable[RawNumber], *, percent: bool = False
+    ) -> CommandHandle:
+        """Clear all joint faults once, then send one validated angle target.
+
+        The clear response gates the angle write, without a fault recheck or
+        retry. An ACK confirms protocol delivery, not that a fault disappeared
+        or the hand reached its target. Values are raw unless percent=True.
+        """
+        operation = "force_set_angles"
+        profile = self._get_profile()
+        angles = profile.command(CommandSemantic.ANGLES)
+        if not profile.operations.force_set_angles or angles is None:
+            self._raise_unsupported(operation)
+        if not isinstance(percent, bool):
+            raise ValidationError("percent must be bool")
+        normalized = (
+            percent_to_raw_values(
+                values, angles, operation=operation, model=profile.model
+            )
+            if percent
+            else validate_command_values(values, angles, label="angles")
+        )
+        return self._require_runtime(operation).operate(operation, values=normalized)
 
     def get_angles(
         self, timeout: float, *, formats: Iterable[str] = ("raw",)

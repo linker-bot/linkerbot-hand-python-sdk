@@ -2,7 +2,6 @@
 
 from ...api._readings import RawNumber
 from ...api.enums import HandSide
-from ...api.errors import UnsupportedOperationError
 from ...capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
 from ..base import ProtocolTransaction
 from ..hop.backend import HOPBackend
@@ -11,7 +10,7 @@ from ..hop.management import (
     configuration_write,
     save_transaction,
 )
-from .control import command_transaction
+from .control import command_transaction, fault_operation_transaction
 from .framing import addressing_for_side
 from .telemetry import read_transaction
 
@@ -54,11 +53,17 @@ class O30ProtocolBackend(HOPBackend):
         return read_transaction(semantic, capabilities, self._addressing)
 
     def operation_transaction(
-        self, operation: str, capabilities: DeviceCapabilities
+        self,
+        operation: str,
+        capabilities: DeviceCapabilities,
+        *,
+        values: tuple[RawNumber, ...] = (),
     ) -> ProtocolTransaction:
         if operation == "save_parameters":
             return save_transaction(self._addressing)
-        raise UnsupportedOperationError(f"O30 does not support {operation}")
+        return fault_operation_transaction(
+            operation, values, capabilities, self._addressing
+        )
 
     def can_configuration_transaction(self) -> ProtocolTransaction:
         return configuration_transaction(self._addressing)

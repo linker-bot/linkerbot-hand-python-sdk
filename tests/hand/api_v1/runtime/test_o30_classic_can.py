@@ -142,6 +142,33 @@ def test_middle_stage_failure_stops_sends_and_does_not_publish_partial_vector(fa
         hand.close()
 
 
+@pytest.mark.parametrize("drop_si", [None, 10])
+def test_classic_force_angles_gates_entire_pose_on_all_clear_ranges(drop_si):
+    hand, transport = make_hand(drop_write_si=drop_si)
+    try:
+        hand.open()
+        transport.requests.clear()
+        handle = hand.force_set_angles((17,) * 20)
+        stage = handle.wait(timeout=2)
+        frames = [bytes(m.data) for m in transport.requests]
+        assert handle.sent_frames == len(frames)
+        clear = [
+            bytes((0x0C, si, 5)) + encode_v25((1,) * 20)[si : si + 5]
+            for si in range(0, 25, 5)
+        ]
+        if drop_si is not None:
+            assert stage is CommandStage.FAILED
+            assert frames == clear[:3]
+        else:
+            assert stage is CommandStage.ACKNOWLEDGED
+            assert frames == clear + [
+                bytes((0x01, si, 5)) + encode_v25((17,) * 20)[si : si + 5]
+                for si in range(0, 25, 5)
+            ]
+    finally:
+        hand.close()
+
+
 @pytest.mark.parametrize("sensor", ["NO_SENSOR", "TASHAN_GATHER", "TSSP_JZG"])
 def test_classic_lifecycle_whole_hand_write_and_sensor_fragments(sensor):
     hand, _transport = make_hand(O30DeviceScript(sensor_variant=sensor))
