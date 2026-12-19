@@ -180,6 +180,7 @@ class OperationCapabilities:
     acknowledged_operations: tuple[str, ...] = ()
     read_can_configuration: bool = False
     write_can_configuration: bool = False
+    force_set_angles: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -187,6 +188,7 @@ class OperationCapabilities:
             "write_can_configuration",
             "read_device_info",
             "clear_faults",
+            "force_set_angles",
             "enable",
             "disable",
             "calibrate",

@@ -28,6 +28,7 @@ _WRITABLE_OBJECTS = {
     codec.MI_STALL_TIME,
     codec.MI_STALL_THRESHOLD,
     codec.MI_STALL_HOLD_CURRENT,
+    codec.MI_FAULT,
 }
 
 # MI 0x31 sensor-command object sub-indices (0.0.4 layout).
@@ -219,6 +220,13 @@ class O30DeviceScript:
         if any(value[index] for index in (1, 2, 3, 4, 15)):
             return (self._error(sub_index, 0x40),)
         self.targets[main_index] = value
+        if main_index == codec.MI_FAULT:
+            # A clear mask is a command, not a vector of new fault codes.
+            value = bytes(
+                0 if clear == 1 else code
+                for clear, code in zip(value, self.actual[main_index], strict=True)
+            )
+            self.actual[main_index] = value
         if main_index == codec.MI_POSITION:
             self.actual[main_index] = value
         return (self._response(main_index, sub_index, value, rts=rts),)

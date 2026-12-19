@@ -190,16 +190,20 @@ class CommandIngress:
         operation: str,
         *,
         ack_support: AckSupport,
+        values: tuple[RawNumber, ...] = (),
     ) -> CommandHandle:
         """Accept one discrete operation into the shared bounded FIFO."""
 
         if not isinstance(operation, str) or not operation:
             raise ValidationError("operation must be a non-empty str")
+        if bool(values) != (operation == "force_set_angles"):
+            raise ValidationError("only force_set_angles requires operation values")
         return self._submit(
             family=CommandFamily.DISCRETE_OPERATION,
             policy=SchedulingPolicy.FIFO,
             ack_support=ack_support,
             operation=operation,
+            values=values,
         )
 
     def _submit(
@@ -271,24 +275,39 @@ class CommandIngress:
                     raise RuntimeError("command FIFO changed while locked")
             return command
 
-    def take_latest(self, family: CommandFamily) -> ScheduledCommand | None:
-        """Temporarily take one newer target for transport-level replacement."""
-
+    def _can_take_latest_locked(self, family: CommandFamily) -> bool:
         if not isinstance(family, CommandFamily):
             raise ValidationError("family must be CommandFamily")
         if scheduling_policy_for(family) is not SchedulingPolicy.LATEST:
             raise ValidationError("family does not use latest scheduling")
-        with self._lock:
-            candidate = self._latest.get(family)
-            if candidate is not None and any(
+        candidate = self._latest.get(family)
+        # Feedback-priority dispatch and transport replacement must not jump
+        # over a mode transition or an earlier forced pose.
+        return candidate is not None and not any(
+            command.sequence < candidate.sequence
+            and (
                 command.family is CommandFamily.TORQUE_TARGET
-                and command.sequence < candidate.sequence
-                for command in self._fifo
-            ):
-                # Feedback-priority angle dispatch and transport replacement
-                # must not jump over a queued mode transition.
+                or (
+                    family is CommandFamily.ANGLE_TARGET
+                    and command.operation == "force_set_angles"
+                )
+            )
+            for command in self._fifo
+        )
+
+    def can_take_latest(self, family: CommandFamily) -> bool:
+        """A queued target behind a FIFO barrier cannot run between read stages."""
+
+        with self._lock:
+            return self._can_take_latest_locked(family)
+
+    def take_latest(self, family: CommandFamily) -> ScheduledCommand | None:
+        """Temporarily take one newer target for transport-level replacement."""
+
+        with self._lock:
+            if not self._can_take_latest_locked(family):
                 return None
-            return self._latest.pop(family, None)
+            return self._latest.pop(family)
 
     def restore_latest(self, command: ScheduledCommand) -> bool:
         """Restore a target when its prior transport job was already claimed.

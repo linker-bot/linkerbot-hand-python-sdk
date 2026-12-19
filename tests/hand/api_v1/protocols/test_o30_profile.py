@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import can
 import pytest
 
 from linkerbot_hand.api import (
@@ -10,6 +13,7 @@ from linkerbot_hand.api import (
     IdentityMismatchError,
     ProtocolError,
     UnsupportedFirmwareError,
+    UnsupportedOperationError,
 )
 from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.capabilities.types import CommandSemantic, TelemetrySemantic
@@ -376,6 +380,96 @@ def test_o30_command_is_one_v25_frame_and_waits_for_correlated_ack() -> None:
     assert isinstance(acknowledged.result, SamplePayload)
     assert acknowledged.result.raw == (0,) * 20
     assert acknowledged.result.origin is DataOrigin.DEVICE_COMMAND_FEEDBACK
+
+
+@pytest.mark.parametrize("operation", ["clear_faults", "force_set_angles"])
+def test_o30_fault_writes_require_verified_004_and_enabled_operation(operation):
+    backend = O30ProtocolBackend(HandSide.RIGHT)
+    caps = _consume_identity().capabilities
+    values = (50,) * 20 if operation == "force_set_angles" else ()
+    assert operation in caps.operations.acknowledged_operations
+    assert "save_parameters" in caps.operations.acknowledged_operations
+    for identity in (
+        replace(caps.identity, verified=False),
+        replace(caps.identity, protocol_version="0.0.3"),
+        replace(caps.identity, protocol_version="9.9.9"),
+    ):
+        with pytest.raises(UnsupportedOperationError):
+            backend.operation_transaction(
+                operation, replace(caps, identity=identity), values=values
+            )
+    disabled = replace(
+        caps.operations, acknowledged_operations=(), **{operation: False}
+    )
+    with pytest.raises(UnsupportedOperationError):
+        backend.operation_transaction(
+            operation, replace(caps, operations=disabled), values=values
+        )
+
+
+def test_o30_clear_uses_only_installed_slots_and_waits_for_a_full_reply() -> None:
+    backend = O30ProtocolBackend(HandSide.RIGHT)
+    tx = backend.operation_transaction("clear_faults", _consume_identity().capabilities)
+    request = tx.request_messages[0]
+    assert isinstance(request, CANFDMessage)
+    assert request.data == bytes.fromhex(
+        "0C 00 19  01 00 00 00 00  01 01 01 01 01  01 01 01 01 01"
+        " 00 01 01 01 01  01 01 01 01 01"
+    )
+    assert not tx.consume(_response(0x0C, 0, bytes(25), rts=True)).matched
+    assert not tx.consume(_response(MI_POSITION, 0, bytes(25))).matched
+    partial = tx.consume(_response(0x0C, 0, bytes(24)))
+    assert partial.matched and not partial.complete and not partial.acknowledged
+    reply = tx.consume(_response(0x0C, 24, b"\x04"))
+    assert reply.complete and reply.acknowledged
+    assert reply.result is None and not reply.publications
+    assert tx.build_next_transaction() is None
+
+
+def test_o30_force_angles_validates_target_before_clear_and_propagates_errors():
+    backend = O30ProtocolBackend(HandSide.RIGHT)
+    caps = _consume_identity().capabilities
+    with pytest.raises(ProtocolError):
+        backend.operation_transaction("force_set_angles", caps, values=(256,) * 20)
+    tx = backend.operation_transaction("force_set_angles", caps, values=(23,) * 20)
+    with pytest.raises(ProtocolError, match="register is not writable"):
+        tx.consume(_response(0x4F, 3, b"\x04"))
+
+
+@pytest.mark.parametrize("can_fd", [True, False])
+def test_o30_force_angles_chains_clear_then_normal_angle_feedback(can_fd):
+    backend = O30ProtocolBackend(HandSide.RIGHT, can_fd=can_fd)
+    caps = _consume_identity().capabilities
+    target = tuple(range(20))
+    tx = backend.operation_transaction("force_set_angles", caps, values=target)
+    size = 25 if can_fd else 5
+    for mi, values in ((0x0C, (1,) * 20), (MI_POSITION, target)):
+        wire = encode_v25(values)
+        for start in range(0, 25, size):
+            assert tx is not None and tx.terminal_acknowledges_command
+            (request,) = tx.request_messages
+            assert isinstance(request, (CANFDMessage, can.Message))
+            header = bytes((mi, start, size))
+            assert bytes(request.data) == header + wire[start : start + size]
+            response = (
+                _response(mi, start, bytes(size))
+                if can_fd
+                else can.Message(
+                    arbitration_id=RESPONSE_ID,
+                    data=header + bytes(size),
+                    is_extended_id=False,
+                )
+            )
+            reply = tx.consume(response)
+            assert reply.complete and reply.acknowledged
+            if mi == MI_POSITION and start + size == 25:
+                assert isinstance(reply.result, SamplePayload)
+                assert reply.result.raw == (0,) * 20
+                assert reply.result.origin is DataOrigin.DEVICE_COMMAND_FEEDBACK
+            else:
+                assert reply.result is None
+            tx = tx.build_next_transaction()
+    assert tx is None
 
 
 def test_o30_device_error_object_is_a_communication_error() -> None:

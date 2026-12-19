@@ -15,10 +15,12 @@ from ...capabilities.types import (
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from .codec import (
     MI_CURRENT,
+    MI_FAULT,
     MI_POSITION,
     MI_SPEED,
     MI_STALL_HOLD_CURRENT,
     MI_STALL_TIME,
+    PUBLIC_JOINT_COUNT,
     WIRE_SLOT_COUNT,
     decode_v25,
     encode_v25,
@@ -61,9 +63,57 @@ def command_transaction(
         raise UnsupportedOperationError(
             f"O30 has no protocol command for {semantic.value}"
         ) from error
-    main_index = command.main_index
     raw = _validated_values(values, semantic, capabilities)
-    payload = encode_v25(raw)
+    return _write_v25(
+        ("command", semantic), command, encode_v25(raw), capabilities, addressing
+    )
+
+
+def fault_operation_transaction(
+    operation: str,
+    values: tuple[RawNumber, ...],
+    capabilities: DeviceCapabilities,
+    addressing: HOPAddressing,
+) -> ProtocolTransaction:
+    """Clear installed joints, optionally followed by one ordinary angle command."""
+
+    if operation not in ("clear_faults", "force_set_angles") or not getattr(
+        capabilities.operations, operation
+    ):
+        raise UnsupportedOperationError(f"O30 does not support {operation}")
+    # On HOP 0.0.3 the same index controls valid joints, not faults.
+    identity = capabilities.identity
+    if not identity.verified or identity.protocol_version != "0.0.4":
+        raise UnsupportedOperationError(f"O30 {operation} requires verified HOP 0.0.4")
+
+    following = None
+    if operation == "force_set_angles":
+        # Validate and encode the entire target before allowing any clear to run.
+        following = command_transaction(
+            CommandSemantic.ANGLES, values, capabilities, addressing
+        )
+    elif values:
+        raise ProtocolError("O30 clear_faults does not take values")
+    return _write_v25(
+        ("operation", operation),
+        _CommandObject(MI_FAULT),
+        encode_v25((1,) * PUBLIC_JOINT_COUNT),
+        capabilities,
+        addressing,
+        following=following,
+    )
+
+
+def _write_v25(
+    key: tuple[str, str],
+    command: _CommandObject,
+    payload: bytes,
+    capabilities: DeviceCapabilities,
+    addressing: HOPAddressing,
+    *,
+    following: ProtocolTransaction | None = None,
+) -> ProtocolTransaction:
+    main_index = command.main_index
     fragment_size = WIRE_SLOT_COUNT if addressing.can_fd else 5
     feedback_bytes = bytearray(WIRE_SLOT_COUNT)
 
@@ -84,7 +134,7 @@ def command_transaction(
                 return ResponseProgress(matched=matched)
             feedback_bytes[start:end] = complete
             feedback = None
-            if final and semantic is CommandSemantic.ANGLES:
+            if final and main_index == MI_POSITION:
                 # Publish a complete vector only after all ranges acknowledge.
                 # Segmented writes and the returned states are not simultaneous.
                 returned = decode_v25(bytes(feedback_bytes))
@@ -98,7 +148,7 @@ def command_transaction(
             )
 
         return ProtocolTransaction(
-            key=("command", semantic),
+            key=key,
             correlation_key=("hop", addressing.response_id),
             request_messages=(
                 build_write_message(
@@ -116,6 +166,7 @@ def command_transaction(
             response_consumer=consume,
             response_acknowledges_command=True,
             late_response_guard_s=0.01,
+            next_transaction=following if final else None,
             next_transaction_factory=None if final else lambda: stage(end),
         )
 
@@ -144,4 +195,4 @@ def _validated_values(
     return values
 
 
-__all__ = ["command_transaction"]
+__all__ = ["command_transaction", "fault_operation_transaction"]

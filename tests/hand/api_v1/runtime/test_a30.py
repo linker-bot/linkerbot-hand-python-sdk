@@ -12,6 +12,7 @@ from linkerbot_hand import (
     ErrorCode,
     HandDevice,
     HandSide,
+    PollingPlan,
     TelemetrySemantic,
     TimeoutError,
     TransportKind,
@@ -32,6 +33,7 @@ _INSTALLED_SLOTS = (0, *range(5, 25))
 _SENSOR_NAMES = ("thumb", "index", "middle", "ring", "pinky")
 _READS = (
     ("angles", 0x01, False, "angles"),
+    ("configured_angles", 0x01, True, "configured_angles"),
     ("speeds", 0x02, False, "measured_speeds"),
     ("configured_speeds", 0x02, True, "configured_speeds"),
     ("configured_accelerations", 0x03, True, "configured_accelerations"),
@@ -156,6 +158,34 @@ def test_all_queries_select_actual_or_configured_view(
         assert [
             bytes(message.data) for message in script.sent_messages[before:]
         ] == expected_requests
+
+
+@pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
+def test_configured_angles_are_independent_of_angle_feedback_and_polling(classic):
+    script, _, hand = make_hand(classic=classic)
+    # A captured 81 00 24 target has non-zero values only at SI 6 through 9.
+    script.targets[1] = bytes(6) + b"\x90" * 4 + bytes(26)
+    with closing(hand.open()):
+        initial = hand.get_snapshot()
+        assert initial.configured_angles is None
+        target = hand.get_configured_angles(timeout=2)
+        assert target.raw == (0, 0, 144, 144, 144, 144) + (0,) * 15
+        assert target.unit == "count"
+        assert hand.get_snapshot().angles == initial.angles
+
+        updated = (*target.raw[:2], 145, *target.raw[3:])
+        assert hand.set_angles(updated).wait(timeout=2) is CommandStage.ACKNOWLEDGED
+        feedback = hand.get_snapshot()
+        assert feedback.angles.raw == initial.angles.raw != updated
+        assert feedback.configured_angles == target
+        before = script.read_counts[(1, True)]
+        hand.start_polling(PollingPlan(angles_hz=10))
+        wait_until(lambda: hand.get_snapshot().angles.meta != feedback.angles.meta)
+        hand.stop_polling()
+        assert script.read_counts[(1, True)] == before
+        assert hand.get_snapshot().configured_angles == target
+        assert hand.get_configured_angles(timeout=2).raw == updated
+        assert hand.get_snapshot().angles.raw == initial.angles.raw
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
@@ -521,6 +551,7 @@ def test_missing_baseline_reply_never_opens_a_ready_device(classic):
     "semantic,main_index,rts",
     [
         (TelemetrySemantic.ANGLES, 1, False),
+        (TelemetrySemantic.CONFIGURED_ANGLES, 1, True),
         (TelemetrySemantic.CURRENT_LIMITS, 4, True),
         (TelemetrySemantic.VOLTAGE_LIMITS, 5, True),
     ],

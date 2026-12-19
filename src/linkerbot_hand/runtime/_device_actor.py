@@ -6,9 +6,9 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
+from typing import Protocol, cast
 
-from ..api._readings import ForceSample
+from ..api._readings import ForceSample, RawNumber
 from ..api.can_configuration import CANConfiguration
 from ..api.commands import AckSupport, CommandFamily, CommandStage
 from ..api.config import DeviceConfig, PollingPlan
@@ -63,6 +63,18 @@ _MAX_INTERSTAGE_ANGLE_TRANSACTIONS = 4
 _MAX_INTERSTAGE_COMMAND_TRANSACTIONS = 2
 _MAX_ANGLE_COMMAND_HANDOFF_S = 0.00015
 _MAX_ANGLE_POLL_RESERVATIONS_PER_READ = 2
+
+
+class _ValueOperationBackend(Protocol):
+    """Optional extension for a discrete operation carrying a validated target."""
+
+    def operation_transaction(
+        self,
+        operation: str,
+        capabilities: DeviceCapabilities,
+        *,
+        values: tuple[RawNumber, ...],
+    ) -> ProtocolTransaction: ...
 
 
 @dataclass(slots=True)
@@ -348,7 +360,7 @@ class DeviceActor:
             now = self._clock.monotonic()
             angle_command_ready = (
                 now >= self._next_command_at
-                and self._commands.has_pending(CommandFamily.ANGLE_TARGET)
+                and self._commands.can_take_latest(CommandFamily.ANGLE_TARGET)
                 and self._polling.angle_command_can_fulfill_feedback
             )
             canceled_angle_poll = angle_command_ready and (
@@ -565,18 +577,21 @@ class DeviceActor:
         command: ScheduledCommand,
         capabilities: DeviceCapabilities,
     ) -> ProtocolTransaction:
-        transaction = (
-            self._backend.command_transaction(
+        if command.semantic is not None:
+            transaction = self._backend.command_transaction(
                 command.semantic,
                 command.values,
                 capabilities,
             )
-            if command.semantic is not None
-            else self._backend.operation_transaction(
-                command.operation or "",
-                capabilities,
+        elif command.values:
+            backend = cast(_ValueOperationBackend, self._backend)
+            transaction = backend.operation_transaction(
+                command.operation or "", capabilities, values=command.values
             )
-        )
+        else:
+            transaction = self._backend.operation_transaction(
+                command.operation or "", capabilities
+            )
         expects_ack = command.handle.ack_support is AckSupport.SUPPORTED
         if transaction.terminal_acknowledges_command != expects_ack:
             raise ProtocolError("transaction ACK behavior disagrees with capability")
@@ -795,7 +810,7 @@ class DeviceActor:
         reserved = False
         limit = (
             _MAX_INTERSTAGE_COMMAND_TRANSACTIONS
-            if self._commands.has_pending(CommandFamily.ANGLE_TARGET)
+            if self._commands.can_take_latest(CommandFamily.ANGLE_TARGET)
             else _MAX_INTERSTAGE_ANGLE_TRANSACTIONS
         )
         while dispatched < limit:
@@ -866,7 +881,7 @@ class DeviceActor:
             # stop cannot be lost between the predicate and the interruptible wait.
             self._wake.clear()
             now = self._clock.monotonic()
-            pending = self._commands.has_pending(CommandFamily.ANGLE_TARGET)
+            pending = self._commands.can_take_latest(CommandFamily.ANGLE_TARGET)
             if handoff_s and not self._polling.angle_command_can_fulfill_feedback:
                 return False
             if pending:
@@ -912,7 +927,7 @@ class DeviceActor:
             # sample sooner. Do not keep it waiting for the fallback query tick.
             command_pending = (
                 self._polling.angle_command_can_fulfill_feedback
-                and self._commands.has_pending(CommandFamily.ANGLE_TARGET)
+                and self._commands.can_take_latest(CommandFamily.ANGLE_TARGET)
             )
             if command_pending and now >= self._next_command_at:
                 return True
@@ -929,7 +944,7 @@ class DeviceActor:
 
         runner.raise_if_interrupted()
         now = self._clock.monotonic()
-        command_ready = now >= self._next_command_at and self._commands.has_pending(
+        command_ready = now >= self._next_command_at and self._commands.can_take_latest(
             CommandFamily.ANGLE_TARGET
         )
         command_fulfills_due_sample = (

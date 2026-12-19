@@ -255,7 +255,7 @@ def test_stage_reservation_waits_until_due_and_does_not_chase_a_new_plan(change)
     actor._clock = SimpleNamespace(monotonic=lambda: now[0], wait=wait)
     actor._wake = Event()
     actor._polling = scheduler
-    actor._commands = SimpleNamespace(has_pending=lambda _: False)
+    actor._commands = SimpleNamespace(can_take_latest=lambda _: False)
     actor._next_command_at = 0.0
     runner = SimpleNamespace(raise_if_interrupted=lambda: None)
     assert actor._wait_for_interstage_angle_poll(runner, stage_duration_s=0.0013) is (
@@ -282,7 +282,7 @@ def test_close_interrupts_a_stage_reservation_before_it_can_dispatch():
     actor._clock = SimpleNamespace(monotonic=lambda: 0.0009, wait=wait)
     actor._wake = Event()
     actor._polling = scheduler
-    actor._commands = SimpleNamespace(has_pending=lambda _: False)
+    actor._commands = SimpleNamespace(can_take_latest=lambda _: False)
     actor._next_command_at = 0.0
     with pytest.raises(ClosedError, match="test close"):
         actor._wait_for_interstage_angle_poll(
@@ -294,7 +294,7 @@ def test_close_interrupts_a_stage_reservation_before_it_can_dispatch():
 @pytest.mark.parametrize("ready", [(True, True, True), (True, False)])
 def test_interstage_targets_cannot_keep_outer_read_waiting(monkeypatch, ready):
     actor = object.__new__(DeviceActor)
-    actor._commands = SimpleNamespace(has_pending=lambda family: True)
+    actor._commands = SimpleNamespace(can_take_latest=lambda family: True)
     actor._next_command_at = 0.0
     dispatched = []
     outcomes = iter(ready)
@@ -321,7 +321,7 @@ def test_interstage_targets_cannot_keep_outer_read_waiting(monkeypatch, ready):
 
 def test_query_only_boundaries_keep_their_existing_allowance(monkeypatch):
     actor = object.__new__(DeviceActor)
-    actor._commands = SimpleNamespace(has_pending=lambda family: False)
+    actor._commands = SimpleNamespace(can_take_latest=lambda family: False)
     actor._next_command_at = 0.0
     dispatched = []
 
@@ -342,7 +342,7 @@ def test_target_arriving_during_queries_uses_the_command_boundary_allowance(
     monkeypatch, command_feedback
 ):
     actor = object.__new__(DeviceActor)
-    actor._commands = SimpleNamespace(has_pending=lambda _: False)
+    actor._commands = SimpleNamespace(can_take_latest=lambda _: False)
     actor._polling = SimpleNamespace(
         angle_command_can_fulfill_feedback=command_feedback
     )
@@ -574,7 +574,7 @@ def test_stop_prevents_new_poll_claims_and_idle_tracks_started_work() -> None:
 
 def test_single_inflight_producer_gets_one_bounded_handoff_after_ack(monkeypatch):
     actor = object.__new__(DeviceActor)
-    actor._commands = SimpleNamespace(has_pending=lambda _: True)
+    actor._commands = SimpleNamespace(can_take_latest=lambda _: True)
     actor._polling = SimpleNamespace(angle_command_can_fulfill_feedback=True)
     actor._next_command_at = 0.0
     outcomes = iter((True, False, True))
@@ -608,7 +608,7 @@ def test_ack_handoff_has_one_fixed_deadline_and_is_interruptible(mode):
     running = [True]
     closed = [False]
     waits = []
-    actor._commands = SimpleNamespace(has_pending=lambda _: pending[0])
+    actor._commands = SimpleNamespace(can_take_latest=lambda _: pending[0])
     actor._polling = SimpleNamespace()
 
     class Polling:
@@ -655,7 +655,7 @@ def test_ack_handoff_has_one_fixed_deadline_and_is_interruptible(mode):
 
 def test_ack_handoff_never_waits_past_a_shorter_tactile_stage():
     actor = object.__new__(DeviceActor)
-    actor._commands = SimpleNamespace(has_pending=lambda _: False)
+    actor._commands = SimpleNamespace(can_take_latest=lambda _: False)
     actor._polling = SimpleNamespace(angle_command_can_fulfill_feedback=True)
     actor._wake = Event()
     actor._next_command_at = 0.0
@@ -687,7 +687,7 @@ def test_fallback_reservation_wakes_for_new_command_without_delaying_its_ack(pol
     pending = [False]
     waits = []
     actor._polling = scheduler
-    actor._commands = SimpleNamespace(has_pending=lambda _: pending[0])
+    actor._commands = SimpleNamespace(can_take_latest=lambda _: pending[0])
     actor._next_command_at = 0.00098
     actor._wake = Event()
 

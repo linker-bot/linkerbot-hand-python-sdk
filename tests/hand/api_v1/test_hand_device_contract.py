@@ -56,6 +56,7 @@ _PUBLIC_METHODS = (
     "stop_polling",
     "set_angles",
     "set_percent_angles",
+    "force_set_angles",
     "get_angles",
     "set_speeds",
     "get_speeds",
@@ -722,6 +723,19 @@ def test_values_parameters_accept_general_iterables() -> None:
 
     assert factory.runtime is not None
     assert factory.runtime.submissions[-1][1] == (0, 1, 2, 3, 4, 5)
+
+
+def test_force_set_angles_does_not_fall_back_to_separate_operations():
+    factory = RuntimeFactory()
+    # L6 supports both constituent calls, but not this compound transaction.
+    hand = make_device(model="l6", runtime_factory=factory).open()
+    try:
+        with pytest.raises(UnsupportedOperationError, match="force_set_angles"):
+            hand.force_set_angles([0] * 6)
+        assert factory.runtime is not None
+        assert not factory.runtime.operations and not factory.runtime.submissions
+    finally:
+        hand.close()
 
 
 def test_public_facade_contains_no_second_calling_style() -> None:

@@ -125,6 +125,7 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
             device_measured=False,
         )
         for semantic in (
+            TelemetrySemantic.CONFIGURED_ANGLES,
             TelemetrySemantic.VOLTAGE_LIMITS,
             TelemetrySemantic.TEMPERATURE_LIMITS,
         )

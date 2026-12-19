@@ -111,6 +111,16 @@ def declared_capabilities(side: HandSide) -> DeviceCapabilities:
             if item.semantic not in excluded_telemetry
         ),
         stall_protection=replace(profile.stall_protection, threshold=None),
+        operations=replace(
+            profile.operations,
+            clear_faults=True,
+            force_set_angles=True,
+            acknowledged_operations=(
+                *profile.operations.acknowledged_operations,
+                "clear_faults",
+                "force_set_angles",
+            ),
+        ),
     )
 
 
