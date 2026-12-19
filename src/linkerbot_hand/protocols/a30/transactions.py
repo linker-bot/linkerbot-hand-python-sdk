@@ -27,6 +27,7 @@ _COMMANDS = {
 }
 _READS = {
     TelemetrySemantic.ANGLES: (0x01, False),
+    TelemetrySemantic.CONFIGURED_ANGLES: (0x01, True),
     TelemetrySemantic.MEASURED_SPEEDS: (0x02, False),
     TelemetrySemantic.CONFIGURED_SPEEDS: (0x02, True),
     TelemetrySemantic.CONFIGURED_ACCELERATIONS: (0x03, True),
