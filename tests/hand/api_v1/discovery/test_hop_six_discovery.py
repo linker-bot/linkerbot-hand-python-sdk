@@ -18,8 +18,32 @@ from linkerbot_hand import (
 )
 from tests.hand.api_v1.runtime.hop_six_fake import HOPSixScript
 from tests.hand.api_v1.runtime.o30_canfd_fake import ScriptedO30Transport
+from tests.hand.api_v1.runtime.test_o6_classic_can import ClassicSixTransport
 
-from .test_discovery import _FAST, _empty_transport, _fd_channel, _Source
+from .test_discovery import (
+    _FAST,
+    _classic_channel,
+    _empty_transport,
+    _fd_channel,
+    _Source,
+)
+
+
+@pytest.mark.parametrize("model", ["L6", "O6"])
+@pytest.mark.parametrize("side", [HandSide.LEFT, HandSide.RIGHT])
+def test_classic_discovery_preserves_mode_and_endpoint(model, side):
+    script = HOPSixScript(model, side, 0x123)
+    script.configuration[6] = 1
+    source = _Source(
+        _classic_channel(),
+        {TransportKind.CAN: lambda: ClassicSixTransport(script)},
+    )
+    report = discover_hands(replace(_FAST, hop_request_ids=(0x123,)), source=source)
+    candidate = report.require_one()
+    assert candidate.model == model and candidate.side is side
+    assert candidate.wire_protocol is TransportKind.CAN
+    with closing(candidate.create_hand_device().open()) as hand:
+        assert hand.get_angles(timeout=1).raw == (10, 5, 11, 12, 13, 14)
 
 
 @pytest.mark.parametrize("model", ["L6", "O6"])
