@@ -144,6 +144,26 @@ def test_configuration_and_discrete_operations_share_a_bounded_fifo() -> None:
     )
 
 
+def test_priority_angle_cannot_overtake_a_queued_force_operation() -> None:
+    ingress, _ = make_ingress(capacity=1)
+    ingress.activate(generation=1)
+    ack = AckSupport.SUPPORTED
+    forced = ingress.submit_operation(
+        "force_set_angles", values=(47,) * 20, ack_support=ack
+    )
+    with pytest.raises(QueueFullError):
+        ingress.submit_operation("force_set_angles", values=(50,) * 20, ack_support=ack)
+    normal = ingress.submit(CommandSemantic.ANGLES, (53,) * 20, ack_support=ack)
+    assert ingress.has_pending(CommandFamily.ANGLE_TARGET)
+    assert not ingress.can_take_latest(CommandFamily.ANGLE_TARGET)
+    assert ingress.take_latest(CommandFamily.ANGLE_TARGET) is None
+    first = ingress.take_next()
+    assert ingress.can_take_latest(CommandFamily.ANGLE_TARGET)
+    second = ingress.take_latest(CommandFamily.ANGLE_TARGET)
+    assert first is not None and first.handle is forced
+    assert second is not None and second.handle is normal
+
+
 def test_high_rate_submission_remains_capacity_one_and_sends_final_target() -> None:
     ingress, _ = make_ingress()
     ingress.activate(generation=1)

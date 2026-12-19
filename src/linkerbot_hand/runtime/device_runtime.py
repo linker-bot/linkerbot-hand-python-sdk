@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import cast
 
 from ..api._device_info import DeviceInfo
+from ..api._readings import RawNumber
 from ..api._snapshot import HandSnapshot
 from ..api.can_configuration import CANConfiguration
 from ..api.commands import AckSupport, CommandHandle
@@ -405,7 +406,9 @@ class DeviceRuntime:
             finally:
                 self.close()
 
-    def operate(self, operation: str) -> CommandHandle:
+    def operate(
+        self, operation: str, *, values: tuple[RawNumber, ...] = ()
+    ) -> CommandHandle:
         """Accept one capability-checked discrete operation."""
 
         self._require_ready(operation)
@@ -424,6 +427,7 @@ class DeviceRuntime:
         return self._commands.submit_operation(
             operation,
             ack_support=ack_support,
+            values=values,
         )
 
     def recover(self, timeout: float) -> None:

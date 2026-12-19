@@ -10,6 +10,7 @@ from ..capabilities.types import (
     TelemetrySemantic,
 )
 from ._device_info import DeviceInfo
+from ._readings import RawNumber
 from ._snapshot import HandSnapshot
 from .can_configuration import CANConfiguration
 from .commands import CommandHandle
@@ -47,7 +48,9 @@ class DeviceRuntimeContract(Protocol):
         self, sub_index: int, payload: bytes, timeout: float
     ) -> None: ...
 
-    def operate(self, operation: str) -> CommandHandle: ...
+    def operate(
+        self, operation: str, *, values: tuple[RawNumber, ...] = ()
+    ) -> CommandHandle: ...
 
     def recover(self, timeout: float) -> None: ...
 
