@@ -4,7 +4,12 @@ import errno
 
 import pytest
 
-from linkerbot_hand import TransportKind, discover_hands
+from linkerbot_hand import HandSide, TransportKind, discover_hands
+from linkerbot_hand.protocols.o20.codec import (
+    REG_DEVICE_INFO,
+    device_id_for_side,
+    read_route,
+)
 from linkerbot_transport import SendReceipt, TransportState
 from tests.hand.api_v1.runtime.l30_canfd_fake import (
     L30DeviceScript,
@@ -16,6 +21,11 @@ from tests.hand.api_v1.runtime.o30_canfd_fake import (
 )
 
 from .test_discovery import _FAST, _empty_transport, _fd_channel, _Source
+
+_O20_IDS = {
+    read_route(device_id_for_side(side), REG_DEVICE_INFO).arbitration_id
+    for side in (HandSide.LEFT, HandSide.RIGHT)
+}
 
 
 class FailingProbeTransport(ScriptedO30Transport):
@@ -40,18 +50,7 @@ class FailingProbeTransport(ScriptedO30Transport):
         self.attempts.append(message)
         # O20 register-ID frame and L30 host/node frame are both extended;
         # the first batch is O20 and the second L30. Use their actual IDs.
-        from linkerbot_hand import HandSide
-        from linkerbot_hand.protocols.o20.codec import (
-            REG_DEVICE_INFO,
-            device_id_for_side,
-            read_route,
-        )
-
-        o20_ids = {
-            read_route(device_id_for_side(side), REG_DEVICE_INFO).arbitration_id
-            for side in (HandSide.LEFT, HandSide.RIGHT)
-        }
-        is_o20 = message.is_extended_id and message.arbitration_id in o20_ids
+        is_o20 = message.is_extended_id and message.arbitration_id in _O20_IDS
         is_l30 = message.is_extended_id and not is_o20
         if (is_o20 and self.fail_o20) or (is_l30 and self.fail_l30):
             if self.close_on_failure:
@@ -119,9 +118,8 @@ def test_closed_link_after_non_transport_exception_is_still_stopped():
 def test_o20_and_o30_send_failures_keep_l30_probe(failed_receipt):
     class L30OnlyTransport(ScriptedL30Transport):
         def send(self, message):
-            # Real L30 request IDs are above 0x600000; O20 and O30 requests
-            # are independently rejected while the adapter stays healthy.
-            if message.arbitration_id < 0x600000:
+            # One L30 format also uses extended IDs below 0x600000.
+            if not message.is_extended_id or message.arbitration_id in _O20_IDS:
                 error = ValueError("model-specific request rejected")
                 if failed_receipt:
                     return SendReceipt.failed(error)

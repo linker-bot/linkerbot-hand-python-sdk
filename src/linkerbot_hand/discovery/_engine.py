@@ -5,8 +5,8 @@ from __future__ import annotations
 import errno
 import time
 from collections import defaultdict
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Hashable, Iterator
+from dataclasses import dataclass, replace
 from functools import partial
 from time import time_ns
 from typing import cast
@@ -26,6 +26,7 @@ from linkerbot_transport import TimeoutError as RxTimeout
 from linkerbot_transport import UnsupportedOperationError as TransportUnsupportedError
 from linkerbot_transport import ValidationError as TransportValidationError
 from linkerbot_transport.canfd import CANFDMessage
+from linkerbot_transport.errors import LinkerbotError
 
 from ..api._projections import project_device_info, project_version
 from ..api._readings import SampleMeta
@@ -35,8 +36,10 @@ from ..api.errors import (
     HandError,
     IdentityMismatchError,
     ProtocolError,
+    TransportError,
     ValidationError,
 )
+from ..api.errors import TimeoutError as HandTimeoutError
 from ..capabilities.registry import get_declared_capabilities
 from ..protocols.base import IdentityResult, ProtocolTransaction
 from ..protocols.common.classic_can import (
@@ -64,7 +67,7 @@ from ..protocols.l30.codec import PARENT_CONFIG, SUB_DEVICE_INFO, SUB_PRODUCT_CO
 from ..protocols.l30.framing import build_request as build_l30_request
 from ..protocols.l30.framing import parse_can_id as parse_l30_can_id
 from ..protocols.l30.framing import response_route as l30_response_route
-from ..protocols.l30.identity import l30_identity_transaction
+from ..protocols.l30_z import framing as z_framing
 from ..protocols.o20.codec import (
     REG_DEVICE_INFO,
     device_id_for_side,
@@ -781,6 +784,192 @@ def _probe_o20(
             )
 
 
+@dataclass(frozen=True, slots=True)
+class _L30Probe:
+    node_id: int
+    protocol: ProtocolKind
+    request: CANFDMessage
+    routes: tuple[CANRouteKey, ...]
+
+    def continue_identity(self, response: object) -> ProtocolTransaction:
+        """Validate the first reply with the same codec used on hand.open()."""
+        capabilities = get_declared_capabilities("L30", protocol=self.protocol)
+        backend = create_protocol_backend(capabilities, l30_node_id=self.node_id)
+        transaction = backend.identity_transaction(capabilities)
+        progress = transaction.consume(response)
+        if not progress.matched or not progress.complete:
+            raise ProtocolError("L30 identity probe response was incomplete")
+        next_transaction = transaction.build_next_transaction()
+        if next_transaction is None:
+            raise ProtocolError("L30 identity omitted its product-code stage")
+        return next_transaction
+
+    def verify(
+        self, transport: object, response: object, config: DiscoveryConfig
+    ) -> IdentityResult:
+        return _execute_identity(
+            transport,
+            self.routes,
+            self.continue_identity(response),
+            config,
+            single_reply=True,
+        )
+
+
+# J16 current limits and Z2 speeds share the exact write ID 0x02205000
+# and the same vector length. They cannot safely coexist on a CAN FD bus.
+_L30_SHARED_WRITE = frozenset({(16, ProtocolKind.LEGACY), (2, ProtocolKind.L30_Z)})
+L30_WRITE_CONFLICT = (
+    "L30 node 16 current limits and node 2 speeds share write ID 0x02205000"
+)
+
+
+def l30_write_peer(
+    endpoint_id: Hashable, protocol: ProtocolKind
+) -> tuple[CANFDMessage, CANRouteKey] | None:
+    """Return only the other controller sharing this endpoint's write frame."""
+    for node, kind in _L30_SHARED_WRITE:
+        if protocol is kind and endpoint_id == ("l30", node, 0):
+            (peer,) = _L30_SHARED_WRITE - {(node, kind)}
+            probe = _l30_probe(*peer)
+            return probe.request, probe.routes[0]
+    return None
+
+
+def _l30_probe(node_id: int, protocol: ProtocolKind) -> _L30Probe:
+    if protocol is ProtocolKind.LEGACY:
+        return _L30Probe(
+            node_id,
+            ProtocolKind.LEGACY,
+            build_l30_request(
+                parent=PARENT_CONFIG,
+                subcommand=SUB_DEVICE_INFO,
+                write=False,
+                node_id=node_id,
+            ),
+            tuple(
+                l30_response_route(
+                    parent=PARENT_CONFIG,
+                    subcommand=command,
+                    write=False,
+                    node_id=node_id,
+                )
+                for command in (SUB_DEVICE_INFO, SUB_PRODUCT_CODE)
+            ),
+        )
+    return _L30Probe(
+        node_id,
+        ProtocolKind.L30_Z,
+        z_framing.build_request(node_id, z_framing.DEVICE_ADDRESS),
+        tuple(
+            z_framing.response_route(node_id, command)
+            for command in (
+                z_framing.DEVICE_ADDRESS,
+                z_framing.VERSION,
+                z_framing.PRODUCT_CODE,
+            )
+        ),
+    )
+
+
+def _l30_replies(
+    transport: object, config: DiscoveryConfig
+) -> dict[int, list[tuple[_L30Probe, object]]]:
+    """Read both address formats in one bounded window, without motion commands.
+
+    Group by physical node rather than wire format. Even a malformed response
+    on the other protocol's route forbids selecting that node by elimination.
+    """
+    probes = [
+        _l30_probe(node_id, protocol)
+        for node_id in config.l30_node_ids
+        for protocol in (ProtocolKind.LEGACY, ProtocolKind.L30_Z)
+    ]
+    replies = _collect(
+        transport,
+        tuple(probe.routes[0] for probe in probes),
+        tuple(probe.request for probe in probes),
+        config,
+        drain_queued=True,
+    )
+    grouped = _group_by_route(replies)
+    nodes: dict[int, list[tuple[_L30Probe, object]]] = defaultdict(list)
+    for probe in probes:
+        for reply in grouped.get(probe.routes[0], ()):
+            nodes[probe.node_id].append((probe, reply))
+    # A filtered scan can hide the other controller on the very same write
+    # address. Only check its read-only identity if the requested peer answered.
+    for node, protocol in _L30_SHARED_WRITE:
+        if node in config.l30_node_ids:
+            continue
+        if not any(
+            (p.node_id, p.protocol) in _L30_SHARED_WRITE
+            for responses in nodes.values()
+            for p, _ in responses
+        ):
+            break
+        peer = _l30_probe(node, protocol)
+        for reply in _collect(
+            transport, (peer.routes[0],), (peer.request,), config, drain_queued=True
+        ):
+            nodes[node].append((peer, reply))
+    return nodes
+
+
+def select_l30_endpoint(
+    transport: object, config: DiscoveryConfig
+) -> tuple[ProtocolKind, int, Hashable]:
+    """Pin the only responding hand, not just its reusable node address."""
+    deadline = time.monotonic() + config.total_timeout_s
+    outer = _budget.deadline.get()
+    token = _budget.deadline.set(
+        min(deadline, outer) if outer is not None else deadline
+    )
+    try:
+        nodes = _l30_replies(transport, config)
+        # Do not select from a partial response window.
+        _budget.remaining(config.total_timeout_s)
+        if not nodes:
+            raise HandTimeoutError(
+                "No L30 replied to an identity probe", operation="open", model="L30"
+            )
+        replies = next(iter(nodes.values()))
+        if len(nodes) != 1 or len(replies) != 1:
+            raise IdentityMismatchError(
+                "Multiple L30 identity replies; select a unique endpoint via discovery",
+                operation="open",
+                model="L30",
+            )
+        probe, response = replies[0]
+        try:
+            identity = probe.verify(transport, response, config)
+        except (_ResponseError, _TransportProbeError) as wrapped:
+            raise wrapped.error from None
+        _budget.remaining(config.total_timeout_s)
+        return probe.protocol, probe.node_id, identity.fingerprint
+    except HandTimeoutError:
+        raise
+    except (TimeoutError, _NoResponse) as error:
+        raise HandTimeoutError(
+            "L30 address scan timed out", operation="open", model="L30", cause=error
+        ) from error
+    except LinkerbotError:
+        # The runtime normalizes typed transport failures (e.g. closed, queue
+        # full) at the same boundary as the subsequent identity transaction.
+        raise
+    except Exception as error:
+        if isinstance(error, HandError) and not isinstance(error, DiscoveryError):
+            raise
+        raise TransportError(
+            f"L30 address scan failed: {error}",
+            operation="open",
+            model="L30",
+            cause=error,
+        ) from error
+    finally:
+        _budget.deadline.reset(token)
+
+
 def _probe_l30(
     source: DiscoverySource,
     channel: DiscoveryChannel,
@@ -789,171 +978,85 @@ def _probe_l30(
     candidates: list[DiscoveryCandidate],
     failures: list[DiscoveryFailure],
 ) -> None:
-    endpoints = tuple(
-        (
-            node_id,
-            l30_response_route(
-                parent=PARENT_CONFIG,
-                subcommand=SUB_DEVICE_INFO,
-                write=False,
-                node_id=node_id,
-            ),
-        )
-        for node_id in config.l30_node_ids
-    )
-    requests = tuple(
-        build_l30_request(
-            parent=PARENT_CONFIG,
-            subcommand=SUB_DEVICE_INFO,
-            write=False,
-            node_id=node_id,
-        )
-        for node_id, _ in endpoints
-    )
-    messages = _collect(
-        transport,
-        tuple(route for _, route in endpoints),
-        requests,
-        config,
-    )
-    grouped = _group_by_route(messages)
+    nodes = _l30_replies(transport, config)
     spec = _transport_spec(source, channel, TransportKind.CAN_FD)
-    for node_id, route in endpoints:
-        responses = grouped.get(route, ())
-        if not responses:
+    overlap = _L30_SHARED_WRITE.issubset(
+        (p.node_id, p.protocol) for replies in nodes.values() for p, _ in replies
+    )
+    for node_id, responses in nodes.items():
+        if node_id not in config.l30_node_ids:
             continue
-        request = build_l30_request(
-            parent=PARENT_CONFIG,
-            subcommand=SUB_DEVICE_INFO,
-            write=False,
-            node_id=node_id,
-        )
+        probe, response = responses[0]
         address = DiscoveryAddress(
-            scheme="l30_node_id",
-            request_id=request.arbitration_id,
-            response_id=route.arbitration_id,
+            scheme="l30_z_node_id"
+            if probe.protocol is ProtocolKind.L30_Z
+            else "l30_node_id",
+            request_id=probe.request.arbitration_id,
+            response_id=probe.routes[0].arbitration_id,
             is_extended_id=True,
             node_id=node_id,
         )
         if len(responses) != 1:
-            candidates.append(
-                _partial_candidate(
-                    channel=channel,
-                    wire_protocol=TransportKind.CAN_FD,
-                    address=address,
-                    transport=spec,
-                    model="L30",
-                    side=HandSide.NOT_APPLICABLE,
-                    problem=DiscoveryProblem(
-                        "address_collision",
-                        "multiple L30 DeviceInfo responses used the same node ID",
-                    ),
-                )
-            )
-            continue
-        capabilities = get_declared_capabilities("L30")
-        transaction = l30_identity_transaction(
-            capabilities,
-            node_id=node_id,
-            host_id=0,
-        )
-        try:
-            progress = transaction.consume(responses[0])
-            if not progress.matched or not progress.complete:
-                raise ProtocolError("L30 DeviceInfo probe response was incomplete")
-            next_transaction = transaction.build_next_transaction()
-            if next_transaction is None:
-                raise ProtocolError("L30 identity omitted its product-code stage")
-            routes = (
-                route,
-                l30_response_route(
-                    parent=PARENT_CONFIG,
-                    subcommand=SUB_PRODUCT_CODE,
-                    write=False,
-                    node_id=node_id,
-                ),
-            )
-            result = _execute_identity(
-                transport,
-                routes,
-                next_transaction,
-                config,
-            )
-        except _NoResponse:
             problem = DiscoveryProblem(
-                "identity_timeout",
-                "L30 DeviceInfo responded but product code timed out",
+                "address_collision",
+                "multiple L30 identity replies used the same node ID",
             )
-            candidates.append(
-                _partial_candidate(
+        elif overlap and (node_id, probe.protocol) in _L30_SHARED_WRITE:
+            problem = DiscoveryProblem("address_collision", L30_WRITE_CONFLICT)
+        else:
+            try:
+                result = probe.verify(transport, response, config)
+                if result.device_info.reported_side not in (
+                    HandSide.LEFT,
+                    HandSide.RIGHT,
+                ):
+                    raise ProtocolError("L30 identity did not report a physical side")
+            except _NoResponse:
+                problem = DiscoveryProblem(
+                    "identity_timeout",
+                    "L30 responded but identity verification timed out",
+                )
+            except _ResponseError as wrapped:
+                problem = _problem_from_error(wrapped.error)
+            except _TransportProbeError as wrapped:
+                if _fatal_link_error(wrapped, transport):
+                    raise
+                _record_failure(
+                    failures,
+                    operation="verify_l30_identity",
+                    error=wrapped.error,
                     channel=channel,
                     wire_protocol=TransportKind.CAN_FD,
-                    address=address,
-                    transport=spec,
-                    model="L30",
-                    side=HandSide.NOT_APPLICABLE,
-                    problem=problem,
                 )
-            )
-        except _ResponseError as wrapped:
-            candidates.append(
-                _partial_candidate(
-                    channel=channel,
-                    wire_protocol=TransportKind.CAN_FD,
-                    address=address,
-                    transport=spec,
-                    model="L30",
-                    side=HandSide.NOT_APPLICABLE,
-                    problem=_problem_from_error(wrapped.error),
+                problem = DiscoveryProblem(
+                    "transport_error",
+                    "transport failed during complete L30 identity verification",
                 )
-            )
-        except _TransportProbeError as wrapped:
-            if _fatal_link_error(wrapped, transport):
-                raise
-            _record_failure(
-                failures,
-                operation="verify_l30_identity",
-                error=wrapped.error,
+            except HandError as error:
+                problem = _problem_from_error(error)
+            else:
+                candidates.append(
+                    _verified_candidate(
+                        channel,
+                        TransportKind.CAN_FD,
+                        address,
+                        spec,
+                        result,
+                        reported_side=result.device_info.reported_side,
+                    )
+                )
+                continue
+        candidates.append(
+            _partial_candidate(
                 channel=channel,
                 wire_protocol=TransportKind.CAN_FD,
+                address=address,
+                transport=spec,
+                model="L30",
+                side=HandSide.NOT_APPLICABLE,
+                problem=problem,
             )
-            candidates.append(
-                _partial_candidate(
-                    channel=channel,
-                    wire_protocol=TransportKind.CAN_FD,
-                    address=address,
-                    transport=spec,
-                    model="L30",
-                    side=HandSide.NOT_APPLICABLE,
-                    problem=DiscoveryProblem(
-                        "transport_error",
-                        "transport failed during complete L30 identity verification",
-                    ),
-                )
-            )
-        except HandError as error:
-            candidates.append(
-                _partial_candidate(
-                    channel=channel,
-                    wire_protocol=TransportKind.CAN_FD,
-                    address=address,
-                    transport=spec,
-                    model="L30",
-                    side=HandSide.NOT_APPLICABLE,
-                    problem=_problem_from_error(error),
-                )
-            )
-        else:
-            candidates.append(
-                _verified_candidate(
-                    channel,
-                    TransportKind.CAN_FD,
-                    address,
-                    spec,
-                    result,
-                    reported_side=_l30_reported_side(result),
-                )
-            )
+        )
 
 
 def _probe_hop(
@@ -1259,6 +1362,22 @@ def _probe_hop_endpoint(
             )
 
 
+def _response_waits(
+    subscription: RouteSubscription[object, CANRouteKey],
+    timeout_s: float,
+    *,
+    drain_queued: bool,
+) -> Iterator[float]:
+    deadline = time.monotonic() + _budget.remaining(timeout_s)
+    while (remaining := deadline - time.monotonic()) > 0:
+        yield remaining
+    if drain_queued and not _budget.expired():
+        # A delayed reader can miss a second L30 already in the inbox. Drain
+        # only the backlog present now; traffic must not extend this window.
+        for _ in range(subscription.get_health().queue_depth):
+            yield 0.0
+
+
 def _collect(
     transport: object,
     route_keys: tuple[CANRouteKey, ...],
@@ -1266,6 +1385,7 @@ def _collect(
     config: DiscoveryConfig,
     *,
     discard_s: float = _CLASSIC_RESPONSE_GUARD_S,
+    drain_queued: bool = False,
 ) -> tuple[object, ...]:
     subscribe = getattr(transport, "subscribe_routes", None)
     if not callable(subscribe):
@@ -1280,11 +1400,16 @@ def _collect(
         overflows = subscription.get_health().overflows
         results = _send_requests(transport, requests, config)
         claims = _claim_results(route_keys, requests, results)
-        deadline = time.monotonic() + _budget.remaining(config.response_timeout_s)
-        while True:
-            remaining = max(0.0, deadline - time.monotonic())
-            if remaining == 0:
-                break
+        # Compare transport timestamps, not the time the consumer ran. A
+        # delayed peer is evidence of ambiguity, not evidence of absence.
+        cutoff = (
+            results[-1].completed_at_s + config.response_timeout_s
+            if drain_queued
+            else None
+        )
+        for remaining in _response_waits(
+            subscription, config.response_timeout_s, drain_queued=drain_queued
+        ):
             try:
                 routed = subscription.receive(timeout_s=remaining)
             except RxTimeout:
@@ -1296,6 +1421,8 @@ def _collect(
                 claims,
                 received_order=getattr(routed, "received_order", None),
             ):
+                if cutoff is not None and routed.received_at_s >= cutoff:
+                    raise TimeoutError("late L30 node reply invalidated the scan")
                 messages.append(routed.message)
         if subscription.get_health().overflows != overflows:
             raise DiscoveryError("discovery receive queue overflowed")
@@ -1311,6 +1438,7 @@ def _execute_identity(
     config: DiscoveryConfig,
     *,
     discard_s: float = _CLASSIC_RESPONSE_GUARD_S,
+    single_reply: bool = False,
 ) -> IdentityResult:
     subscribe = getattr(transport, "subscribe_routes", None)
     if not callable(subscribe):
@@ -1344,20 +1472,21 @@ def _execute_identity(
                 claims = _claim_results(route_keys, current.request_messages, results)
             except Exception as error:
                 raise _TransportProbeError(error) from error
-            deadline = time.monotonic() + _budget.remaining(config.response_timeout_s)
             complete = False
+            cutoff = (
+                results[-1].completed_at_s + config.response_timeout_s
+                if single_reply
+                else None
+            )
             # Classic identities have no transaction token. Check the whole
             # response window, including contradictory trailing duplicates.
-            while not complete or discard_s:
+            for remaining in _response_waits(
+                subscription, config.response_timeout_s, drain_queued=single_reply
+            ):
                 if subscription.get_health().overflows != overflows:
                     raise _TransportProbeError(
                         DiscoveryError("identity receive queue overflowed")
                     )
-                remaining = max(0.0, deadline - time.monotonic())
-                if remaining == 0:
-                    if complete:
-                        break
-                    raise _NoResponse(matched=matched_any)
                 try:
                     routed = subscription.receive(timeout_s=remaining)
                 except RxTimeout as error:
@@ -1379,6 +1508,14 @@ def _execute_identity(
                 if not progress.matched:
                     continue
                 matched_any = True
+                if cutoff is not None and routed.received_at_s >= cutoff:
+                    raise _NoResponse(matched=True)
+                if complete and single_reply:
+                    raise _ResponseError(
+                        ProtocolError(
+                            "multiple replies to a single-frame identity request"
+                        )
+                    )
                 if complete and not progress.complete:
                     raise _ResponseError(
                         ProtocolError("trailing response invalidated complete identity")
@@ -1386,6 +1523,14 @@ def _execute_identity(
                 complete = progress.complete
                 if isinstance(progress.result, IdentityResult):
                     result = progress.result
+                if complete and not discard_s:
+                    break
+            if single_reply and subscription.get_health().overflows != overflows:
+                raise _TransportProbeError(
+                    DiscoveryError("identity receive queue overflowed")
+                )
+            if not complete or (single_reply and _budget.expired()):
+                raise _NoResponse(matched=matched_any)
             try:
                 current = current.build_next_transaction()
             except Exception as error:
@@ -1480,9 +1625,12 @@ def _response_route_for_request(
             candidates.append(CANRouteKey(request.arbitration_id | 0x400, False))
     elif isinstance(request, CANFDMessage):
         if request.is_extended_id:
-            # O20 responses use the same extended ID. L30 responses swap the
-            # source/destination fields, so add that route as a second form.
+            # O20 keeps its ID. L30 sets the response bit or swaps
+            # source and destination. Only an explicitly subscribed route can match.
             candidates.append(CANRouteKey(request.arbitration_id, True))
+            candidates.append(
+                CANRouteKey(request.arbitration_id | z_framing.RESPONSE_BIT, True)
+            )
             try:
                 frame = parse_l30_can_id(request.arbitration_id)
             except (HandError, ValueError):
@@ -1769,20 +1917,6 @@ def _require_identity_progress(
     if not isinstance(result, IdentityResult):
         raise ProtocolError("identity response returned no verified result")
     return result
-
-
-def _l30_reported_side(result: IdentityResult) -> HandSide:
-    product_code = result.device_info.product_code
-    if product_code is None:
-        raise ProtocolError("L30 verified identity has no product code")
-    parts = product_code.split("-")
-    if len(parts) < 4:
-        raise ProtocolError("L30 product code does not contain a side")
-    if parts[3] == "L":
-        return HandSide.LEFT
-    if parts[3] == "R":
-        return HandSide.RIGHT
-    raise ProtocolError("L30 product code contains an unknown side")
 
 
 __all__ = ["discover_hands"]

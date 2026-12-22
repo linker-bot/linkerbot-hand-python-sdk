@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -139,6 +140,53 @@ class TransactionRunner:
         self._stage_durations: OrderedDict[Hashable, float] = OrderedDict()
         self._default_response_timeout_s = default_response_timeout_s
         self._execution_deadline_at_s = execution_deadline_at_s
+
+    def probe_address(
+        self,
+        request: object,
+        response_route: Hashable,
+        *,
+        capabilities: DeviceCapabilities,
+        timeout_s: float,
+    ) -> bool:
+        """Check for a conflicting endpoint without taking over its RX route.
+
+        Only a successfully dispatched probe followed by a full silent window
+        counts as absence. A failed send or interrupted recovery must propagate.
+        """
+        if self._on_stage_start is not None:
+            self._on_stage_start(timeout_s)
+        with closing(
+            self._binding.subscribe_routes(
+                (response_route,), queue_capacity=1, on_available=self._wake.set
+            )
+        ) as route:
+            key = ("address_check", response_route)
+            self.execute(
+                ProtocolTransaction(
+                    key=key,
+                    correlation_key=key,
+                    request_messages=(request,),
+                    response_timeout_s=0,
+                    estimated_duration_s=timeout_s,
+                ),
+                capabilities=capabilities,
+                publish_generation=None,
+                latest_family=None,
+                priority=100,
+            )
+            deadline = self._clock.monotonic() + timeout_s
+            if self._execution_deadline_at_s is not None:
+                deadline = min(deadline, self._execution_deadline_at_s)
+            while True:
+                self._wake.clear()
+                now = self._clock.monotonic()
+                self.raise_if_interrupted()
+                if route.try_receive() is not None or route.get_health().overflows:
+                    return True
+                if now >= deadline:
+                    return False
+                self._clock.wait(self._wake, deadline - now)
 
     def execute(
         self,

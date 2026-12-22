@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-22
+
+### Added
+- Support different versions of L30.
+
 ## [1.1.0] - 2026-12-19
 
 ### Added

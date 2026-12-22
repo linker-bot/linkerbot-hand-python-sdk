@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..api._device_info import DeviceInfo
 from ..api.config import PollingPlan
-from ..api.errors import ProtocolError
+from ..api.errors import IdentityMismatchError, ProtocolError
 from ..capabilities.types import TelemetrySemantic
 from ..protocols.base import IdentityResult, ProtocolBackend
 from ._clock import RuntimeClock, collection_time
@@ -68,6 +68,23 @@ class ConnectionInitializer:
         if not isinstance(identity, IdentityResult):
             raise ProtocolError("identity transaction did not return IdentityResult")
         self._state.validate_identity(identity, recovery=recovery)
+        if current.model == "L30":
+            # A second controller can appear after discovery or while the bus
+            # is disconnected. The selected hand's fingerprint won't change.
+            from ..discovery._engine import L30_WRITE_CONFLICT, l30_write_peer
+
+            peer = l30_write_peer(self._backend.endpoint_id, current.protocol)
+            if peer is not None and runner.probe_address(
+                *peer,
+                capabilities=current,
+                timeout_s=self._identity_timeout_s,
+            ):
+                raise IdentityMismatchError(
+                    L30_WRITE_CONFLICT,
+                    operation="recover" if recovery else "open",
+                    model="L30",
+                    generation=self._state.generation(),
+                )
         runner.raise_if_interrupted()
         generation = self._state.generation() + 1
         now = self._clock.monotonic()

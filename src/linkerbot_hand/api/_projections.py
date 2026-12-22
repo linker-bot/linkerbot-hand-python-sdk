@@ -9,6 +9,7 @@ from . import _readings as cached
 from . import readings, stall
 from ._sample_view import bind_view, validated_view
 from .device_info import DeviceInfo, VersionField
+from .enums import ProtocolKind
 from .errors import UnsupportedOperationError, ValidationError
 from .readings import (
     AngleSample,
@@ -69,6 +70,21 @@ def project_angles(sample, capabilities, formats=()) -> AngleSample:
     return project_validated_angles(sample, capabilities, selected)
 
 
+def _feedback_angles(raw, capabilities):
+    """Bound small L30 wrist overruns without changing the cached evidence."""
+    if capabilities.protocol is not ProtocolKind.L30_Z:
+        return raw
+    # V6 reports the wrist last. Tolerance is 10% of each endpoint, not
+    # 10% of the full span. Larger excursions must still fail write validation.
+    bounds = capabilities.joints[-1].raw_angle_range
+    wrist = raw[-1]
+    if bounds.maximum < wrist <= bounds.maximum + abs(bounds.maximum) // 10:
+        return (*raw[:-1], bounds.maximum)
+    if bounds.minimum - abs(bounds.minimum) // 10 <= wrist < bounds.minimum:
+        return (*raw[:-1], bounds.minimum)
+    return raw
+
+
 def project_validated_angles(sample, capabilities, selected=()) -> AngleSample:
     """Project cache values after format/mapping validation at the caller."""
     from ..capabilities.types import TelemetrySemantic
@@ -78,19 +94,16 @@ def project_validated_angles(sample, capabilities, selected=()) -> AngleSample:
     )
 
     channel = capabilities.telemetry_channel(TelemetrySemantic.ANGLES)
+    raw = _feedback_angles(sample.raw, capabilities)
 
     values: dict[str, Any] = {
-        "raw": sample.raw,
+        "raw": raw,
         "meta": project_meta(sample.meta),
         "unit": channel.raw_unit if channel else None,
-        "percent": cast(
-            tuple[float, ...], _raw_angles_to_percent(sample.raw, capabilities)
-        )
+        "percent": cast(tuple[float, ...], _raw_angles_to_percent(raw, capabilities))
         if "percent" in selected
         else None,
-        "rad": cast(
-            tuple[float, ...], _raw_angles_to_physical_rad(sample.raw, capabilities)
-        )
+        "rad": cast(tuple[float, ...], _raw_angles_to_physical_rad(raw, capabilities))
         if "rad" in selected
         else None,
     }
