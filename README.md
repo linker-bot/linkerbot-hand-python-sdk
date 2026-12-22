@@ -1,6 +1,6 @@
 # Quick Start
 
-English | [简体中文](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/1.1.0/README_zh.md)
+English | [简体中文](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/1.2.0/README_zh.md)
 
 ## 1. Install from PyPI
 
@@ -17,6 +17,8 @@ For virtual environment setup on Linux or Windows, see [Quick Start](https://git
 A30 protocol preview and RS485 support are available starting with version 1.0.1.
 
 Starting with 1.1.0, A30 supports on-demand target angle reads. O30 devices verified as HOP `0.0.4` also support clearing faults and sending a single angle target after the clear acknowledgment.
+
+Version 1.2.0 supports different versions of L30.
 
 ## 2. Configure the communication interface
 
