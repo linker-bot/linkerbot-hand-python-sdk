@@ -15,6 +15,7 @@ class ProtocolKind(str, Enum):
     """Application protocol, independent of the physical transport family."""
 
     LEGACY = "legacy"
+    L30_Z = "l30_z"
     HOP = "hop"
     MODBUS_RTU = "modbus_rtu"
 

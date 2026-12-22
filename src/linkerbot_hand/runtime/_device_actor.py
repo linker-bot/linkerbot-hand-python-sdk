@@ -528,6 +528,7 @@ class DeviceActor:
                     transaction = self._build_command_transaction(
                         replacement,
                         capabilities,
+                        replacement_of=pending.transaction,
                     )
                 except Exception as error:  # noqa: BLE001 - handle owns failure
                     classified = self._classify(error, "command")
@@ -576,8 +577,21 @@ class DeviceActor:
         self,
         command: ScheduledCommand,
         capabilities: DeviceCapabilities,
+        *,
+        replacement_of: ProtocolTransaction | None = None,
     ) -> ProtocolTransaction:
-        if command.semantic is not None:
+        # A backend may reuse the wire sequence of the unclaimed slot. If
+        # the writer wins the race, normal dispatch builds a fresh transaction.
+        rebuild = (
+            getattr(self._backend, "_pending_command_transaction", None)
+            if replacement_of is not None
+            else None
+        )
+        if command.semantic is not None and rebuild is not None:
+            transaction = rebuild(
+                command.semantic, command.values, capabilities, replacement_of
+            )
+        elif command.semantic is not None:
             transaction = self._backend.command_transaction(
                 command.semantic,
                 command.values,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Hashable, Iterable
+from functools import partial
 from importlib import import_module
 from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
@@ -36,6 +37,7 @@ from .health import HealthStatus
 from .snapshot import HandSnapshot
 
 if TYPE_CHECKING:
+    from ..runtime._l30_probe import L30Probe
     from ..runtime.device_runtime import DeviceRuntime
 
 _SampleT = TypeVar("_SampleT")
@@ -153,6 +155,15 @@ class _DeviceCore:
                 )
         self._clock = clock
         self._protocol_backend = protocol_backend
+        # Discovered hands and explicitly supplied backends already own an
+        # address. Only an unbound L30 needs a read-only selection on first open.
+        self._auto_l30 = (
+            capabilities.model == "L30"
+            and protocol is None
+            and protocol_backend is None
+            and runtime_factory is None
+        )
+        self._probe: L30Probe | None = None
         self._runtime_factory = (
             _default_runtime_factory if runtime_factory is None else runtime_factory
         )
@@ -165,34 +176,59 @@ class _DeviceCore:
         self._snapshot_view: HandSnapshot | None = None
         self._view_revision: tuple[int, int, int] | None = None
 
+    def _create_runtime(self) -> DeviceRuntimeContract:
+        capabilities = self._declared_capabilities
+        backend = self._protocol_backend
+        factory = self._runtime_factory
+        health = self._initial_health
+        if self._auto_l30:
+            from ..runtime._l30_probe import L30Probe
+
+            self._probe = L30Probe(self._transport, self._config, self._clock)
+            capabilities, backend, fingerprint = self._probe.select()
+            factory = partial(
+                _default_runtime_factory, expected_fingerprint=fingerprint
+            )
+            health = make_initial_health(capabilities)
+        runtime = factory(
+            transport=self._transport,
+            capabilities=capabilities,
+            config=self._config,
+            initial_snapshot=self._initial_snapshot,
+            initial_health=health,
+            clock=self._clock,
+            protocol_backend=backend,
+        )
+        if runtime is None:
+            raise LifecycleError(
+                "runtime factory returned no runtime",
+                operation="open",
+                model=capabilities.model,
+            )
+        return runtime
+
+    def _release_probe(self) -> None:
+        if self._probe is not None:
+            self._probe.close()
+            self._probe = None
+
     def open(self) -> _DeviceCore:
-        """Open and verify the configured device; repeated calls are no-ops."""
+        """Open and verify the device. An unbound L30 selects its protocol here."""
 
         with self._transition_lock:
             created = self._runtime is None
-            runtime = self._runtime
-            if runtime is None:
-                runtime = self._runtime_factory(
-                    transport=self._transport,
-                    capabilities=self._declared_capabilities,
-                    config=self._config,
-                    initial_snapshot=self._initial_snapshot,
-                    initial_health=self._initial_health,
-                    clock=self._clock,
-                    protocol_backend=self._protocol_backend,
-                )
-                if runtime is None:
-                    raise LifecycleError(
-                        "runtime factory returned no runtime",
-                        operation="open",
-                        model=self._declared_capabilities.model,
-                    )
-                self._runtime = runtime
+            if self._probe is not None:
+                raise LifecycleError("retry close before reopening the L30 probe")
             try:
-                runtime.open()
+                if created:
+                    self._runtime = self._create_runtime()
+                assert self._runtime is not None
+                self._runtime.open()
+                # Keep the same physical connection through identity and baseline.
+                self._release_probe()
             except BaseException as open_error:
                 try:
-                    runtime.close()
+                    self._close_locked()
                 except BaseException as close_error:
                     raise LifecycleError(
                         "device open failed and runtime cleanup did not complete",
@@ -209,9 +245,14 @@ class _DeviceCore:
         """Stop accepting work and close the runtime with a bounded shutdown."""
 
         with self._transition_lock:
-            runtime = self._runtime
-            if runtime is not None:
-                runtime.close()
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        try:
+            if self._runtime is not None:
+                self._runtime.close()
+        finally:
+            self._release_probe()
 
     def start_polling(self, plan: PollingPlan) -> None:
         """Start or atomically replace the SDK-owned polling plan."""

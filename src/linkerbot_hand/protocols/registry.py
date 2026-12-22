@@ -42,6 +42,7 @@ _TRANSPORT_KINDS = {
 def create_protocol_backend(
     capabilities: DeviceCapabilities,
     *,
+    l30_node_id: int | None = None,
     o30_request_id: int | None = None,
     hop_request_id: int | None = None,
     hop_brs: bool = False,
@@ -66,6 +67,10 @@ def create_protocol_backend(
 
     if not isinstance(capabilities, DeviceCapabilities):
         raise ValidationError("capabilities must be DeviceCapabilities")
+    if capabilities.model != "L30" and (
+        l30_node_id is not None or capabilities.protocol is ProtocolKind.L30_Z
+    ):
+        raise ValidationError("L30 protocol settings require an L30 profile")
     if capabilities.model == "A30":
         if capabilities.protocol is not ProtocolKind.HOP:
             raise ValidationError("A30 requires protocol='hop'")
@@ -169,6 +174,15 @@ def create_protocol_backend(
         )
     if o30_request_id is not None:
         raise ValidationError("o30_request_id is only valid for O30")
+    if capabilities.model == "L30":
+        node_id = 1 if l30_node_id is None else l30_node_id
+        if capabilities.protocol is ProtocolKind.L30_Z:
+            from .l30_z import L30ZProtocolBackend
+
+            return L30ZProtocolBackend(capabilities.side, node_id=node_id)
+        if capabilities.protocol is not ProtocolKind.LEGACY:
+            raise ValidationError("unsupported L30 protocol")
+        return L30ProtocolBackend(capabilities.side, node_id=node_id)
     return factory(capabilities.side)
 
 

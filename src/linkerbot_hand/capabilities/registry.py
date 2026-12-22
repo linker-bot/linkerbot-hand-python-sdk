@@ -60,7 +60,8 @@ def get_declared_capabilities(
         model: Case-insensitive public model name, or ``l20-lite`` for L20Lite.
             Historical product-code prefixes are not configuration aliases.
         side: ``left`` or ``right`` for sided models. L30 requires omission.
-        protocol: ``legacy`` or ``hop``. L6/O6 default to legacy; O30/A30 to HOP.
+        protocol: Application protocol. Offline L30 metadata keeps the existing
+            legacy profile; HandDevice resolves the connected variant on open.
         transport_kind: Optional wire mode; HOP L6/O6/O30/A30 support ``can`` and ``can_fd``.
 
     Returns:
@@ -95,7 +96,15 @@ def get_declared_capabilities(
             )
         )
     except (ValueError, TypeError) as error:
-        raise ValidationError("protocol must be legacy, hop or modbus_rtu") from error
+        raise ValidationError(
+            "protocol must be legacy, hop, modbus_rtu or l30_z"
+        ) from error
+    if selected is ProtocolKind.L30_Z:
+        if canonical != "L30":
+            raise ValidationError(f"{canonical} does not support l30_z")
+        from .models.l30_z import declared_capabilities as l30_z_profile
+
+        return _with_transport(l30_z_profile(resolved_side), transport_kind)
     if selected is ProtocolKind.MODBUS_RTU:
         # New models add their own register/capability profile here; the serial
         # bus and register transaction helpers remain model-independent.

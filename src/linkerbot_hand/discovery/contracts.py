@@ -608,9 +608,9 @@ class DiscoveryCandidate:
                 ),
                 runtime_factory=runtime_factory,
             )
-        transport = self.transport.create_transport()
         if model == "L30":
-            from ..protocols.l30 import L30ProtocolBackend
+            from ..capabilities.registry import get_declared_capabilities
+            from ..protocols.registry import create_protocol_backend
 
             node_id = self.address.node_id
             if node_id is None:
@@ -619,22 +619,27 @@ class DiscoveryCandidate:
                     operation="discovery_create_hand_device",
                     model=model,
                 )
+            protocol = (
+                ProtocolKind.L30_Z
+                if self.address.scheme == "l30_z_node_id"
+                else ProtocolKind.LEGACY
+            )
+            capabilities = get_declared_capabilities(model, protocol=protocol)
+            backend = create_protocol_backend(capabilities, l30_node_id=node_id)
             return HandDevice(
                 clock=clock,
                 model=model,
-                transport=transport,
+                protocol=protocol,
+                transport=self.transport.create_transport(),
                 config=config,
-                protocol_backend=L30ProtocolBackend(
-                    HandSide.NOT_APPLICABLE,
-                    node_id=node_id,
-                ),
+                protocol_backend=backend,
                 runtime_factory=runtime_factory,
             )
         return HandDevice(
             clock=clock,
             model=model,
             side=resolved_side.value,
-            transport=transport,
+            transport=self.transport.create_transport(),
             config=config,
             runtime_factory=runtime_factory,
         )

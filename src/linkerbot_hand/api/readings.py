@@ -58,10 +58,15 @@ class _RawVectorSample(SampleView):
 
 @dataclass(frozen=True, slots=True)
 class AngleSample(_RawVectorSample):
-    """Raw angles with only explicitly requested derived representations."""
+    """Feedback angles with only explicitly requested derived representations."""
 
     percent: tuple[float, ...] | None = None
     rad: tuple[float, ...] | None = None
+
+    @property
+    def device_raw(self) -> tuple[RawNumber, ...]:
+        """Original device counts before L30 wrist feedback tolerance."""
+        return self._native("raw", self.raw)
 
     def __post_init__(self) -> None:
         _RawVectorSample.__post_init__(self)
