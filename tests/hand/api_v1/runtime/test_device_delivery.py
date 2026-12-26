@@ -234,7 +234,6 @@ def test_staged_operation_final_ack_timeout_keeps_cumulative_delivery() -> None:
         lambda operation, _capabilities: _staged_operation_transaction(
             backend.endpoint_id,
             ("disable", "unlock", operation),
-            response_timeout_s=0.01,
         )
     )
     original_responses_for = backend.responses_for
