@@ -10,6 +10,8 @@ SDK 支持自动识别一个或多个设备，并根据识别结果创建连接�
 
 `discover_hands()` 默认在 Linux 扫描 SocketCAN 和 MiniCANFD，在 Windows 扫描 PCAN、SLCAN 和 MiniCANFD。Linux 的 CAN / CAN FD 接口统一按 SocketCAN 使用，接口需先由驱动或固件提供并启用。
 
+HOP 自动发现由 Hand C++ 执行：先向标准 ID `0x7FF` 查询；没有本轮 HOP 回复时，才按 `0x027 → 0x028 → 0x001 → 0x002` 逐个查询。地址来自回包，型号和左右手以设备身份为准；已知地址仍可用 `hop_request_ids` 定向扫描。SocketCAN 已配置 CAN FD 时优先发 FD 帧，默认不开 BRS。处于 `BUS-OFF` 的接口会报告 `interface_bus_off`，不发送探测。
+
 未指定 `backends` 而通过 `DiscoveryConfig(channels=("can0",))` 限定通道时，SDK
 只枚举对应的 SocketCAN 后端，不加载 MiniCANFD 厂商库。默认扫描时，一个后端不可用
 会保留在 `report.failures`，不会丢弃其他后端已发现的设备。只有使用 MiniCANFD

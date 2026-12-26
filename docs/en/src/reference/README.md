@@ -1,6 +1,6 @@
 # linkerbot-hand User Manual
 
-`linkerbot-hand` is a Python SDK for connecting to and controlling LinkerHand dexterous hands. It supports L6, O6, L20Lite, L20, O20, L30, and O30, with A30 available as a protocol preview pending hardware validation.
+`linkerbot-hand` is a Python SDK for connecting to and controlling LinkerHand dexterous hands. It supports L6, O6, L20Lite, L20, L30, and O30, with A30 available as a protocol preview pending hardware validation.
 
 > [!TIP]
 > For your first session, follow this workflow:
@@ -32,7 +32,6 @@ Linux SocketCAN users should [prepare the communication interface](./connection/
 | [O6](./tutorials/o6.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Setting Acceleration, Reading Sensor Data |
 | [L20Lite](./tutorials/l20lite.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Setting Acceleration, Reading Sensor Data |
 | [L20](./tutorials/l20.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data |
-| [O20](./tutorials/o20.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data |
 | [L30](./tutorials/l30.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data, Enabling and Disabling, Device Calibration |
 | [O30](./tutorials/o30.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Current Limits, Reading Sensor Data |
 | [A30 (Protocol Preview)](./tutorials/a30.md) | HOP Classic CAN / CAN FD, 21-Joint Raw Reads/Writes, Limits and Descriptor-Based Tactile Data; Explicit Request ID, Hardware Unverified |
@@ -50,6 +49,9 @@ means explicit device-reported absence. Layout is a static 0/1 occupancy matrix:
 ones describe physical touchpoints, regardless of pressure, validity or online state.
 Regular grids contain ones. Verified TSSP_YC 19-point values follow row-major ones;
 `get_force()` keeps packed values and their original order without zero padding.
+On every model, `fns` comes directly from the device and is never calculated from
+the `fn` matrix. Devices without `fns` do not expose the field.
+`get_normal_force_resultant()` requires one reported value for each fingertip.
 Unknown geometry is never inferred from point count alone.
 
 HOP discovers descriptors through 0x31; classic L20V10 discovers types through B0.
@@ -68,11 +70,9 @@ print({name: asdict(info) for name, info in information.items()})
 force = hand.get_force(timeout=1.0)  # Reuses information; values are unchanged.
 ```
 
-Tactile samples on all models, including O20, omit sensor `online` or `valid` flags. The common
+Tactile samples on all models omit sensor `online` or `valid` flags. The common
 `TactileMatrix` contains only the name, dimensions and raw values. Zero remains
 valid; missing fields and invalid points keep their existing representations.
-O20 no longer derives a whole-finger invalid mask from the leading tactile
-protocol byte; that byte remains excluded from the touchpoint values.
 
 ## Temperature units and optional formats
 
@@ -91,7 +91,7 @@ print(sample.fahrenheit)  # Converted from the same device reply
 
 `formats` accepts `raw` and `fahrenheit`. Conversion runs only when requested
 and is never stored in the canonical cache or subsequent snapshots. Joint
-temperature units for O20, O30 and HOP L6/O6 remain unverified: their existing
+temperature units for O30 and HOP L6/O6 remain unverified: their existing
 count/unknown units are preserved and Fahrenheit requests raise
 `UnsupportedOperationError` before I/O. This does not change tactile sensor
 temperature returned by `get_force("t")`.

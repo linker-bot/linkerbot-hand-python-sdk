@@ -8,6 +8,8 @@ Choose the single-device or multiple-device example below.
 
 `discover_hands()` scans SocketCAN and MiniCANFD by default on Linux, and PCAN, SLCAN, and MiniCANFD on Windows. Use SocketCAN for Linux CAN / CAN FD interfaces; the driver or firmware must expose and enable the interface first.
 
+Hand C++ runs HOP discovery. It first queries standard ID `0x7FF`. With no HOP reply, it probes `0x027 → 0x028 → 0x001 → 0x002` in order. The reply identifies the endpoint; the verified identity identifies the model and side. Use `hop_request_ids` for a directed scan of known addresses. An FD-configured SocketCAN link is probed in FD mode first, with BRS off by default. A `BUS-OFF` interface is reported as `interface_bus_off` and is not probed.
+
 Without explicit `backends`, selecting `DiscoveryConfig(channels=("can0",))`
 enumerates only SocketCAN and does not load the MiniCANFD vendor library. During
 an unrestricted scan, unavailable backends remain in `report.failures` without

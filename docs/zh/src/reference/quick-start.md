@@ -28,7 +28,9 @@ python -m pip install --upgrade linkerbot-hand
 
 若 PowerShell 阻止激活脚本，可将 `python -m pip` 替换为 `.\.venv\Scripts\python.exe -m pip`，并用同一解释器运行程序。
 
-自 1.1.0 起，`linkerbot-hand` 默认安装兼容的 `linkerbot-transport` 及 CAN、CAN FD 和 RS485 的 Python 依赖。代码中的导入名为 `linkerbot_hand`。检查安装结果：
+自 1.1.0 起，`linkerbot-hand` 默认安装兼容的 `linkerbot-transport` 及 CAN、CAN FD 和 RS485 的 Python 依赖。代码中的导入名为 `linkerbot_hand`。安装 2.x 时，匹配平台的 Transport wheel 已包含原生扩展，无需编译器或 C++ 源码。
+
+检查安装结果：
 
 ```bash
 python -m pip show linkerbot-hand linkerbot-transport
@@ -36,6 +38,18 @@ python -m pip check
 ```
 
 A30 协议预览和 RS485 自 1.0.1 起支持。需要修改 SDK 源码时，参阅单独的[源码安装教程](./source-install.md)。
+
+<a id="local-wheels"></a>
+
+### 使用本地 wheel 安装 2.0.0（可选）
+
+在新建的虚拟环境中用以下命令代替上面的 PyPI 安装命令。将配套的 Hand wheel 和完整的 Transport wheel 放在 `./wheels` 下；Transport wheel 必须匹配 Python 版本、操作系统和 CPU 架构。
+
+```bash
+python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-hand==2.0.0" "linkerbot-transport==2.0.0"
+python -m pip check
+python -c "from linkerbot_hand import HandDevice, discover_hands; from linkerbot_transport._native import hand_classic, hand_fd, hand_modbus, hand_schedule"
+```
 
 ## 2. 准备通信接口
 

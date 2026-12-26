@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-26
+
+### Added
+- Read one device-reported normal force resultant per fingertip with `get_normal_force_resultant()` on RS485 L20 and Classical CAN L20Lite when supported. The SDK never derives a missing `fns` value from the `fn` matrix.
+
+### Changed
+- Use the C++ runtime for built-in device discovery, communication, polling and recovery. Existing Python constructors, commands and reading types retain their usage.
+
+### Fixed
+- Keep snapshots and health information tied to the connection that produced them. Report the source of each independently queried tactile field.
+- Query Classical CAN O6 configured speeds using opcode `0x05`. Reading the speed does not require a prior write.
+- Keep RS485 samples consistent between direct reads and snapshots.
+
+### Migration
+- Install a matching full `linkerbot-transport[all]>=2.0.0,<3` wheel. Upgrade Arm to 2.x as well if it shares the same environment. The `linkerbot-hand[rs485]` extra remains available.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added
@@ -32,7 +48,7 @@
 ### Changed
 - Set the distribution version to 1.0.1 and require `linkerbot-transport[can,canfd]>=1.0.1,<2.0.0`; the RS485 extra also requires Transport >=1.0.1.
 - Install from PyPI by default and keep source development in a separate guide.
-- Preserve the existing cross-repository regression groups and pin the compatible Transport source revision in GitHub CI.
+- Keep all four cross-repository regression groups and use Transport main after its 1.0.1 preparation is merged.
 
 ### Migration
 - Upgrade Transport together with Hand; Transport 1.0.0 does not provide the Modbus modules imported by this release. Existing raw control and read calls retain their usage.
