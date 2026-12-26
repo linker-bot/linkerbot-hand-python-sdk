@@ -49,10 +49,6 @@ from tests.hand.api_v1.runtime.l30_canfd_fake import (
     L30DeviceScript,
     ScriptedL30Transport,
 )
-from tests.hand.api_v1.runtime.o20_canfd_fake import (
-    O20DeviceScript,
-    ScriptedO20Transport,
-)
 from tests.hand.api_v1.runtime.o30_canfd_fake import (
     O30DeviceScript,
     ScriptedO30Transport,
@@ -124,8 +120,8 @@ class _ProductOnlyClassicTransport(_MultiClassicTransport):
         return receipt
 
 
-class _O20CollisionTransport(FakeTransport[CANFDMessage]):
-    def __init__(self, *scripts: O20DeviceScript) -> None:
+class _L30CollisionTransport(FakeTransport[CANFDMessage]):
+    def __init__(self, *scripts: L30DeviceScript) -> None:
         super().__init__(route_key_of=_route_key)
         self.scripts = scripts
 
@@ -154,11 +150,13 @@ class _NodeL30IdentityTransport(FakeTransport[CANFDMessage]):
             frame.access != ACCESS_READ
             or frame.destination_id != self.node_id
             or frame.source_id != 0
-            or frame.parent != l30_codec.PARENT_CONFIG
+            or frame.parent not in (l30_codec.PARENT_CONFIG, l30_codec.PARENT_QUERY)
         ):
             return receipt
         self.sent_messages.append(message)
-        if frame.subcommand == l30_codec.SUB_DEVICE_INFO:
+        if frame.parent == l30_codec.PARENT_QUERY:
+            payload = L30DeviceScript().readings[(frame.parent, frame.subcommand)]
+        elif frame.subcommand == l30_codec.SUB_DEVICE_INFO:
             payload = self._device_info()
         elif frame.subcommand == l30_codec.SUB_PRODUCT_CODE:
             payload = self._product_code().encode("ascii")
@@ -472,40 +470,21 @@ def test_unterminated_classic_product_response_returns_partial_candidate() -> No
     assert candidate.problems[0].code == "product_code_incomplete"
 
 
-def test_o20_device_info_is_verified_without_baseline_queries() -> None:
-    script = O20DeviceScript(HandSide.RIGHT)
+def test_same_l30_node_collision_is_partial_and_never_guessed() -> None:
+    first = L30DeviceScript(serial_number=1)
+    second = L30DeviceScript(serial_number=2)
     source = _Source(
         _fd_channel(),
         {
             TransportKind.CAN: _empty_transport,
-            TransportKind.CAN_FD: lambda: ScriptedO20Transport(script),
-        },
-    )
-
-    candidate = discover_hands(_FAST, source=source).require_one()
-
-    assert candidate.model == "O20"
-    assert candidate.side is HandSide.RIGHT
-    assert candidate.address.node_id == 1
-    assert script.identity_queries == 1
-    assert sum(script.read_counts.values()) == 1
-
-
-def test_same_o20_device_id_collision_is_partial_and_never_guessed() -> None:
-    first = O20DeviceScript(HandSide.LEFT, serial_number="SN-O20-A")
-    second = O20DeviceScript(HandSide.LEFT, serial_number="SN-O20-B")
-    source = _Source(
-        _fd_channel(),
-        {
-            TransportKind.CAN: _empty_transport,
-            TransportKind.CAN_FD: lambda: _O20CollisionTransport(first, second),
+            TransportKind.CAN_FD: lambda: _L30CollisionTransport(first, second),
         },
     )
 
     report = discover_hands(_FAST, source=source)
 
     candidate = report.require_one(allow_partial=True)
-    assert candidate.model == "O20"
+    assert candidate.model == "L30"
     assert candidate.problems[0].code == "address_collision"
     with pytest.raises(IncompleteIdentityError):
         candidate.create_hand_device()
@@ -539,9 +518,13 @@ def test_l30_non_default_node_and_reported_physical_side_are_preserved() -> None
     assert report.named_candidates() == {"l30r": candidate}
     hand = report.create_hand_devices()["l30r"]
     assert hand._get_profile().side is HandSide.NOT_APPLICABLE
-    assert hand._protocol_backend.endpoint_id == ("l30", 3, 0)
     assert not hand.get_health().connected
-    hand.close()
+    try:
+        # The virtual peer only answers requests addressed to node 3.
+        hand.open()
+        assert hand.get_angles(timeout=1).raw == tuple(range(100, 117))
+    finally:
+        hand.close()
 
 
 def test_l30_default_profile_is_verified_from_existing_protocol_script() -> None:

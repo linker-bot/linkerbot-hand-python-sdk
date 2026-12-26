@@ -5,7 +5,8 @@ from __future__ import annotations
 import struct
 import threading
 import time
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 
 import pytest
 
@@ -36,6 +37,9 @@ from linkerbot_hand.protocols.l20.modbus import L20_LAYOUT
 from linkerbot_transport.modbus import ModbusRTUTransport, crc16
 from linkerbot_transport.rs485 import SerialConfig
 from tests.hand.api_v1.sample_contract import native_sample
+
+from .test_l6_modbus import L6Slave
+from .test_o6_modbus import O6Slave
 
 
 def frame(payload: bytes) -> bytes:
@@ -191,7 +195,7 @@ def test_profile_is_extensible_and_does_not_inherit_unverified_can_features(side
         29,
     )
     with pytest.raises(ValidationError):
-        get_declared_capabilities("O20", side="right", protocol="modbus_rtu")
+        get_declared_capabilities("O30", side="right", protocol="modbus_rtu")
     with pytest.raises(ValidationError):
         get_declared_capabilities(
             "L20", side="right", protocol="modbus_rtu", transport_kind="can"
@@ -443,11 +447,12 @@ def test_matrix_reads_actual_geometry_and_publishes_only_complete_five_finger_sa
     with closing(hand.open()):
         sample = hand.get_force(timeout=2)
         rows, columns = matrix_size or (2, 3)
-        assert len(sample.tactile) == 5
-        for index, matrix in enumerate(sample.tactile, 1):
-            assert (matrix.rows, matrix.columns) == (rows, columns)
-            assert matrix.raw == ((index,) * columns,) * rows
-            assert not hasattr(matrix, "online")
+        assert len(sample.fn.raw) == 5
+        assert native_sample(sample).matrix_shapes == ((rows, columns),) * 5
+        assert sample.fn.raw == tuple(
+            (index,) * (rows * columns) for index in range(1, 6)
+        )
+        assert not hasattr(sample, "tactile")
         slave.wrong_sensor = True
         with pytest.raises(ProtocolError, match="selector not ready"):
             hand.get_force(timeout=2)
@@ -483,9 +488,8 @@ def test_matrix_size_uses_only_low_byte_and_cells_preserve_unsigned_words(size):
     with closing(hand.open()):
         sample = hand.get_force(timeout=2)
         assert native_sample(sample).meta.within_declared_range
-        for matrix in sample.tactile:
-            assert (matrix.rows, matrix.columns) == (2, 3)
-            assert matrix.raw == ((65535,) * 3,) * 2
+        assert native_sample(sample).matrix_shapes == ((2, 3),) * 5
+        assert sample.fn.raw == ((65535,) * 6,) * 5
         capability = hand._get_profile().telemetry_channel(TelemetrySemantic.FORCE)
         assert capability.raw_encoding == "uint16_be"
         assert capability.raw_range is None
@@ -547,6 +551,99 @@ def test_two_slaves_share_one_port_and_duplicate_slave_is_rejected():
         first.close()
         second.close()
     assert slave.closed
+
+
+def test_mixed_l6_o6_l20_share_one_rtu_reader_and_keep_their_matrix_selectors():
+    l20 = RegisterSlave()
+    stations = {1: l20, 39: O6Slave(), 40: L6Slave()}
+    write = l20.write
+
+    def dispatch(data):
+        unit = data[0]
+        if unit == 1:
+            return write(data)
+        device = stations[unit]
+        count = device.write(data)
+        result = device.read(device.in_waiting)
+        if result:
+            with l20.lock:
+                l20.buffer.extend(result)
+        return count
+
+    l20.write = dispatch
+    opens = []
+
+    def factory(config):
+        opens.append(config)
+        return l20
+
+    def hand(model, side, station):
+        return HandDevice(
+            model=model,
+            side=side,
+            protocol="modbus_rtu",
+            transport=ModbusRTUTransport("mixed-rtu", serial_factory=factory),
+            config=DeviceConfig(modbus_slave_id=station, transaction_timeout_s=0.15),
+        )
+
+    def readers():
+        return [t for t in threading.enumerate() if t.name == "modbus-rtu:mixed-rtu"]
+
+    with ExitStack() as stack, ThreadPoolExecutor(3) as pool:
+        hands = [
+            stack.enter_context(closing(hand(model, side, address).open()))
+            for model, side, address in (
+                ("L6", "left", 40),
+                ("O6", "right", 39),
+                ("L20", "right", 1),
+            )
+        ]
+        assert len(opens) == len(readers()) == 1
+        futures = [pool.submit(h.get_force, timeout=2) for h in hands]
+        for future, shape in zip(futures, ((12, 6), (10, 4), (2, 3)), strict=True):
+            sample = future.result(3)
+            assert native_sample(sample).matrix_shapes == (shape,) * 5
+            assert [points[0] for points in sample.fn.raw] == [1, 2, 3, 4, 5]
+    assert not readers()
+    assert l20.closed
+
+
+def test_rtu_round_timeout_leaves_no_partial_sample_and_keeps_later_reader():
+    slave = RegisterSlave()
+    hand = HandDevice(
+        model="L20",
+        side="right",
+        protocol="modbus_rtu",
+        transport=ModbusRTUTransport(
+            "rtu-round-budget",
+            serial_factory=lambda _: slave,
+            late_response_guard_s=0.005,
+        ),
+        config=DeviceConfig(transaction_timeout_s=0.25),
+    )
+    with closing(hand.open()), ThreadPoolExecutor(2) as pool:
+        original_write = slave.write
+        first_read = threading.Event()
+        first_selector = len(slave.writes)
+
+        def drop_first_metadata(data):
+            if data[1:4] == b"\x04\x00\xdf" and not first_read.is_set():
+                with slave.lock:
+                    slave.writes.append(struct.unpack(">BBHH", data[:6]))
+                first_read.set()
+                return len(data)
+            return original_write(data)
+
+        slave.write = drop_first_metadata
+        short = pool.submit(hand.get_force, "fn", timeout=0.12)
+        assert first_read.wait(0.5)
+        later = pool.submit(hand.get_force, timeout=2)
+        wait_until(lambda: hand._runtime._transactions.waiter_count == 2)
+        with pytest.raises(TimeoutError):
+            short.result(1)
+        assert hand.get_snapshot().force is None
+        assert slave.writes[first_selector:] == [(1, 6, 198, 1), (1, 4, 223, 98)]
+        assert later.result(3).fn.raw[4][0] == 5
 
 
 def test_reconnect_uses_opaque_uid_evidence_without_parsing_model():
@@ -681,7 +778,7 @@ def test_configured_matrix_size_reduces_registers_transferred():
     hand, slave, _ = make_hand(matrix_size=(6, 3))
     with closing(hand.open()):
         sample = hand.get_force(timeout=2)
-        assert all((matrix.rows, matrix.columns) == (6, 3) for matrix in sample.tactile)
+        assert native_sample(sample).matrix_shapes == ((6, 3),) * 5
         reads = [item for item in slave.writes if item[1:3] == (4, 223)]
         assert reads == [(1, 4, 223, 20)] * 5
 
@@ -731,5 +828,5 @@ def test_matrix_read_yields_to_angles_only_between_complete_fingers(
         assert (1, 4, 0, 30) in between[read_first + 1 :]
         assert len(snapshots) == 5
         assert all(sample is None for sample in snapshots)
-        assert len(force.tactile) == 5
+        assert len(force.fn.raw) == 5
         assert force.meta.sequence == 1

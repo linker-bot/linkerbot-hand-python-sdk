@@ -12,7 +12,8 @@ from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 
 def metadata_reads(script):
     return sum(
-        msg.data[0] == 0x31 and len(msg.data) == 3 for msg in script.sent_messages
+        msg.data[0] == 0x31 and len(msg.data) == 3 and msg.data[1:] != b"\x6e\x01"
+        for msg in script.sent_messages
     )
 
 

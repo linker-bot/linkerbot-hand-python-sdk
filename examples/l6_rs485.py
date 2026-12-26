@@ -47,8 +47,13 @@ def main() -> None:
         print("temperatures (raw counts):", hand.get_temperatures(timeout=2).raw)
         print("fault statuses:", hand.get_faults(timeout=2).fault_statuses)
         if args.force:
-            for matrix in hand.get_force(timeout=5).tactile:
-                print(matrix.name, matrix.rows, matrix.columns, matrix.raw)
+            field = hand.get_force("fn", timeout=5).fn
+            for (name, sensor), points in zip(
+                hand.get_sensor_info().items(), field.raw, strict=True
+            ):
+                rows = len(sensor.layout) if sensor.layout else 0
+                columns = len(sensor.layout[0]) if sensor.layout else 0
+                print(name, rows, columns, points)
     finally:
         hand.close()
 

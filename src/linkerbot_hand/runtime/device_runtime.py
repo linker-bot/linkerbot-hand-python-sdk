@@ -40,9 +40,10 @@ from ._can_configuration import (
 from ._clock import resolve_clock
 from ._device_actor import DeviceActor
 from ._errors import as_hand_error, fresh_error
+from ._native_cycle import ActorWake
 from ._operation_ticket import OperationTicket
 from ._runtime_state import RuntimeState
-from ._transport_binding import TransportBinding
+from ._transport_binding import create_transport_binding
 from .command_scheduler import CommandIngress
 from .metrics import RuntimeMetrics
 from .poll_scheduler import PollScheduler
@@ -78,7 +79,7 @@ class DeviceRuntime:
             expected_fingerprint=expected_fingerprint,
             identity_context=identity_context,
         )
-        self._wake = threading.Event()
+        self._wake = ActorWake()
         self._commands = CommandIngress(
             discrete_capacity=config.discrete_queue_capacity,
             monotonic=self._clock.monotonic,
@@ -92,7 +93,7 @@ class DeviceRuntime:
         self._polling = PollScheduler(capabilities)
         self._snapshot_store = SnapshotStore(capabilities, initial_snapshot)
         self._metrics = RuntimeMetrics(initial_health)
-        self._binding = TransportBinding(
+        self._binding = create_transport_binding(
             transport,
             endpoint_id=self._backend.endpoint_id,
             fifo_capacity=config.mailbox_capacity,
@@ -178,6 +179,7 @@ class DeviceRuntime:
             self._polling.stop()
             error: BaseException | None = None
             try:
+                self._actor.halt_native()
                 self._binding.stop_admission_and_drain()
             except Exception as drain_error:  # noqa: BLE001 - shutdown boundary
                 error = drain_error
@@ -244,13 +246,15 @@ class DeviceRuntime:
         """Cancel future polls and boundedly drain any poll already in flight."""
 
         with self._operation_lock:
+            deadline = self._clock.monotonic() + self._config.shutdown_timeout_s
             changed = self._polling.stop()
             canceled = self._transactions.cancel_polls()
+            drained = self._actor.stop_native_polling(deadline)
             if changed or canceled:
                 self._wake.set()
-            if not self._polling.wait_idle(
+            if not drained or not self._polling.wait_idle(
                 clock=self._clock,
-                timeout_s=self._config.shutdown_timeout_s,
+                timeout_s=max(0.0, deadline - self._clock.monotonic()),
             ):
                 raise TimeoutError(
                     "polling transaction did not stop before shutdown deadline",

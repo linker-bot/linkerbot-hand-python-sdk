@@ -4,17 +4,9 @@ from __future__ import annotations
 
 from ...api.errors import UnsupportedOperationError
 from ...capabilities.types import DeviceCapabilities
+from .._native import fd
 from ..base import ProtocolTransaction, ResponseProgress
-from .codec import (
-    CONFIG_UNLOCK_PASSWORD,
-    PARENT_CONFIG,
-    PARENT_CONTROL,
-    SUB_CALIBRATE,
-    SUB_CONFIG_UNLOCK,
-    SUB_DISABLE,
-    SUB_ENABLE,
-    decode_ack,
-)
+from .codec import decode_ack
 from .framing import build_request, matching_response_data
 
 
@@ -29,49 +21,24 @@ def operation_transaction(
 
     if not getattr(capabilities.operations, operation, False):
         raise UnsupportedOperationError(f"L30 does not support {operation}")
-    if operation == "enable":
-        return _ack_transaction(
-            operation,
-            parent=PARENT_CONTROL,
-            subcommand=SUB_ENABLE,
+    try:
+        steps = fd.l30_control_sequence(operation)
+    except ValueError as exc:
+        raise UnsupportedOperationError(f"L30 does not support {operation}") from exc
+    following = None
+    for key, parent, command, payload, dlc in reversed(steps):
+        following = _ack_transaction(
+            key,
+            parent=parent,
+            subcommand=command,
             node_id=node_id,
             host_id=host_id,
+            payload=payload,
+            dlc=dlc,
+            next_transaction=following,
         )
-    if operation == "disable":
-        return _ack_transaction(
-            operation,
-            parent=PARENT_CONTROL,
-            subcommand=SUB_DISABLE,
-            node_id=node_id,
-            host_id=host_id,
-        )
-    if operation != "calibrate":
-        raise UnsupportedOperationError(f"L30 does not support {operation}")
-    calibrate = _ack_transaction(
-        "calibrate",
-        parent=PARENT_CONFIG,
-        subcommand=SUB_CALIBRATE,
-        node_id=node_id,
-        host_id=host_id,
-    )
-    unlock = _ack_transaction(
-        "calibrate_unlock",
-        parent=PARENT_CONFIG,
-        subcommand=SUB_CONFIG_UNLOCK,
-        node_id=node_id,
-        host_id=host_id,
-        payload=CONFIG_UNLOCK_PASSWORD,
-        dlc=0x09,
-        next_transaction=calibrate,
-    )
-    return _ack_transaction(
-        "calibrate_disable",
-        parent=PARENT_CONTROL,
-        subcommand=SUB_DISABLE,
-        node_id=node_id,
-        host_id=host_id,
-        next_transaction=unlock,
-    )
+    assert following is not None
+    return following
 
 
 def _ack_transaction(

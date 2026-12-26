@@ -9,6 +9,7 @@ from ...api._readings import SampleMeta
 from ...api.enums import HandSide
 from ...api.errors import IdentityMismatchError, ProtocolError
 from ...capabilities.types import DeviceCapabilities
+from .._native import fd
 from ..base import IdentityResult, ProtocolTransaction, ResponseProgress
 from .codec import (
     DEVICE_INFO_LENGTH,
@@ -109,7 +110,9 @@ def l30_identity_transaction(
         if data is None:
             return ResponseProgress(matched=False)
         raw = decode_response_payload(data, expected_length=DEVICE_INFO_LENGTH)
-        state["device_info"] = _parse_device_info(raw, expected_node_id=node_id)
+        state["device_info"] = _parse_device_info(
+            raw, expected_node_id=node_id, frame=data
+        )
         return ResponseProgress(matched=True, complete=True)
 
     return ProtocolTransaction(
@@ -132,7 +135,9 @@ def l30_identity_transaction(
     )
 
 
-def _parse_device_info(data: bytes, *, expected_node_id: int) -> _ParsedDeviceInfo:
+def _parse_device_info(
+    data: bytes, *, expected_node_id: int, frame: bytes
+) -> _ParsedDeviceInfo:
     if len(data) != DEVICE_INFO_LENGTH:
         raise ProtocolError(f"L30 DeviceInfo must contain {DEVICE_INFO_LENGTH} bytes")
     if data[0] != _PRODUCT_ID:
@@ -147,15 +152,18 @@ def _parse_device_info(data: bytes, *, expected_node_id: int) -> _ParsedDeviceIn
     side_code = data[15]
     if side_code not in _SIDE_LABELS:
         raise ProtocolError(f"L30 DeviceInfo has unknown hand type {side_code}")
+    sensor_variant = _ascii_byte(data[16], "sensor type")
+    origin = _ascii_byte(data[17], "origin")
+    serial, firmware, hardware, mechanical = fd.l30_device_info(frame)
     return _ParsedDeviceInfo(
-        serial_number=int.from_bytes(data[1:5], "big"),
-        firmware=_version(data[5:8]),
-        hardware=_version(data[8:11]),
-        mechanical=_version(data[11:14]),
+        serial_number=serial,
+        firmware=_version(firmware),
+        hardware=_version(hardware),
+        mechanical=_version(mechanical),
         node_id=node_id,
         side_code=side_code,
-        sensor_variant=_ascii_byte(data[16], "sensor type"),
-        origin=_ascii_byte(data[17], "origin"),
+        sensor_variant=sensor_variant,
+        origin=origin,
         raw=data,
     )
 

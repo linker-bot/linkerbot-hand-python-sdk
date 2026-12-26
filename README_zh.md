@@ -1,6 +1,6 @@
 # 快速开始
 
-[English](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/1.2.0/README.md) | 简体中文
+[English](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/README.md) | 简体中文
 
 ## 1. 从 PyPI 安装
 
@@ -10,7 +10,9 @@
 python -m pip install --upgrade linkerbot-hand
 ```
 
-自 1.1.0 起，这一条命令会自动安装 `linkerbot-transport` 及 CAN、CAN FD 和 RS485 的 Python 依赖。代码中使用 `import linkerbot_hand` 导入。
+此命令安装已发布的 SDK、`linkerbot-transport` 及 CAN、CAN FD 和 RS485 的 Python 依赖。继续使用 `import linkerbot_hand`。2.x 中，匹配平台的 Transport wheel 已包含 C++ 扩展，无需编译器或单独安装 C++ SDK。
+
+Hand 2.0.0 需要 Transport 2.x。从本地文件安装时，请使用[配套的 wheel](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/quick-start.md#local-wheels)。
 
 Linux、Windows 的虚拟环境步骤见[快速开始](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/quick-start.md)。需要开发 SDK 时，参阅独立的[源码安装教程](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/source-install.md)。
 
@@ -32,6 +34,17 @@ sudo ip link set can0 up
 
 Windows 的 PCAN、SLCAN，以及两平台的 MiniCANFD 使用独立后端，无需执行上述 SocketCAN 命令。适配器驱动与 MiniCANFD 厂商库需另行准备，见[手动连接](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/connection/manual.md)。
 
+2.x 的内置 CAN、CAN FD 和 RS485 自动使用 C++ Transport，无需设置后端开关。先完成设备探测，再打开臂和手。同进程同配置的经典 CAN 共用一个句柄、读线程和写线程。
+内置 CAN 和 CAN FD 由 C++ 调度反馈轮询和已入队的控制指令。经典 CAN 上 O30 的五段读写等固定事务可在收到回复后直接发送下一段，无需等待 Python。
+触觉轮询由 C++ 逐指收齐经典 CAN 矩阵行，或校验 HOP 传感器选择回显和数据范围。协议允许时，两段之间可先执行待发控制或到期的角度查询。
+内置连接的传感器探测、轮询和可选自动重连由 Hand C++ 负责。同一 RS485 线路上配置兼容的设备共用一个事务队列。Python 负责下发新目标和返回结果。
+用户注入的协议后端、时钟、自定义传输和已打开的串口保留原有调度和所有权。自动重连默认关闭；开启后，重连会先核对身份再恢复轮询，不会重发旧目标。
+
+探测设备或调用 `set_can_id()` 前，请确认 HOP 请求 ID 与总线上其他设备的 ID 不冲突，例如避开右侧 P7 使用的标准帧 ID `0x33` 至 `0x39`。
+手的 `open()` 只检查本进程内同一通道已打开的原生会话，发现发送 ID 冲突时会在握手发帧前抛出 `ValidationError`。
+
+调度要求使用系统单调时钟。机械臂连接期间，手不能重置共享通道。此时手调用 `recover()` 会抛出 `ValidationError` 并保留当前会话。如需重置通道，请先关闭所有机械臂。
+
 <a id="first-read"></a>
 
 ## 3. 读取首组角度值
@@ -51,10 +64,3 @@ finally:
 ```
 
 [完整使用手册](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/README.md)：连接配置和逐型号功能示例。[更新 SDK](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/sdk-update.md)：升级已安装的版本。
-
-## 贡献与许可证
-
-欢迎用中文或英文参与贡献，请遵循[Linkerbot 贡献指南](https://github.com/linker-bot/.github/blob/main/CONTRIBUTING.md)。
-安全问题请按[组织安全策略](https://github.com/linker-bot/.github/blob/main/SECURITY.md)私下报告。
-
-本项目采用 [MIT 许可证](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/LICENSE)。

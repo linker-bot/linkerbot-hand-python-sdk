@@ -14,7 +14,7 @@ sudo ip link set can0 up
 
 ## CAN FD
 
-Use this configuration for O20, L30, and O30. `bitrate 1000000` sets the arbitration rate to 1 Mbit/s, `dbitrate 5000000` sets the data rate to 5 Mbit/s, and `fd on` enables CAN FD.
+Use this configuration for L30 and O30. `bitrate 1000000` sets the arbitration rate to 1 Mbit/s, `dbitrate 5000000` sets the data rate to 5 Mbit/s, and `fd on` enables CAN FD.
 
 ```bash
 sudo ip link set can0 down

@@ -14,10 +14,13 @@ from ...capabilities.types import (
     TelemetryCapability,
     TelemetrySemantic,
 )
+from .._native import classic
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from .classic_can import build_classic_message, classic_route, matching_data
 
 _FINGER_OPCODES = (0xB1, 0xB2, 0xB3, 0xB4, 0xB5)
+MATRIX_12X6_TIMEOUT_S = 0.15
+MATRIX_12X6_GUARD_S = 0.1
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,9 +61,8 @@ class TactileAssembler:
         self._finger_names = finger_names
         self._rows = rows
         self._columns = columns
-        self._frames: dict[int, dict[int, bytes]] = {
-            opcode: {} for opcode in _FINGER_OPCODES
-        }
+        self._native = {op: classic.Matrix(op, rows, columns) for op in _FINGER_OPCODES}
+        self._complete: set[int] = set()
 
     def offer(
         self,
@@ -74,7 +76,7 @@ class TactileAssembler:
         if (
             data is None
             or not data
-            or data[0] not in self._frames
+            or data[0] not in self._native
             or (expected_opcode is not None and data[0] != expected_opcode)
         ):
             return _TACTILE_UNMATCHED
@@ -87,35 +89,30 @@ class TactileAssembler:
                 f"{self._rows} by {self._columns} layout this model assembles; "
                 f"got {len(data)}"
             )
-        row_index = _row_index(data[1], self._rows)
-        payload = data[2:]
-        finger_frames = self._frames[data[0]]
-        previous = finger_frames.get(row_index)
-        if previous is not None and previous != payload:
-            raise ProtocolError("tactile row conflicts with a duplicate")
-        finger_frames[row_index] = payload
-        finger_complete = len(finger_frames) == self._rows
-        if not all(len(rows) == self._rows for rows in self._frames.values()):
-            return _TACTILE_FINGER_COMPLETE if finger_complete else _TACTILE_MATCHED
-        matrices = tuple(
-            TactileMatrix(
-                name=name,
-                rows=self._rows,
-                columns=self._columns,
-                raw=tuple(
-                    tuple(self._frames[opcode][row]) for row in range(self._rows)
-                ),
-            )
-            for name, opcode in zip(
-                self._finger_names,
-                _FINGER_OPCODES,
-                strict=True,
-            )
-        )
+        try:
+            complete = self._native[data[0]].offer(data)
+        except ValueError as error:
+            _row_index(data[1], self._rows)
+            raise ProtocolError("tactile row conflicts with a duplicate") from error
+        if not complete:
+            return _TACTILE_MATCHED
+        self._complete.add(data[0])
+        if len(self._complete) != len(_FINGER_OPCODES):
+            return _TACTILE_FINGER_COMPLETE
         return _TactileProgress(
             matched=True,
             finger_complete=True,
-            matrices=matrices,
+            matrices=tuple(
+                TactileMatrix(
+                    name=name,
+                    rows=self._rows,
+                    columns=self._columns,
+                    raw=tuple(map(tuple, self._native[opcode].rows())),
+                )
+                for name, opcode in zip(
+                    self._finger_names, _FINGER_OPCODES, strict=True
+                )
+            ),
         )
 
 
@@ -226,6 +223,16 @@ def response_gated_tactile_transaction(
     return next_transaction
 
 
+def unpack_12x6(raw: bytes, fingers: int):
+    """Convert one or five complete matrices into public immutable rows."""
+    if hasattr(classic, "tactile_12x6"):
+        return classic.tactile_12x6(raw, fingers)
+    return tuple(
+        tuple(tuple(raw[i : i + 6]) for i in range(start, start + 72, 6))
+        for start in range(0, fingers * 72, 72)
+    )
+
+
 def matrix_12x6_tactile_transaction(
     capabilities: DeviceCapabilities,
 ) -> ProtocolTransaction:
@@ -237,8 +244,8 @@ def matrix_12x6_tactile_transaction(
         selector=0xC6,
         rows=12,
         columns=6,
-        response_timeout_s=0.15,
-        late_response_guard_s=0.1,
+        response_timeout_s=MATRIX_12X6_TIMEOUT_S,
+        late_response_guard_s=MATRIX_12X6_GUARD_S,
     )
     return replace(transaction, firmware_optional=True)
 

@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import fields
 from typing import Any, cast
 
+from linkerbot_transport import _native
+
 from . import _readings as cached
 from . import readings, stall
 from ._sample_view import bind_view, validated_view
 from .device_info import DeviceInfo, VersionField
-from .enums import ProtocolKind
 from .errors import UnsupportedOperationError, ValidationError
 from .readings import (
     AngleSample,
@@ -72,17 +73,13 @@ def project_angles(sample, capabilities, formats=()) -> AngleSample:
 
 def _feedback_angles(raw, capabilities):
     """Bound small L30 wrist overruns without changing the cached evidence."""
-    if capabilities.protocol is not ProtocolKind.L30_Z:
-        return raw
-    # V6 reports the wrist last. Tolerance is 10% of each endpoint, not
-    # 10% of the full span. Larger excursions must still fail write validation.
     bounds = capabilities.joints[-1].raw_angle_range
-    wrist = raw[-1]
-    if bounds.maximum < wrist <= bounds.maximum + abs(bounds.maximum) // 10:
-        return (*raw[:-1], bounds.maximum)
-    if bounds.minimum - abs(bounds.minimum) // 10 <= wrist < bounds.minimum:
-        return (*raw[:-1], bounds.minimum)
-    return raw
+    value = _native.hand_wrist_feedback(
+        capabilities.protocol.value, raw[-1], bounds.minimum, bounds.maximum
+    )
+    if value == raw[-1]:
+        return raw
+    return (*raw[:-1], int(value) if bounds.integer_only else value)
 
 
 def project_validated_angles(sample, capabilities, selected=()) -> AngleSample:

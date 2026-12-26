@@ -1,10 +1,12 @@
 """L20 identity profile."""
 
+from linkerbot_transport import _native
+
 from ...capabilities.types import DeviceCapabilities
 from ..base import ProtocolTransaction
 from ..common.classic_identity import basic_classic_identity_transaction
 
-L20_FACTORY_MODELS = ("L20", "LHT20", "L25", "LHL25", "LHG20")
+L20_FACTORY_MODELS = _native.hand_profiles["L20"]["classic"]
 
 
 def l20_identity_transaction(

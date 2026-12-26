@@ -8,6 +8,8 @@ import time
 from contextlib import contextmanager
 from typing import Protocol, cast
 
+from linkerbot_transport._native_tx import monotonic
+
 from ..api.errors import ValidationError
 
 
@@ -22,11 +24,9 @@ class RuntimeClock(Protocol):
 
 
 class SystemClock:
-    """Production clock implemented by the Python standard library."""
+    """Use the same monotonic timeline as the transport's native events."""
 
-    @staticmethod
-    def monotonic() -> float:
-        return time.monotonic()
+    monotonic = staticmethod(monotonic)
 
     @staticmethod
     def time() -> float:

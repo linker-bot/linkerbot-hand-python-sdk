@@ -12,6 +12,7 @@ from linkerbot_hand import (
     UnsupportedFirmwareError,
     UnsupportedOperationError,
 )
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .o30_canfd_fake import (
     O30DeviceScript,
@@ -65,26 +66,29 @@ def test_partial_sensor_absence_preserves_identities_and_reuses_metadata():
     hand.open()
     try:
         sample = hand.get_force(timeout=1)
-        assert len(sample.sensors) == 5
-        for index, sensor in enumerate(sample.sensors, start=1):
-            assert sensor.metadata.selected_sensor == index
-            assert sensor.metadata.available == (index not in script.absent)
+        assert len(native_sample(sample).sensor_metadata) == 5
+        for index, info in enumerate(native_sample(sample).sensor_metadata, start=1):
+            assert info.selected_sensor == index
+            assert info.available == (index not in script.absent)
             if index in script.absent:
-                assert sensor.raw_data == b"" and sensor.fields == ()
+                assert sample.fns.raw[index - 1] is None and not info.field_descriptors
             else:
-                assert sensor.metadata.sensor_type == "触觉"
-                assert sensor.metadata.data_unit == "克"
-                assert sensor.fields[0].values == (1000 + index,)
+                assert info.sensor_type == "触觉"
+                assert info.data_unit == "克"
+                assert sample.fns.raw[index - 1] == (1000 + index,)
         with pytest.raises(UnsupportedOperationError, match="index"):
             NormalForceResultantSample.from_force_sample(sample)
         count = len(script.sent_messages)
         assert hand.get_force(timeout=1).meta.sequence > sample.meta.sequence
         warm_requests = script.sent_messages[count:]
         assert not any(
-            msg.data[0] == 0x31 and len(msg.data) == 3 for msg in warm_requests
+            msg.data[0] == 0x31 and len(msg.data) == 3 and msg.data[1:] != b"\x6e\x01"
+            for msg in warm_requests
         )
         selected = [
-            msg.data[3] for msg in warm_requests if msg.data[:3] == b"\x31\x6e\x01"
+            msg.data[3]
+            for msg in warm_requests
+            if msg.data[:3] == b"\x31\x6e\x01" and len(msg.data) == 4
         ]
         assert selected == [1, 3, 5]
         assert hand._get_profile().telemetry_supported(TelemetrySemantic.FORCE)
@@ -108,8 +112,8 @@ def test_62_to_64_byte_descriptors_complete_through_real_fragment_assembly(descr
     hand.open()
     try:
         sample = hand.get_force(timeout=1)
-        assert sample.sensors[0].metadata.descriptor_text == descriptor
-        assert len(sample.sensors[0].fields) == 8
+        assert native_sample(sample).sensor_metadata[0].descriptor_text == descriptor
+        assert len(native_sample(sample).sensor_metadata[0].field_descriptors) == 8
     finally:
         hand.close()
 
@@ -121,10 +125,7 @@ def test_three_pages_reassemble_into_exact_original_bytes():
     hand.open()
     try:
         sample = hand.get_force(timeout=2)
-        assert sample.sensors[0].raw_data == bytes(index % 251 for index in range(765))
-        assert sample.sensors[0].fields[0].values == tuple(
-            index % 251 for index in range(765)
-        )
+        assert sample.fn.raw[0] == tuple(index % 251 for index in range(765))
     finally:
         hand.close()
 

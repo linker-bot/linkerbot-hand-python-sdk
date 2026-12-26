@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING
 
+from linkerbot_transport import _native
+
 from ._force_names import FORCE_FIELDS, _force_field_unit
 from .enums import SampleProjection
 from .errors import ValidationError
@@ -43,12 +45,6 @@ class SensorInfo:
             raise ValidationError("units must match sensor fields in order")
 
 
-_YUANCHU_19 = tuple(
-    tuple(int(value) for value in row)
-    for row in ("0010100", "0101010", "0010100", "1110111", "1110111")
-)
-
-
 def sensor_layout(
     sensor: TactileSensorMetadata, *, model: str | None = None
 ) -> tuple[tuple[int, ...], ...] | None:
@@ -61,30 +57,17 @@ def sensor_layout(
         )
         for semantic in ("fn", "ft", "fd", "px", "xyz", "x", "y", "z")
     }
-    point_counts = {count for count in counts.values() if count}
-    if sensor.sensor_type == "TSSP_YC" and point_counts - {1} == {19}:
-        return _YUANCHU_19
-    rows, columns = sensor.requested_rows, sensor.requested_columns
-    # O6 HWK full-pad reads have verified geometry even when rectangle_fill is
-    # false. Keep this model-specific rule here so all consumers share it.
-    full_pad = (
-        model == "O6"
-        and sensor.sensor_type == "TSSP_HWK"
-        and rows == sensor.maximum_rows
-        and columns == sensor.maximum_columns
-        and counts["fn"] == rows * columns
+    layout = _native.hand_tactile_layout(
+        model or "",
+        sensor.sensor_type or "",
+        sensor.requested_rows,
+        sensor.requested_columns,
+        sensor.maximum_rows,
+        sensor.maximum_columns,
+        sensor.rectangle_fill,
+        counts,
     )
-    # Some descriptors mix a point array with one sensor-wide proximity value.
-    # That scalar does not invalidate the explicitly reported rectangular grid.
-    if (
-        rows
-        and columns
-        and (sensor.rectangle_fill or full_pad)
-        and rows * columns in point_counts
-        and point_counts <= {1, rows * columns}
-    ):
-        return tuple((1,) * columns for _ in range(rows))
-    return None
+    return None if layout is None else tuple(map(tuple, layout))
 
 
 def sensor_info_from_profile(profile: DeviceCapabilities) -> dict[str, SensorInfo]:

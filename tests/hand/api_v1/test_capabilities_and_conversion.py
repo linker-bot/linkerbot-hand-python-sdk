@@ -55,7 +55,6 @@ def test_integer_range_retains_exact_type_and_boundaries(value, expected):
         ("o6", 6),
         ("l20lite", 10),
         ("l20", 16),
-        ("o20", 16),
         ("l30", 17),
         ("o30", 20),
     ],
@@ -89,7 +88,6 @@ def test_supported_model_names_are_canonical_and_stable() -> None:
         "O6",
         "L20Lite",
         "L20",
-        "O20",
         "L30",
         "O30",
         "A30",
@@ -158,7 +156,6 @@ def test_l30_rejects_left_or_right_and_uses_not_applicable() -> None:
 def test_configured_and_measured_speed_semantics_are_not_interchangeable() -> None:
     l6 = get_declared_capabilities("l6", side="left")
     o6 = get_declared_capabilities("o6", side="right")
-    o20 = get_declared_capabilities("o20", side="left")
     l30 = get_declared_capabilities("l30")
     o30 = get_declared_capabilities("o30", side="right")
 
@@ -169,7 +166,6 @@ def test_configured_and_measured_speed_semantics_are_not_interchangeable() -> No
     assert l6_speed.read_mode is ReadMode.COMMAND_RESPONSE
     assert l6.telemetry_channel(TelemetrySemantic.MEASURED_SPEEDS) is None
     assert o6.telemetry_channel(TelemetrySemantic.MEASURED_SPEEDS) is None
-    assert o20.telemetry_channel(TelemetrySemantic.MEASURED_SPEEDS) is not None
     l30_configured = l30.telemetry_channel(TelemetrySemantic.CONFIGURED_SPEEDS)
     assert l30_configured is not None
     assert not l30_configured.device_queried
@@ -271,27 +267,12 @@ def test_decoded_statuses_matches_the_o30_read_table() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "side"),
-    [
-        ("o20", "right"),
-    ],
-)
-def test_models_without_fault_bit_decoder_do_not_advertise_one(
-    model: str, side: str | None
-) -> None:
-    capabilities = get_declared_capabilities(model, side=side)
-
-    assert not any(channel.decoded_statuses for channel in capabilities.telemetry)
-
-
-@pytest.mark.parametrize(
     ("model", "side", "projection"),
     [
         ("l6", "right", SampleProjection.TACTILE_MATRIX),
         ("o6", "right", SampleProjection.TACTILE_MATRIX),
         ("l20lite", "right", SampleProjection.TACTILE_MATRIX),
         ("l20", "right", SampleProjection.TACTILE_DESCRIPTOR),
-        ("o20", "right", SampleProjection.TACTILE_MATRIX),
         ("l30", None, SampleProjection.TACTILE_MATRIX),
         ("o30", "right", SampleProjection.TACTILE_DESCRIPTOR),
     ],
@@ -332,40 +313,30 @@ def test_force_projection_is_declared_not_inferred(
     [
         ("l6", "left", False),
         ("o6", "left", False),
-        ("l20lite", "left", False),
+        ("l20lite", "left", True),
         ("l20", "left", True),
-        ("o20", "left", False),
         ("l30", None, False),
         ("o30", "left", True),
         ("o30", "right", True),
     ],
 )
-def test_normal_force_resultant_support_follows_the_projection(
+def test_normal_force_resultant_support_follows_fns_capability(
     model: str,
     side: str | None,
     supported: bool,
 ) -> None:
-    """Support must be decided by the capability, never by the model name.
-
-    The check runs against declared capabilities, so it resolves before
-    ``open()``. A model without the descriptor projection is rejected as
-    unsupported; a model with it gets past the check and then fails only because
-    the device is still closed.
-    """
-
     from linkerbot_hand import ClosedError, HandDevice, UnsupportedOperationError
     from linkerbot_transport.can import CANTransport
     from linkerbot_transport.canfd import SocketCANFDTransport
 
     transport = (
         SocketCANFDTransport("vcan-test", bitrate=1_000_000, data_bitrate=5_000_000)
-        if model in {"o20", "l30", "o30"}
+        if model in {"l30", "o30"}
         else CANTransport("vcan-test")
     )
     device = HandDevice(model=model, side=side, transport=transport)
 
-    expected = ClosedError if supported else UnsupportedOperationError
-    with pytest.raises(expected):
+    with pytest.raises(ClosedError if supported else UnsupportedOperationError):
         device.get_normal_force_resultant(timeout=0.1)
 
 
@@ -578,14 +549,6 @@ def test_runtime_disabled_telemetry_retains_metadata_but_reports_unsupported() -
             declared,
             firmware_unsupported_telemetry=(TelemetrySemantic.VOLTAGES,),
         )
-
-
-def test_o20_flexion_percent_direction_is_inverse_of_raw_growth() -> None:
-    capabilities = get_declared_capabilities("o20", side="right")
-
-    assert percent_to_raw_angles((0,) * 16, capabilities)[0] == 120
-    assert percent_to_raw_angles((100,) * 16, capabilities)[0] == 0
-    assert raw_angles_to_percent((180,) * 16, capabilities)[5] == 0.0
 
 
 def test_exact_raw_validation_does_not_apply_percent_direction() -> None:

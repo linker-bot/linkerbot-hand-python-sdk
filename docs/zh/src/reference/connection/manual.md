@@ -33,7 +33,7 @@ finally:
 
 ### CAN FD
 
-本示例适用于O30、O20 和 L30。
+本示例适用于 O30 和 L30。
 
 ```python
 from linkerbot_hand import HandDevice
@@ -113,7 +113,7 @@ finally:
 
 ## MiniCANFD
 
-MiniCANFD 支持 Linux 和 Windows。本示例适用于 O20、L30 和 O30。请根据实际设备修改通道编号、型号和左右手。
+MiniCANFD 支持 Linux 和 Windows。本示例适用于 L30 和 O30。请根据实际设备修改通道编号、型号和左右手。
 
 ```python
 from linkerbot_hand import HandDevice

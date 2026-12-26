@@ -140,7 +140,7 @@ print(hand.get_temperatures(timeout=1.0).raw)
 
 ### Reading Tactile Arrays
 
-`get_force("fn")` reads the 12×6 tactile array of each of the five fingertips. `fn` denotes the normal tactile array. `force.tactile` preserves its two-dimensional layout, while `force.fn.raw` stores the same device-returned values.
+`get_force("fn")` reads the 12×6 tactile array of each of the five fingertips. Read the row-major fingertip values from `force.fn.raw` and the layout from `hand.get_sensor_info()`.
 
 `raw` contains the raw tactile values returned by the device. A field of `None` means no data is available. In `valid_values`, `True` marks a valid value and `False` marks an invalid value.
 
@@ -192,7 +192,7 @@ print(force.px.raw if force.px is not None else None)
 
 ### Default Tactile Read
 
-`get_force()` reads the normal tactile array `fn` and per-finger normal summaries `fns` by default. Disable any unwanted data in the call.
+`get_force()` reads the normal tactile array `fn` and attempts to read per-finger normal summaries `fns`. If the firmware does not support or respond to the optional query in time, the array remains available and `force.fns` is `None`. An explicit `get_force("fns")` still raises if the read fails.
 
 ```python
 # 读取指定触觉数据，不对点阵求和

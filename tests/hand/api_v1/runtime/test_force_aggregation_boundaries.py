@@ -164,7 +164,7 @@ def test_scalar_only_aggregate_raw_refers_to_latest_query():
         )
         for value in (1, 2)
     )
-    assert merge_force_samples(*samples).raw == (2,) * 5
+    assert merge_force_samples(*samples).field("fns").raw == ((2,),) * 5
 
 
 def test_support_change_before_first_force_sample_still_wakes_snapshot_waiters():

@@ -3,12 +3,37 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import ClassVar, TypeAlias
+
+from linkerbot_transport import _native
 
 from ._force_names import validate_force_field
 from .enums import DataOrigin
 from .errors import UnsupportedOperationError, ValidationError
+
+if not all(
+    hasattr(_native, feature)
+    for feature in (
+        "hand_faults",
+        "hand_declared_capabilities",
+        "hand_wrist_feedback",
+        "hand_tactile_layout",
+        "HandRuntime",
+        "HandRuntimeConfig",
+        "HandDiscoveryCandidate",
+    )
+) or not (
+    hasattr(_native.HandRuntime, "read_force")
+    and hasattr(_native.HandRuntimeConfig, "serial_line")
+    and getattr(_native, "hand_serial_discovery_line", False)
+    and getattr(_native, "hand_force_sample_schema", None) == 2
+):
+    raise ImportError(
+        "linkerbot-hand requires a matching full linkerbot-transport[all]>=2.0.0,<3 "
+        "wheel with force sample schema 2"
+    )
 
 RawNumber: TypeAlias = int | float
 TactileValue: TypeAlias = RawNumber | tuple[RawNumber, RawNumber, RawNumber]
@@ -61,8 +86,9 @@ AngleSample = _RawVectorSample
 @dataclass(frozen=True, slots=True)
 class _FaultStatus:
     raw: int
-    bits: ClassVar[dict[str, tuple[int, str]]]
-    reserved_mask: ClassVar[int] = 0
+    bits: ClassVar[Mapping[str, tuple[int, str]]]
+    reserved_mask: ClassVar[int]
+    _codes: ClassVar[Callable[[int], tuple[str, ...]]]
     label: ClassVar[str]
 
     def __post_init__(self) -> None:
@@ -80,13 +106,7 @@ class _FaultStatus:
 
     @property
     def codes(self) -> tuple[str, ...]:
-        from .faults import FAULT_FLAGS
-
-        return tuple(
-            name
-            for name in FAULT_FLAGS
-            if name in self.bits and self.raw & self.bits[name][0]
-        ) + (("unknown_fault",) if self.reserved_bits else ())
+        return self._codes(self.raw)
 
     @property
     def descriptions(self) -> tuple[str, ...]:
@@ -101,28 +121,13 @@ class _FaultStatus:
 class JointFaultStatus(_FaultStatus):
     __slots__ = ()
     label = "joint"
-    reserved_mask = 0x30
-    bits: ClassVar[dict[str, tuple[int, str]]] = {
-        "hand_layer_stall": (0x01, "Hand layer stall"),
-        "actuator_layer_stall": (0x02, "Actuator layer stall"),
-        "over_current": (0x04, "Overcurrent"),
-        "over_temperature": (0x08, "Overtemperature"),
-        "actuator_abnormal": (0x40, "Actuator abnormal"),
-        "actuator_offline": (0x80, "Actuator offline"),
-    }
+    reserved_mask, bits, _codes = _native.hand_faults["joint"]
 
 
 class _ServoFaultStatus(_FaultStatus):
     __slots__ = ()
     label = "L20Lite"
-    reserved_mask = 0xD0
-    bits: ClassVar[dict[str, tuple[int, str]]] = {
-        "load_overload": (0x20, "Load overload"),
-        "over_current": (0x08, "Overcurrent"),
-        "over_temperature": (0x04, "Overtemperature"),
-        "magnetic_encoder_abnormal": (0x02, "Magnetic encoder abnormal"),
-        "voltage_abnormal": (0x01, "Overvoltage or undervoltage"),
-    }
+    reserved_mask, bits, _codes = _native.hand_faults["servo"]
 
 
 class L20LiteFaultStatus(_ServoFaultStatus):
@@ -143,40 +148,19 @@ class L30FaultStatus(_ServoFaultStatus):
 class L6FaultStatus(_FaultStatus):
     __slots__ = ()
     label = "L6"
-    reserved_mask = 0x80
-    bits: ClassVar[dict[str, tuple[int, str]]] = {
-        "mcu_over_temperature": (0x40, "MCU overtemperature"),
-        "motor_over_temperature": (0x20, "Motor overtemperature"),
-        "overload_2": (0x10, "Overload 2"),
-        "overload_1": (0x08, "Overload 1"),
-        "phase_a_over_current": (0x04, "Phase A overcurrent"),
-        "phase_c_over_current": (0x02, "Phase C overcurrent"),
-        "phase_b_over_current": (0x01, "Phase B overcurrent"),
-    }
+    reserved_mask, bits, _codes = _native.hand_faults["L6"]
 
 
 class L20FaultStatus(_FaultStatus):
     __slots__ = ()
     label = "L20"
-    bits: ClassVar[dict[str, tuple[int, str]]] = {
-        "motor_communication_abnormal": (0x80, "Motor communication abnormal"),
-        "soft_rotor_lock": (0x40, "Software-detected overcurrent"),
-        "over_temperature": (0x20, "Overtemperature"),
-        "motor_self_test_abnormal": (0x10, "Motor self-test abnormal"),
-        "voltage_abnormal": (0x08, "Motor voltage abnormal"),
-        "motor_stall": (0x04, "Motor stall"),
-        "over_current": (0x02, "Overcurrent"),
-        "motor_rotor_lock": (0x01, "Motor rotor lock"),
-    }
+    reserved_mask, bits, _codes = _native.hand_faults["L20"]
 
 
 class L20ModbusFaultStatus(L20FaultStatus):
     __slots__ = ()
     label = "L20 Modbus"
-    bits: ClassVar[dict[str, tuple[int, str]]] = {
-        **L20FaultStatus.bits,
-        "soft_rotor_lock": (0x40, "Software overcurrent or equivalent protection"),
-    }
+    reserved_mask, bits, _codes = _native.hand_faults["L20 Modbus"]
 
     @property
     def software_over_current(self) -> bool:
@@ -348,24 +332,19 @@ class TactileSensorMetadata:
 
 @dataclass(frozen=True, slots=True)
 class TactileSensorSample:
-    """One sensor's assembled bytes and declared-field decoded values."""
+    """One sensor's decoded fields and the static metadata that describes them."""
 
     metadata: TactileSensorMetadata
-    raw_data: bytes
     fields: tuple[TactileFieldSample, ...]
 
     def __post_init__(self) -> None:
         if not isinstance(self.metadata, TactileSensorMetadata):
             raise ValidationError("metadata must be TactileSensorMetadata")
-        if not isinstance(self.raw_data, bytes):
-            raise ValidationError("raw_data must be bytes")
         if not isinstance(self.fields, tuple) or any(
             not isinstance(value, TactileFieldSample) for value in self.fields
         ):
             raise ValidationError("fields must contain TactileFieldSample values")
         if self.metadata.available:
-            if len(self.raw_data) != self.metadata.total_data_length:
-                raise ValidationError("raw_data length must match sensor metadata")
             descriptors = tuple(
                 (
                     field.semantic,
@@ -388,7 +367,7 @@ class TactileSensorSample:
             )
             if descriptors != expected:
                 raise ValidationError("decoded tactile fields must match metadata")
-        elif self.raw_data or self.fields:
+        elif self.fields:
             raise ValidationError("an unavailable tactile sensor cannot contain data")
 
 
@@ -428,8 +407,7 @@ class ForceFieldSample:
     For ``xyz``, each finger contains one (x, y, z) tuple per point and validity
     is per point. Other fields retain scalar elements. ``t`` uses degrees C;
     force fields retain the device-reported force unit without conversion.
-    Matrix geometry and descriptor offsets remain in ``ForceSample.tactile``
-    and ``ForceSample.sensors``. ``meta`` belongs to this physical query only.
+    Layout evidence is independent of values. ``meta`` belongs to this physical query only.
     """
 
     name: str
@@ -452,11 +430,10 @@ class ForceSample:
     requested queries and any fields supplied by the same native response.
     """
 
-    raw: tuple[RawNumber, ...]
-    tactile: tuple[TactileMatrix, ...]
     meta: SampleMeta
-    sensors: tuple[TactileSensorSample, ...] = ()
     fields: tuple[ForceFieldSample, ...] = ()
+    sensor_metadata: tuple[TactileSensorMetadata, ...] = ()
+    matrix_shapes: tuple[tuple[int, int], ...] = ()
     unsupported_fields: tuple[str, ...] = ()
     query_channel: str = "force"
 
@@ -557,33 +534,24 @@ class NormalForceResultantSample:
         if not isinstance(sample, ForceSample):
             raise ValidationError("sample must be ForceSample")
         expected_names = ("thumb", "index", "middle", "ring", "pinky")
-        if (
-            tuple(sensor.metadata.sensor_name for sensor in sample.sensors)
-            != expected_names
-        ):
-            raise UnsupportedOperationError(
-                "force sample does not contain all five fingertip sensors"
-            )
-
-        raw: list[RawNumber] = []
-        units: list[str | None] = []
-        for sensor in sample.sensors:
-            fields = tuple(
-                field for field in sensor.fields if field.semantic.lower() == "fns"
-            )
-            if len(fields) != 1 or len(fields[0].values) != 1:
+        field = sample.fns
+        if field is not None:
+            if not field.meta.valid or field.sensor_names != expected_names:
                 raise UnsupportedOperationError(
-                    f"{sensor.metadata.sensor_name} sensor does not expose "
-                    "one scalar FnS field"
+                    "force sample has no complete fingertip FnS field"
                 )
-            value = fields[0].values[0]
-            if isinstance(value, tuple):
-                raise ValidationError("FnS must contain scalar protocol values")
-            raw.append(value)
-            units.append(sensor.metadata.data_unit)
-        return cls(
-            sensor_names=expected_names,
-            raw=tuple(raw),
-            units=tuple(units),
-            meta=sample.meta,
-        )
+            if len(field.raw) != len(expected_names):
+                raise UnsupportedOperationError(
+                    "force sample does not contain all five fingertip FnS values"
+                )
+            raw_values: list[RawNumber] = []
+            for name, values in zip(expected_names, field.raw, strict=True):
+                if values is None or len(values) != 1:
+                    raise UnsupportedOperationError(
+                        f"{name} sensor does not expose one scalar FnS field"
+                    )
+                if isinstance(values[0], tuple):
+                    raise ValidationError("FnS must contain scalar protocol values")
+                raw_values.append(values[0])
+            return cls(expected_names, tuple(raw_values), field.units, field.meta)
+        raise UnsupportedOperationError("force sample has no fingertip FnS field")

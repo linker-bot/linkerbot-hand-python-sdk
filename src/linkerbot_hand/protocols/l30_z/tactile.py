@@ -7,7 +7,9 @@ from collections.abc import Callable
 from ...api._readings import TactileMatrix
 from ...api.errors import ProtocolError
 from ...capabilities.types import TelemetrySemantic
+from .._native import fd
 from ..base import ResponseProgress, SamplePayload
+from ..common.tactile import unpack_12x6
 from .framing import FINGERS
 
 
@@ -19,34 +21,23 @@ class TactileReader:
         self._matrices: list[TactileMatrix] = []
 
     def consumer(self, index: int) -> Callable[[bytes, int], ResponseProgress]:
-        first: tuple[int, bytes] | None = None
+        native = fd.L30ZTactile()
 
         def consume(payload: bytes, control: int) -> ResponseProgress:
-            nonlocal first
             if index != len(self._matrices):
                 raise ProtocolError("out-of-order L30 fingertip response")
-            sequence = control & 3
-            expected = 61 if sequence == 0 else 11
-            if len(payload) != expected:
-                raise ProtocolError("invalid L30 tactile fragment length")
-            if sequence == 0:
-                if first is not None and first != (control, payload):
-                    raise ProtocolError("conflicting duplicate L30 tactile fragment")
-                first = (control, payload)
+            try:
+                data = native.offer(payload, control)
+            except ValueError as exc:
+                raise ProtocolError(str(exc).replace("L30-Z", "L30")) from exc
+            if data is None:
                 return ResponseProgress(matched=True)
-            # Both nibbles advance by one: the rolling counter (including
-            # wrap) and the fragment number in the same pair (4/5 or 8/9).
-            if first is None or control != (first[0] + 0x11) & 0xFF:
-                raise ProtocolError("nonconsecutive L30 tactile fragments")
-            data = first[1] + payload
             self._matrices.append(
                 TactileMatrix(
                     name=self._channels[index],
                     rows=12,
                     columns=6,
-                    raw=tuple(
-                        tuple(data[start : start + 6]) for start in range(0, 72, 6)
-                    ),
+                    raw=unpack_12x6(data, 1)[0],
                 )
             )
             result = None

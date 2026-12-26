@@ -1,144 +1,120 @@
-"""Identity decoding with explicit register layouts and conservative evidence."""
+"""Adapt one SDK identity decode to the public immutable Hand records."""
 
 from __future__ import annotations
 
-import re
 from collections.abc import Hashable
-from dataclasses import dataclass, replace
+from dataclasses import replace
+from struct import iter_unpack
 from typing import Literal
 
 from ...api._device_info import DeviceInfo, VersionField
 from ...api._readings import SampleMeta
 from ...api.enums import HandSide
 from ...api.errors import IdentityMismatchError, ProtocolError
+from ...capabilities.registry import get_declared_capabilities
 from ...capabilities.types import DeviceCapabilities
+from .._native import modbus
 from ..base import IdentityResult
-from ..common.classic_can import FactoryIdentity, parse_factory_identity
 
 
-@dataclass(frozen=True, slots=True)
-class NumericIdentityLayout:
-    """DOF, revision, three serial words, L/R, then model-specific versions."""
-
-    register_count: int
-    start_address: int
-    hardware: tuple[int, ...]
-    firmware: tuple[int, ...]
-    mechanical: tuple[int, ...]
-
-
-def numeric_identity(
+def identity_from_registers(
+    model: str,
     registers: tuple[int, ...],
-    *,
-    layout: NumericIdentityLayout,
-    capabilities: DeviceCapabilities,
     endpoint_id: Hashable,
+    capabilities: DeviceCapabilities | None = None,
+) -> IdentityResult | None:
+    """Discovery requires model evidence; explicit open may retain opaque UIDs."""
+    configured = capabilities.side.value if capabilities is not None else None
+    try:
+        decoded = modbus.identity(model, registers, configured)
+    except modbus.IdentityMismatch as error:
+        raise IdentityMismatchError(str(error)) from error
+    except ValueError as error:
+        raise ProtocolError(str(error)) from error
+    if decoded is None:
+        return None
+    return project_identity(model, decoded, endpoint_id, capabilities)
+
+
+def identity_from_bytes(
+    model: str,
+    raw: bytes,
+    endpoint_id: Hashable,
+    capabilities: DeviceCapabilities | None = None,
+) -> IdentityResult | None:
+    """Project a native device's register evidence using the same decoder."""
+    if len(raw) % 2:
+        raise ProtocolError("Modbus identity must contain complete registers")
+    registers = tuple(word for (word,) in iter_unpack(">H", raw))
+    return identity_from_registers(model, registers, endpoint_id, capabilities)
+
+
+def project_identity(
+    model: str,
+    decoded: tuple[dict, tuple],
+    endpoint_id: Hashable,
+    capabilities: DeviceCapabilities | None = None,
 ) -> IdentityResult:
-    """Recognize the agreed register profile using its ASCII L/R and DOF.
-
-    This is a provisional layout rule, not a globally unique product code.
-    Discovery must reject endpoints matching more than one model layout.
-    """
-    if len(registers) != layout.register_count:
-        raise ProtocolError(f"{capabilities.model} identity register count is invalid")
-    if registers[0] != len(capabilities.joints):
-        raise IdentityMismatchError(
-            f"expected six-axis profile, got DOF {registers[0]}"
+    """Adapt decoded native identity evidence for open and discovery."""
+    fields, evidence = decoded
+    if fields["reported_side"] is not None:
+        fields["reported_side"] = HandSide(fields["reported_side"])
+    if capabilities is None:
+        capabilities = get_declared_capabilities(
+            model, side=fields["reported_side"], protocol="modbus_rtu"
         )
-    side = reported_side(registers[5], capabilities.side)
-
-    def version(offsets: tuple[int, ...]) -> VersionField | None:
-        if not offsets:
-            return None
-        values = tuple(registers[i] for i in offsets)
-        return VersionField(
-            raw=register_bytes(values),
-            text=".".join(map(str, values)),
-            major=values[0],
-            minor=values[1] if len(values) > 1 else None,
-            patch=values[2] if len(values) > 2 else None,
-        )
-
-    pcb, firmware, mechanical = (
-        version(layout.hardware),
-        version(layout.firmware),
-        version(layout.mechanical),
-    )
-    assert pcb is not None and firmware is not None
-    serial = "-".join(map(str, registers[2:5]))
-    profile = replace(
-        capabilities,
-        identity=replace(
-            capabilities.identity,
-            verified=True,
-            firmware=firmware.text,
-            hardware_revision=pcb.text,
-            mechanical_revision=mechanical.text if mechanical else None,
-            serial_number=serial,
-            reported_side=side,
-        ),
-    )
+    for key in (
+        "hand_version",
+        "pcb_version",
+        "firmware_version",
+        "mechanical_version",
+    ):
+        if fields.get(key) is not None:
+            fields[key] = VersionField(*fields[key])
     info = DeviceInfo(
-        model=profile.model,
-        side=side,
-        reported_side=side,
-        serial_number=serial,
-        pcb_version=pcb,
-        firmware_version=firmware,
-        mechanical_version=mechanical,
-        product_code=None,
-        sensor_variant=None,
-        raw_identity=register_bytes(registers),
+        model=model,
+        side=capabilities.side,
         meta=SampleMeta.unavailable(),
         protocol_name="modbus_rtu",
-        degrees_of_freedom=registers[0],
-        hand_version=version((1,)),
-        serial_number_parts=registers[2:5],
-        identification_method=f"modbus_direction_register:{layout.start_address + 5}",
+        **fields,
     )
-    # Hardware/serial are reconnect evidence. Firmware can legitimately change.
-    fingerprint = (
-        "modbus_rtu",
-        endpoint_id,
-        registers[:6],
-        tuple(registers[i] for i in layout.hardware),
+    supported = capabilities.identity.supported_fields
+    if info.product_code is not None:
+        supported = tuple(
+            dict.fromkeys(
+                (
+                    *supported,
+                    "serial_number",
+                    "product_code",
+                    "sensor_variant",
+                    "reported_side",
+                )
+            )
+        )
+    identity = replace(
+        capabilities.identity,
+        verified=info.reported_side is not None,
+        hardware_revision=info.pcb_version.text,
+        firmware=info.firmware_version.text,
+        mechanical_revision=info.mechanical_version.text
+        if info.mechanical_version
+        else None,
+        serial_number=info.serial_number,
+        product_code=info.product_code,
+        sensor_variant=info.sensor_variant,
+        reported_side=info.reported_side,
+        supported_fields=supported,
     )
-    return IdentityResult(profile, info, fingerprint)
+    return IdentityResult(
+        replace(capabilities, identity=identity),
+        info,
+        ("modbus_rtu", endpoint_id, *evidence),
+        configured_identity=not identity.verified,
+    )
 
 
 def register_bytes(
     registers: tuple[int, ...], *, word_byteorder: Literal["big", "little"] = "big"
 ) -> bytes:
     """Preserve register values; string byte order is profile-specific."""
-    return b"".join(value.to_bytes(2, word_byteorder) for value in registers)
-
-
-def reported_side(value: int, configured: HandSide) -> HandSide:
-    """Decode a documented ASCII L/R register and reject configuration drift."""
-    side = {ord("L"): HandSide.LEFT, ord("R"): HandSide.RIGHT}.get(value)
-    if side is None:
-        raise ProtocolError("Modbus identity contains an invalid ASCII hand direction")
-    if side is not configured:
-        raise IdentityMismatchError("reported Modbus side does not match configuration")
-    return side
-
-
-def product_identity(
-    registers: tuple[int, ...], *, factory_models: tuple[str, ...], side: HandSide
-) -> FactoryIdentity | None:
-    """Recognize the observed low-byte-first factory UID; retain unknowns raw.
-
-    Only complete ASCII factory codes with a known model prefix are evidence.
-    No inference from a slave address, DOF, substring or the USB adapter is made.
-    """
-    data = register_bytes(registers, word_byteorder="little").rstrip(b"\x00")
-    if not re.fullmatch(
-        rb"[A-Z][A-Z0-9]*-[A-Z0-9]+-[A-Z0-9]+-[LR](?:-[A-Z0-9]+){0,3}", data
-    ):
-        return None
-    code = data.decode("ascii")
-    if code.split("-", 1)[0] not in factory_models:
-        return None
-    return parse_factory_identity(
-        code, expected_model=factory_models, configured_side=side
-    )
+    return modbus.register_bytes(registers, word_byteorder == "little")

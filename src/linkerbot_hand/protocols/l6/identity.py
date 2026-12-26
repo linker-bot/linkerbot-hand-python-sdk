@@ -13,7 +13,6 @@ def l6_identity_transaction(
     return basic_classic_identity_transaction(
         capabilities,
         public_model="L6",
-        factory_models=("LHL6",),
         # L6's PCB version object and its C1 request (C1 01) differ from the
         # rest of the classic family; the flag switches both.
         l6_pcb_format=True,

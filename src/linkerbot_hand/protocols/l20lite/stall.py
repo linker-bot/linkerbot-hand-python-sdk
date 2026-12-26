@@ -4,6 +4,7 @@ from ...api._readings import RawNumber
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError
 from ...capabilities.types import CommandSemantic, DeviceCapabilities
+from .._native import classic
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from ..common.classic_can import build_classic_message, classic_route, matching_data
 from ..common.classic_multi_axis import _validated_u8
@@ -24,10 +25,8 @@ def stall_transaction(
     raw = _validated_u8(values, command, semantic.value)
     opcode, telemetry = STALL_COMMANDS[semantic]
     route = classic_route(capabilities.side)
-    requests = {
-        group: bytes((opcode, group, *raw[offset : offset + 5]))
-        for group, offset in ((1, 0), (2, 5))
-    }
+    packets = classic.stall(route.arbitration_id, opcode, raw)
+    requests = dict(enumerate(packets, start=1))
     received: dict[int, tuple[int, ...]] = {}
 
     def consume(message: object) -> ResponseProgress:

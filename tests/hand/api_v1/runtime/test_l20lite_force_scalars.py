@@ -74,6 +74,17 @@ def test_default_reads_only_matrix_and_normal_summary(device):
     assert sample.fts is sample.fds is sample.px is None
 
 
+def test_default_keeps_matrix_when_normal_summary_does_not_respond(device):
+    hand, script = device
+    script.unsupported_queries.add(0x20)
+    sample = hand.get_force(timeout=1)
+    assert len(sample.fn.raw) == 5
+    assert sample.fn is not None
+    assert sample.fns is None
+    with pytest.raises(TimeoutError):
+        hand.get_force("fns", timeout=1)
+
+
 def test_direction_sentinel_and_reserved_codes_are_preserved_but_invalid(device):
     hand, script = device
     script.readings[0x22] = (0, 127, 128, 254, 255)

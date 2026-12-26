@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Hashable
 from dataclasses import replace
-from itertools import count
-from struct import Struct
 
-from linkerbot_transport import CANRouteKey
+from linkerbot_transport import CANRouteKey, _native
 from linkerbot_transport.canfd import CANFDMessage
 
 from ...api._readings import L30FaultStatus, RawNumber
@@ -18,6 +16,7 @@ from ...capabilities.types import (
     DeviceCapabilities,
     TelemetrySemantic,
 )
+from .._native import baseline, fd
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from .framing import (
     CURRENT,
@@ -35,8 +34,8 @@ from .framing import (
 from .identity import IdentityReader
 from .tactile import TactileReader
 
-_VECTOR = Struct(">17h")
-_BASELINE = (TelemetrySemantic.ANGLES, TelemetrySemantic.FAULTS)
+_JOINT_COUNT = fd.l30_shape[0]
+_BASELINE = baseline("L30")
 _READS = {
     TelemetrySemantic.ANGLES: POSITION,
     TelemetrySemantic.MEASURED_SPEEDS: SPEED,
@@ -71,10 +70,12 @@ class L30ZProtocolBackend:
         if side is not HandSide.NOT_APPLICABLE:
             raise ProtocolError("L30 requires NOT_APPLICABLE side")
         self._node = node_id
-        self._read_frames = count()
-        # On this node each write command has its own ACK ID. Polls and
-        # unrelated writes must not exhaust another ID's four-bit counter.
-        self._write_frames = {cmd: count() for cmd in (*_WRITES.values(), ENABLE)}
+        # Polls and explicit reads consume the same native counter. Write ACKs
+        # have separate routes, so no other command can exhaust their nibbles.
+        self._read_frames = _native.FrameCounter(0)
+        self._write_frames = {
+            cmd: _native.FrameCounter(0) for cmd in (*_WRITES.values(), ENABLE)
+        }
         self._routes = tuple(
             response_route(node_id, command, write=write)
             for write, commands in (
@@ -104,8 +105,7 @@ class L30ZProtocolBackend:
     ) -> ProtocolTransaction:
         write = bool(payload)
         if counter is None:
-            frames = self._write_frames[command] if write else self._read_frames
-            counter = next(frames) & 0x0F
+            counter = next(self._write_frames[command] if write else self._read_frames)
         request = build_request(
             self._node,
             command,
@@ -156,6 +156,17 @@ class L30ZProtocolBackend:
     def read_transaction(
         self, semantic: TelemetrySemantic, capabilities: DeviceCapabilities
     ) -> ProtocolTransaction:
+        return self._read_transaction(semantic, capabilities, counter=None)
+
+    def _read_transaction(
+        self,
+        semantic: TelemetrySemantic,
+        capabilities: DeviceCapabilities,
+        *,
+        counter: int | None,
+    ) -> ProtocolTransaction:
+        # Native poll templates and replay use a placeholder. Only the wire
+        # owner advances the shared read counter when a request is dispatched.
         _check_profile(capabilities)
         telemetry = capabilities.telemetry_channel(semantic)
         if telemetry is None or not telemetry.device_queried:
@@ -168,6 +179,7 @@ class L30ZProtocolBackend:
                         ("read", semantic, command),
                         command,
                         reader.consumer(index),
+                        counter=counter,
                         estimated_duration_s=telemetry.estimated_transaction_s
                         / len(FINGERS),
                     )
@@ -178,9 +190,10 @@ class L30ZProtocolBackend:
 
         def decode(body: bytes, _: int) -> ResponseProgress:
             byte_vector = command in (TEMPERATURE, FAULT)
-            if len(body) != (17 if byte_vector else _VECTOR.size):
-                raise ProtocolError(f"invalid L30 {semantic.value} length")
-            raw = tuple(body) if byte_vector else _VECTOR.unpack(body)
+            try:
+                raw = fd.z_decode(body, byte_vector)
+            except ValueError as exc:
+                raise ProtocolError(f"invalid L30 {semantic.value} length") from exc
             sample = SamplePayload(
                 semantic=semantic,
                 raw=raw,
@@ -194,6 +207,7 @@ class L30ZProtocolBackend:
             ("read", semantic),
             command,
             decode,
+            counter=counter,
             estimated_duration_s=telemetry.estimated_transaction_s,
         )
 
@@ -216,7 +230,7 @@ class L30ZProtocolBackend:
         spec = capabilities.command(semantic)
         if spec is None or semantic not in _WRITES:
             raise UnsupportedOperationError(f"L30 cannot set {semantic.value}")
-        if len(values) != 17 or any(
+        if len(values) != _JOINT_COUNT or any(
             not spec.range_for(index).contains(value)
             for index, value in enumerate(values)
         ):
@@ -240,7 +254,7 @@ class L30ZProtocolBackend:
             ("command", semantic),
             _WRITES[semantic],
             _acknowledgement(publications),
-            payload=_VECTOR.pack(*values),
+            payload=fd.l30_i16(values),
             counter=counter,
         )
 
@@ -250,18 +264,21 @@ class L30ZProtocolBackend:
         _check_profile(capabilities)
         if operation not in ("enable", "disable"):
             raise UnsupportedOperationError(f"L30 does not support {operation}")
-        disable = self._exchange(
-            ("operation", "disable"), ENABLE, _acknowledgement(), payload=bytes(17)
-        )
-        if operation == "disable":
-            return disable
-        # Legacy V6 requires an explicit 0 -> 1 edge to re-enable. Use an
-        # interruptible runtime delay only after the disable was acknowledged.
-        enable = self._exchange(
-            ("operation", "enable"), ENABLE, _acknowledgement(), payload=bytes([1]) * 17
-        )
-        return replace(
-            disable, next_transaction=replace(enable, pre_dispatch_delay_s=0.2)
+        return _chain(
+            tuple(
+                replace(
+                    self._exchange(
+                        ("operation", "enable" if enabled else "disable"),
+                        ENABLE,
+                        _acknowledgement(),
+                        payload=payload,
+                    ),
+                    pre_dispatch_delay_s=delay,
+                )
+                for enabled, payload, delay in fd.z_enable_sequence(
+                    operation == "enable"
+                )
+            )
         )
 
     def decode_report(

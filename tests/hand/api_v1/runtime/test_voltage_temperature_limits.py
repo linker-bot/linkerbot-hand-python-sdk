@@ -282,7 +282,7 @@ def test_invalid_limit_commands_fail_before_submission(case, values):
         assert state.command_log == []
 
 
-@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "O20", "L30", "O30"])
+@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "L30", "O30"])
 def test_existing_models_do_not_gain_limit_support(model):
     caps = get_declared_capabilities(model, side=None if model == "L30" else "left")
     hand, _, transport = make_hand(capabilities=caps)

@@ -23,10 +23,6 @@ from tests.hand.api_v1.runtime.l30_canfd_fake import (
     L30DeviceScript,
     ScriptedL30Transport,
 )
-from tests.hand.api_v1.runtime.o20_canfd_fake import (
-    O20DeviceScript,
-    ScriptedO20Transport,
-)
 from tests.hand.api_v1.runtime.o30_canfd_fake import (
     O30DeviceScript,
     ScriptedO30Transport,
@@ -52,16 +48,13 @@ def _discover(model="L30", **o30_options):
     if model == "L30":
         script = L30DeviceScript(side_code=0)
         factory = lambda: ScriptedL30Transport(script)
-    elif model == "O20":
-        script = O20DeviceScript(HandSide.LEFT)
-        factory = lambda: ScriptedO20Transport(script)
     elif model == "O30":
         script = O30DeviceScript(**o30_options)
         factory = lambda: ScriptedO30Transport(script)
     else:
         script = make_script(model, HandSide.LEFT)
         factory = lambda: ScriptedClassicCANTransport(script)
-    channel = _fd_channel() if model in {"L30", "O20", "O30"} else _classic_channel()
+    channel = _fd_channel() if model in {"L30", "O30"} else _classic_channel()
     source = _Source(
         channel,
         {TransportKind.CAN: _empty_transport, channel.kind: factory},
@@ -87,7 +80,7 @@ def _assert_closed(hand, source):
 
 
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
-@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "L30", "O20", "O30"])
+@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "L30", "O30"])
 def test_replacement_is_rejected_on_every_first_open_attempt(model, batch):
     script, source, report = _discover(model)
     candidate = report.require_one()
@@ -104,8 +97,6 @@ def test_replacement_is_rejected_on_every_first_open_attempt(model, batch):
         replacement = "-".join(parts)
     elif model == "L30":
         field, replacement = "serial_number", 999
-    elif model == "O20":
-        field, replacement = "serial_number", "SN-O20-OTHER"
     else:
         field, replacement = "device_uid", "OTHER-UID-O30"
     original = getattr(script, field)
@@ -255,7 +246,7 @@ def test_manually_supplied_candidate_without_fingerprint_keeps_existing_behavior
     _assert_closed(hand, source)
 
 
-@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "L30", "O20", "O30"])
+@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "L30", "O30"])
 def test_discovered_identity_uses_the_same_public_contract_as_active_reads(model):
     from linkerbot_hand import DeviceInfo, SampleTimestamp, VersionField
 

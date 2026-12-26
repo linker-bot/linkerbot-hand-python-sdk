@@ -11,12 +11,15 @@ from ...api._readings import RawNumber, TactileMatrix
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError, ValidationError
 from ...capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
+from .._native import modbus
 from ..base import (
+    IdentityResult,
     NextTransactionFactory,
     ProtocolTransaction,
     ResponseProgress,
     SamplePayload,
 )
+from .identity import identity_from_registers
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,17 +46,14 @@ class JointRegisterLayout:
     def encode(self, values: tuple[RawNumber, ...]) -> tuple[int, ...]:
         if len(values) != len(self.offsets):
             raise ValidationError("command length does not match register layout")
-        registers = [0] * self.register_count
-        for offset, value in zip(self.offsets, values, strict=True):
-            if type(value) is not int or not 0 <= value <= 65535:
-                raise ValidationError("register values must be unsigned 16-bit ints")
-            registers[offset] = value
-        return tuple(registers)
+        if any(type(value) is not int or not 0 <= value <= 65535 for value in values):
+            raise ValidationError("register values must be unsigned 16-bit ints")
+        return modbus.encode(self.register_count, self.offsets, values)
 
     def decode(self, registers: tuple[int, ...]) -> tuple[int, ...]:
         if len(registers) != self.register_count:
             raise ProtocolError("response length does not match register layout")
-        return tuple(registers[offset] for offset in self.offsets)
+        return modbus.decode(self.register_count, self.offsets, registers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +67,18 @@ class MatrixRegisterLayout:
     cell_max: int = 65535
     selector_function: int = 0x06
     read_geometry_first: bool = False
+
+
+def sdk_registers(model: str):
+    """Expose the SDK register profile with the existing Python value types."""
+    count, slots, writes, reads, identity, matrix = modbus.profile(model)
+    return (
+        JointRegisterLayout(count, slots),
+        {CommandSemantic(k): v for k, v in writes.items()},
+        {TelemetrySemantic(k): v for k, v in reads.items()},
+        identity,
+        MatrixRegisterLayout(*matrix),
+    )
 
 
 def register_transaction(
@@ -105,11 +117,13 @@ def register_transaction(
 
 
 class ModbusRegisterBackend:
-    """Shared vector reads/writes; models supply layout, addresses and identity.
+    """Shared SDK register operations; custom layouts keep their own addresses."""
 
-    Additional RS485 protocols can use the serial backend without this class;
-    additional Modbus models only supply their register profile and decoders.
-    """
+    _sdk_model: str | None = None
+    _identity_block: tuple[int, int] | None = None
+    _identity_timeout_s: float = 0.2
+    _matrix_layout: MatrixRegisterLayout | None = None
+    _matrix_size: tuple[int, int] | None = None
 
     def __init__(
         self,
@@ -145,6 +159,7 @@ class ModbusRegisterBackend:
         values: tuple[int, ...] = (),
         *,
         timeout_s: float | None = None,
+        deadline_s: float | None = None,
     ) -> ModbusRequest:
         return ModbusRequest(
             self._route.slave_id,
@@ -153,7 +168,45 @@ class ModbusRegisterBackend:
             count,
             values,
             self._response_timeout_s if timeout_s is None else timeout_s,
+            _deadline_s=deadline_s,
         )
+
+    def identity_transaction(
+        self, capabilities: DeviceCapabilities
+    ) -> ProtocolTransaction:
+        if self._sdk_model is not None:
+            spec = modbus.identity_request(self._sdk_model)
+        elif self._identity_block is not None:
+            spec = (0x04, *self._identity_block)
+        else:
+            raise UnsupportedOperationError("no Modbus identity block is configured")
+        request = self.request(*spec, timeout_s=self._identity_timeout_s)
+
+        def decode(response: ModbusResponse) -> ResponseProgress:
+            return ResponseProgress(
+                matched=True,
+                complete=True,
+                result=self.identity_from_registers(response.registers, capabilities),
+            )
+
+        return register_transaction(
+            request, key=("identity", self.endpoint_id), decode=decode
+        )
+
+    def identity_from_registers(
+        self, regs: tuple[int, ...], capabilities: DeviceCapabilities
+    ) -> IdentityResult:
+        result = identity_from_registers(
+            capabilities.model, regs, self.endpoint_id, capabilities
+        )
+        if result is None:
+            raise ProtocolError("incomplete Modbus identity response")
+        return result
+
+    def baseline_semantics(
+        self, capabilities: DeviceCapabilities
+    ) -> tuple[TelemetrySemantic, ...]:
+        return (TelemetrySemantic.ANGLES, TelemetrySemantic.FAULTS)
 
     def command_transaction(
         self,
@@ -166,9 +219,18 @@ class ModbusRegisterBackend:
             raise UnsupportedOperationError(
                 f"unsupported Modbus command {semantic.value}"
             )
-        request = self.request(
-            0x10, address, self._layout.register_count, self._layout.encode(values)
-        )
+        if self._sdk_model is None:
+            request = self.request(
+                0x10, address, self._layout.register_count, self._layout.encode(values)
+            )
+        else:
+            if any(type(value) is not int for value in values):
+                raise ValidationError("register values must be unsigned 16-bit ints")
+            try:
+                spec = modbus.command_request(self._sdk_model, semantic.value, values)
+            except (ValueError, TypeError) as exc:
+                raise ValidationError(str(exc)) from exc
+            request = self.request(*spec)
         return register_transaction(request, key=("write", semantic), acknowledged=True)
 
     def read_transaction(
@@ -176,17 +238,28 @@ class ModbusRegisterBackend:
         semantic: TelemetrySemantic,
         capabilities: DeviceCapabilities,
     ) -> ProtocolTransaction:
+        if semantic is TelemetrySemantic.FORCE and self._matrix_layout is not None:
+            return self.matrix_transaction(self._matrix_layout, size=self._matrix_size)
         spec = self._telemetry_addresses.get(semantic)
         if spec is None or capabilities.telemetry_channel(semantic) is None:
             raise UnsupportedOperationError(
                 f"unsupported Modbus telemetry {semantic.value}"
             )
-        function, address = spec
-        layout = self._telemetry_layouts.get(semantic, self._layout)
-        request = self.request(function, address, layout.register_count)
+        model = self._sdk_model
+        if model is None:
+            layout = self._telemetry_layouts.get(semantic, self._layout)
+            request = self.request(*spec, layout.register_count)
+        else:
+            request = self.request(*modbus.read_request(model, semantic.value))
 
         def decode(response: ModbusResponse) -> ResponseProgress:
-            raw = layout.decode(response.registers)
+            if model is None:
+                raw = layout.decode(response.registers)
+            else:
+                try:
+                    raw = modbus.decode_read(model, semantic.value, response.registers)
+                except (ValueError, TypeError) as exc:
+                    raise ProtocolError(str(exc)) from exc
             payload = self.vector_payload(semantic, raw, capabilities)
             return ResponseProgress(matched=True, complete=True, result=payload)
 
@@ -217,6 +290,18 @@ class ModbusRegisterBackend:
         operation: str,
         capabilities: DeviceCapabilities,
     ) -> ProtocolTransaction:
+        if (
+            self._sdk_model is not None
+            and operation == "clear_faults"
+            and capabilities.operations.clear_faults
+        ):
+            try:
+                request = self.request(*modbus.clear_faults_request(self._sdk_model))
+            except ValueError as exc:
+                raise UnsupportedOperationError(str(exc)) from exc
+            return register_transaction(
+                request, key=("operation", operation), acknowledged=True
+            )
         raise UnsupportedOperationError(f"unsupported Modbus operation {operation}")
 
     def matrix_transaction(
@@ -225,178 +310,74 @@ class ModbusRegisterBackend:
         *,
         size: tuple[int, int] | None = None,
     ) -> ProtocolTransaction:
-        """Read five fingers atomically, yielding only between complete fingers."""
-        if size is not None and (
-            layout.size_address is None or size[0] * size[1] > layout.max_cells
-        ):
-            raise ValidationError("matrix output size is unsupported by this profile")
-        if layout.read_geometry_first:
-            return self._variable_matrix_transaction(layout)
-        matrices: list[TactileMatrix] = []
-        fingers = ("thumb", "index", "middle", "ring", "pinky")
-        following: ProtocolTransaction | None = None
-        read_count = 2 + (layout.max_cells if size is None else size[0] * size[1])
-        for index in range(5, 0, -1):
-            request = self.request(0x04, layout.input_address, read_count)
+        """Native code owns the selector, geometry, chunks and complete round."""
+        return self._matrix_stage(self._matrix_round(layout, size))
 
-            def decode(
-                response: ModbusResponse, sensor: int = index
-            ) -> ResponseProgress:
-                registers = response.registers
-                if len(registers) != read_count:
-                    raise ProtocolError("matrix response length does not match request")
-                if registers[0] != sensor:
-                    raise ProtocolError(
-                        f"matrix selector not ready: requested {sensor}, got {registers[0]}"
-                    )
-                rows, columns = (registers[1] >> 4) & 15, registers[1] & 15
-                # The profiles define only the low byte of the size register.
-                if not rows or not columns or rows * columns > layout.max_cells:
-                    raise ProtocolError("invalid matrix dimensions returned by device")
-                if size is not None and (rows, columns) != size:
-                    raise ProtocolError("matrix output dimensions have not applied")
-                data = registers[2 : 2 + rows * columns]
-                if len(data) != rows * columns or any(
-                    v > layout.cell_max for v in data
-                ):
-                    raise ProtocolError("invalid matrix cells returned by device")
-                matrices.append(
-                    TactileMatrix(
-                        fingers[sensor - 1],
-                        rows,
-                        columns,
-                        tuple(
-                            tuple(data[r * columns : (r + 1) * columns])
-                            for r in range(rows)
-                        ),
-                    )
-                )
-                return ResponseProgress(
-                    matched=True,
-                    complete=True,
-                    result=SamplePayload(
-                        TelemetrySemantic.FORCE, tactile=tuple(matrices)
-                    )
-                    if sensor == 5
-                    else None,
-                )
+    def prepare_matrix(self):
+        if self._matrix_layout is None:
+            raise UnsupportedOperationError("no Modbus matrix layout")
+        reader = self._matrix_round(self._matrix_layout, self._matrix_size)
+        # One bounded window for the whole round, with time for shared-bus
+        # admission, deliberate inter-finger yields and selector writes.
+        budget = reader.max_exchanges() * self._response_timeout_s + 1.0
+        return budget, lambda deadline: self._matrix_stage(reader, deadline)
 
-            read = register_transaction(
-                request,
-                key=("matrix", index),
-                decode=decode,
-                next_transaction=following,
+    @staticmethod
+    def _matrix_round(layout: MatrixRegisterLayout, size: tuple[int, int] | None):
+        try:
+            return modbus.MatrixRound(
+                layout.selector_address,
+                layout.input_address,
+                layout.max_cells,
+                layout.size_address,
+                layout.cell_max,
+                layout.selector_function,
+                layout.read_geometry_first,
+                size,
             )
-            if following is not None:
-                read = replace(read, yield_after_response=True)
-            if size is not None:
-                assert layout.size_address is not None
-                rows, columns = size
-                configure = self.request(
-                    0x06, layout.size_address, values=((rows << 4) | columns,)
-                )
-                read = register_transaction(
-                    configure, key=("matrix-size", index), next_transaction=read
-                )
-            select = self.request(
-                layout.selector_function, layout.selector_address, values=(index,)
-            )
-            following = register_transaction(
-                select, key=("matrix-select", index), next_transaction=read
-            )
-        assert following is not None
-        return following
+        except (ValueError, TypeError) as exc:
+            raise ValidationError(str(exc)) from exc
 
-    def _variable_matrix_transaction(
-        self, layout: MatrixRegisterLayout
+    def _matrix_stage(
+        self, reader, deadline_s: float | None = None
     ) -> ProtocolTransaction:
-        """Read metadata before cells; chunk at the FC04 limit of 125 words."""
-        matrices: list[TactileMatrix] = []
-        fingers = ("thumb", "index", "middle", "ring", "pinky")
+        plan, yield_after, final = reader.stage()
+        key, spec = plan.pop()
 
-        def finger(sensor: int) -> ProtocolTransaction:
-            geometry: tuple[int, int] | None = None
-            cells: list[int] = []
-
-            def data_transaction(offset: int) -> ProtocolTransaction:
-                assert geometry is not None
-                rows, columns = geometry
-                count = min(125, rows * columns - offset)
-                request = self.request(0x04, layout.input_address + 2 + offset, count)
-                final_chunk = offset + count == rows * columns
-
-                def decode_data(response: ModbusResponse) -> ResponseProgress:
-                    data = response.registers
-                    if len(data) != count or any(v > layout.cell_max for v in data):
-                        raise ProtocolError("invalid matrix cells returned by device")
-                    cells.extend(data)
-                    if final_chunk:
-                        matrices.append(
-                            TactileMatrix(
-                                fingers[sensor - 1],
-                                rows,
-                                columns,
-                                tuple(
-                                    tuple(cells[r * columns : (r + 1) * columns])
-                                    for r in range(rows)
-                                ),
-                            )
-                        )
-                    return ResponseProgress(
-                        matched=True,
-                        complete=True,
-                        result=SamplePayload(
-                            TelemetrySemantic.FORCE, tactile=tuple(matrices)
-                        )
-                        if final_chunk and sensor == 5
-                        else None,
-                    )
-
-                def next_stage() -> ProtocolTransaction | None:
-                    if not final_chunk:
-                        return data_transaction(offset + count)
-                    return finger(sensor + 1) if sensor < 5 else None
-
-                transaction = register_transaction(
-                    request,
-                    key=("matrix-data", sensor, offset),
-                    decode=decode_data,
-                    next_transaction_factory=next_stage,
+        def decode(response: ModbusResponse) -> ResponseProgress:
+            try:
+                matrices = reader.offer(response.registers)
+            except ValueError as exc:
+                raise ProtocolError(str(exc)) from exc
+            result = None
+            if matrices is not None:
+                fingers = ("thumb", "index", "middle", "ring", "pinky")
+                result = SamplePayload(
+                    TelemetrySemantic.FORCE,
+                    tactile=tuple(
+                        TactileMatrix(name, len(rows), len(rows[0]), rows)
+                        for name, rows in zip(fingers, matrices, strict=True)
+                    ),
                 )
-                return replace(
-                    transaction, yield_after_response=final_chunk and sensor < 5
-                )
+            return ResponseProgress(matched=True, complete=True, result=result)
 
-            def decode_geometry(response: ModbusResponse) -> ResponseProgress:
-                nonlocal geometry
-                registers = response.registers
-                if len(registers) != 2:
-                    raise ProtocolError("invalid matrix metadata response length")
-                if registers[0] != sensor:
-                    raise ProtocolError(
-                        f"matrix selector not ready: requested {sensor}, got {registers[0]}"
-                    )
-                rows, columns = (registers[1] >> 4) & 15, registers[1] & 15
-                if not rows or not columns or rows * columns > layout.max_cells:
-                    raise ProtocolError("invalid matrix dimensions returned by device")
-                geometry = (rows, columns)
-                return ResponseProgress(matched=True, complete=True)
-
-            metadata = register_transaction(
-                self.request(0x04, layout.input_address, 2),
-                key=("matrix-metadata", sensor),
-                decode=decode_geometry,
-                next_transaction_factory=lambda: data_transaction(0),
+        transaction = register_transaction(
+            self.request(*spec, deadline_s=deadline_s),
+            key=key,
+            decode=decode,
+            next_transaction_factory=None
+            if final
+            else lambda: self._matrix_stage(reader, deadline_s),
+        )
+        if yield_after:
+            transaction = replace(transaction, yield_after_response=True)
+        for key, spec in reversed(plan):
+            transaction = register_transaction(
+                self.request(*spec, deadline_s=deadline_s),
+                key=key,
+                next_transaction=transaction,
             )
-            return register_transaction(
-                self.request(
-                    layout.selector_function, layout.selector_address, values=(sensor,)
-                ),
-                key=("matrix-select", sensor),
-                next_transaction=metadata,
-            )
-
-        return finger(1)
+        return transaction
 
     def decode_report(
         self,

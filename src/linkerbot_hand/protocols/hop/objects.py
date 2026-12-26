@@ -2,13 +2,15 @@
 
 from ...api._readings import JointFaultStatus
 from ...api.errors import ProtocolError
+from .._native import fd
 
-MI_PRODUCT_INFO = 0x41
-
-MI_SENSOR_INFO = 0x31
-MI_SENSOR_DATA_1 = 0x32
-MI_SENSOR_DATA_2 = 0x33
-MI_SENSOR_DATA_3 = 0x34
+(
+    MI_SENSOR_INFO,
+    MI_SENSOR_DATA_1,
+    MI_SENSOR_DATA_2,
+    MI_SENSOR_DATA_3,
+    MI_PRODUCT_INFO,
+) = fd.hop_indices[-5:]
 
 
 def decode_fault_statuses(raw: tuple[int, ...]) -> tuple[JointFaultStatus, ...]:

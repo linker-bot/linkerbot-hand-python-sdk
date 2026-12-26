@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from linkerbot_transport import _native
+
 from ...api._device_info import DeviceInfo
 from ...api._readings import SampleMeta
 from ...api.errors import ProtocolError
@@ -21,7 +23,7 @@ def basic_classic_identity_transaction(
     capabilities: DeviceCapabilities,
     *,
     public_model: str,
-    factory_models: tuple[str, ...],
+    factory_models: tuple[str, ...] | None = None,
     l6_pcb_format: bool = False,
     allow_short_product_code: bool = False,
 ) -> ProtocolTransaction:
@@ -37,13 +39,14 @@ def basic_classic_identity_transaction(
         raise ProtocolError(
             f"{public_model} identity transaction requires {public_model} capabilities"
         )
+    if factory_models is None:
+        factory_models = _native.hand_profiles[public_model]["classic"]
     route = classic_route(capabilities.side)
     collector = ClassicIdentityCollector(
         route,
         l6_pcb_format=l6_pcb_format,
         allow_short_product_code=allow_short_product_code,
     )
-    version_request = b"\xc1\x01" if l6_pcb_format else b"\xc1"
 
     def consume(message: object) -> ResponseProgress:
         if not collector.offer(message):
@@ -95,8 +98,7 @@ def basic_classic_identity_transaction(
         key=("identity", route),
         correlation_key=("identity", route),
         request_messages=tuple(
-            build_classic_message(route, payload)
-            for payload in (b"\xc0", version_request, b"\xc2", b"\xc4")
+            build_classic_message(route, payload) for payload in collector.requests()
         ),
         response_timeout_s=0.1,
         estimated_duration_s=0.03,

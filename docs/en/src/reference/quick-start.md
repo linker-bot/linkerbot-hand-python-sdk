@@ -28,7 +28,9 @@ python -m pip install --upgrade linkerbot-hand
 
 If PowerShell blocks activation, use `.\.venv\Scripts\python.exe -m pip` in place of `python -m pip`, and run your program with the same interpreter.
 
-Starting with 1.1.0, `linkerbot-hand` automatically installs a compatible version of `linkerbot-transport` and the Python dependencies for CAN, CAN FD and RS485. The import name is `linkerbot_hand`. Check the installed packages with:
+Starting with 1.1.0, `linkerbot-hand` automatically installs a compatible version of `linkerbot-transport` and the Python dependencies for CAN, CAN FD and RS485. The import name is `linkerbot_hand`. For 2.x, a compatible Transport wheel includes the native extension; no compiler or C++ checkout is needed.
+
+Check the installed packages with:
 
 ```bash
 python -m pip show linkerbot-hand linkerbot-transport
@@ -36,6 +38,18 @@ python -m pip check
 ```
 
 A30 protocol preview and RS485 support are available starting with version 1.0.1. For SDK development, see the separate [source installation guide](./source-install.md).
+
+<a id="local-wheels"></a>
+
+### Install 2.0.0 from local wheels (optional)
+
+In a fresh virtual environment, use these commands **instead of** installing from PyPI. Put the matching Hand wheel and the full Transport wheel in `./wheels`. The Transport wheel must match your Python version, operating system and CPU architecture.
+
+```bash
+python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-hand==2.0.0" "linkerbot-transport==2.0.0"
+python -m pip check
+python -c "from linkerbot_hand import HandDevice, discover_hands; from linkerbot_transport._native import hand_classic, hand_fd, hand_modbus, hand_schedule"
+```
 
 ## 2. Prepare the communication interface
 

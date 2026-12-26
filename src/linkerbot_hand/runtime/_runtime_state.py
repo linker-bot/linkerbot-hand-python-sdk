@@ -16,6 +16,7 @@ from ..api.errors import (
     ValidationError,
 )
 from ..capabilities.types import DeviceCapabilities, TelemetrySemantic
+from ..protocols._native import schedule
 from ..protocols.base import IdentityResult
 
 _ResultT = TypeVar("_ResultT")
@@ -51,10 +52,7 @@ class RuntimeState:
         # verify capabilities or admit work until open completes its baseline.
         self._fingerprint: Hashable | None = expected_fingerprint
         self._identity_context = identity_context
-        self._generation = 0
-        self._ready = False
-        self._admitting = False
-        self._closing = False
+        self._connection = schedule.ConnectionAdmission()
 
     @property
     def declared(self) -> DeviceCapabilities:
@@ -66,15 +64,19 @@ class RuntimeState:
 
     def generation(self) -> int:
         with self._lock:
-            return self._generation
+            return self._connection.generation
+
+    def next_generation(self) -> int:
+        with self._lock:
+            return self._connection.next_generation
 
     def ready(self) -> bool:
         with self._lock:
-            return self._ready
+            return self._connection.ready
 
     def admitting(self) -> bool:
         with self._lock:
-            return self._ready and self._admitting
+            return self._connection.admitting
 
     def run_if_admitting(
         self,
@@ -85,7 +87,7 @@ class RuntimeState:
         """Run one admission-sensitive action under the lifecycle lock."""
 
         with self._lock:
-            if not self._ready or not self._admitting:
+            if not self._connection.admitting:
                 raise error
             return action()
 
@@ -93,19 +95,17 @@ class RuntimeState:
         """Synchronously prevent new work before the actor ends a generation."""
 
         with self._lock:
-            self._admitting = False
+            self._connection.stop_admission()
 
     def begin_open(self) -> None:
         """Allow initialization only after the previous close has completed."""
         with self._lock:
-            self._closing = False
+            self._connection.begin_open()
 
     def begin_close(self) -> None:
         """Prevent a concurrent initializer from reopening admission."""
         with self._lock:
-            self._closing = True
-            self._ready = False
-            self._admitting = False
+            self._connection.begin_close()
 
     def validate_identity(self, identity: IdentityResult, *, recovery: bool) -> None:
         """Reject a wrong model, side, or replacement physical device."""
@@ -154,7 +154,7 @@ class RuntimeState:
                     + f": expected {self._fingerprint!r}, got {identity.fingerprint!r}",
                     operation="recover" if recovery else "open",
                     model=self._declared.model,
-                    generation=self._generation,
+                    generation=self._connection.generation,
                 )
 
     def commit_identity(
@@ -169,38 +169,32 @@ class RuntimeState:
         if type(generation) is not int or generation <= 0:
             raise ValidationError("generation must be a positive int")
         with self._lock:
-            if self._closing:
+            if self._connection.closing:
                 raise ClosedError("device runtime is closing")
+            if generation != self._connection.next_generation:
+                raise ProtocolError("stale connection initialization")
             # No I/O or worker joins here. Close takes this same short lock
             # before shutting down queues, so activation cannot overtake it.
             activate()
             self._capabilities = identity.capabilities
             if self._fingerprint is None:
                 self._fingerprint = identity.fingerprint
-            self._generation = generation
-            self._ready = True
-            self._admitting = True
+            self._connection.commit()
 
     def mark_not_ready(self) -> None:
         with self._lock:
-            self._ready = False
-            self._admitting = False
+            self._connection.invalidate()
 
     def observe_force_sample(self, sample: ForceSample) -> DeviceCapabilities:
         """Publish descriptor evidence only for the active generation."""
-        if sample.tactile:
+        if sample.matrix_shapes:
             with self._lock:
-                if (
-                    sample.meta.connection_generation != self._generation
-                    or not self._ready
-                ):
+                if not self._connection.active(sample.meta.connection_generation):
                     raise DeviceNotReadyError(
                         "tactile sample belongs to an inactive generation"
                     )
                 force = self._capabilities.telemetry_channel(TelemetrySemantic.FORCE)
-                shapes = tuple(
-                    (matrix.rows, matrix.columns) for matrix in sample.tactile
-                )
+                shapes = sample.matrix_shapes
                 if (
                     force is not None
                     and force.max_matrix_cells is not None
@@ -217,7 +211,7 @@ class RuntimeState:
                     )
                 return self._capabilities
         return self.observe_sensor_metadata(
-            tuple(sensor.metadata for sensor in sample.sensors),
+            sample.sensor_metadata,
             generation=sample.meta.connection_generation,
         )
 
@@ -226,7 +220,7 @@ class RuntimeState:
     ) -> DeviceCapabilities:
         """Share one immutable descriptor snapshot with force and info readers."""
         with self._lock:
-            if generation != self._generation or not self._ready:
+            if not self._connection.active(generation):
                 raise DeviceNotReadyError(
                     "sensor information belongs to an inactive generation"
                 )
@@ -245,11 +239,11 @@ class RuntimeState:
         if not isinstance(semantic, TelemetrySemantic):
             raise ValidationError("semantic must be TelemetrySemantic")
         with self._lock:
-            if not self._ready:
+            if not self._connection.ready:
                 raise DeviceNotReadyError(
                     "cannot update capabilities for an inactive connection",
                     model=self._declared.model,
-                    generation=self._generation,
+                    generation=self._connection.generation,
                 )
             if self._capabilities.telemetry_channel(semantic) is None:
                 raise ProtocolError(

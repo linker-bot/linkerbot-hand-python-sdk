@@ -33,10 +33,20 @@ class ResponseTimeoutError(hand_errors.TimeoutError):
         *,
         response_timeout_s: float,
         late_response_guard_s: float,
+        message: str | None = None,
+        operation: str | None = None,
+        model: str | None = None,
+        generation: int | None = None,
     ) -> None:
         super().__init__(
-            "protocol response did not complete before timeout "
-            f"(stage={transaction_key!r}, window={response_timeout_s:g}s)"
+            message
+            or (
+                "protocol response did not complete before timeout "
+                f"(stage={transaction_key!r}, window={response_timeout_s:g}s)"
+            ),
+            operation=operation,
+            model=model,
+            generation=generation,
         )
         self.response_timeout_s = response_timeout_s
         self.late_response_guard_s = late_response_guard_s

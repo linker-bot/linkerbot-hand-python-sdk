@@ -70,11 +70,7 @@ def test_force_getter_projects_once_and_reuses_single_descriptor_values(monkeypa
         native = sample._source
         for field in native.fields:
             assert field.valid_values is None
-            for index, sensor in enumerate(native.sensors):
-                original = next(
-                    f for f in sensor.fields if f.semantic.lower() == field.name
-                )
-                assert field.raw[index] is original.values
+            assert sample.field(field.name).raw is field.raw
         assert merge_force_samples(first._source, native) is native
 
 
@@ -86,14 +82,21 @@ def test_force_layouts_are_bounded_and_follow_capability_and_descriptor_changes(
     assert changed.force_field("fn").supported is False
     assert "_force_fields" not in {field.name for field in fields(caps)}
 
-    hand = HandDevice(
-        model="O30",
-        side="right",
-        transport=ScriptedO30Transport(O30DeviceScript(sensor_variant="TSSP_JZG")),
-    )
+    script = O30DeviceScript(sensor_variant="TSSP_JZG")
+    hand = HandDevice(model="O30", side="right", transport=ScriptedO30Transport(script))
     with closing(hand.open()):
         sample = hand.get_force(timeout=1)._source
-        payload = SamplePayload(TelemetrySemantic.FORCE, sensors=sample.sensors)
+        from linkerbot_hand.api._readings import TactileSensorSample
+        from linkerbot_hand.protocols.hop.sensors import decode_tactile_fields
+
+        sensors = tuple(
+            TactileSensorSample(
+                info, decode_tactile_fields(info.field_descriptors, raw)
+            )
+            for index, info in enumerate(sample.sensor_metadata, 1)
+            for raw in (script._sensor_finger(index).data,)
+        )
+        payload = SamplePayload(TelemetrySemantic.FORCE, sensors=sensors)
         builder = ForceSampleBuilder()
         first = builder.build(payload, sample.meta, caps)
         second = builder.build(payload, sample.meta, caps)
@@ -102,7 +105,7 @@ def test_force_layouts_are_bounded_and_follow_capability_and_descriptor_changes(
         assert second.fn.sensor_names is first.fn.sensor_names
         sensors = tuple(
             replace(sensor, metadata=replace(sensor.metadata, data_unit="mN"))
-            for sensor in sample.sensors
+            for sensor in sensors
         )
         updated = builder.build(replace(payload, sensors=sensors), sample.meta, caps)
         assert updated.fn.units == ("mN",) * 5

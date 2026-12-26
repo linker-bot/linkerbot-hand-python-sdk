@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from threading import Event
-from time import monotonic
 
 import pytest
 
@@ -23,6 +22,7 @@ from linkerbot_hand import (
 )
 from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.l20lite.transactions import L20LiteProtocolBackend
+from linkerbot_hand.runtime._clock import SystemClock
 from linkerbot_hand.runtime._transaction_runner import TransactionRunner
 from tests.hand.api_v1.sample_contract import native_sample
 
@@ -151,6 +151,8 @@ def test_failed_setting_quarantines_late_groups_before_same_opcode_read(
         assert failed.error.code is (
             ErrorCode.TIMEOUT if failure == "missing" else ErrorCode.PROTOCOL
         )
+        if failure == "missing":
+            assert failed.error.error_type == "ResponseTimeoutError"
         feedback = getattr(hand, "get_" + cached)(timeout=1)
         assert feedback.raw == old_cache.raw
         assert feedback.meta.sequence == old_cache.meta.sequence
@@ -174,7 +176,9 @@ def test_failed_setting_quarantines_late_groups_before_same_opcode_read(
 
         def send_after_guard(message):
             if len(message.data) == 1 and message.data[0] in opcodes:
-                assert guard_deadlines and monotonic() >= guard_deadlines[0]
+                # The deadline belongs to the runtime clock, even within one OS tick.
+                assert guard_deadlines
+                assert SystemClock.monotonic() >= guard_deadlines[0]
             return original_send_after_failure(message)
 
         monkeypatch.setattr(transport, "send", send_after_guard)

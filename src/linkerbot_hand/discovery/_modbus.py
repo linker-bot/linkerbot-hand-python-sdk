@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 from typing import cast
 
-from linkerbot_transport import MessageTransport, SendOutcome
+from linkerbot_transport import MessageTransport, SendOutcome, _native
 from linkerbot_transport import TimeoutError as TransportTimeout
 from linkerbot_transport.modbus import (
     ModbusExceptionError,
@@ -14,15 +14,9 @@ from linkerbot_transport.modbus import (
     ModbusRouteKey,
 )
 
-from ..api.enums import HandSide, TransportKind
-from ..api.errors import IdentityMismatchError, ProtocolError
-from ..capabilities.registry import get_declared_capabilities
-from ..protocols.base import IdentityResult
-from ..protocols.l6.modbus import L6_IDENTITY
-from ..protocols.l20.identity import L20_FACTORY_MODELS
-from ..protocols.l20.modbus import L20ModbusBackend
-from ..protocols.modbus.identity import numeric_identity, product_identity
-from ..protocols.o6.modbus import O6_IDENTITY
+from ..api.enums import TransportKind
+from ..api.errors import ProtocolError
+from ..protocols.modbus.identity import project_identity
 from . import _budget
 from .contracts import (
     DiscoveryAddress,
@@ -35,6 +29,7 @@ from .contracts import (
     DiscoverySource,
     DiscoveryStatus,
 )
+from .errors import DiscoveryError
 
 
 def _read(
@@ -99,6 +94,7 @@ def probe_modbus(
     from ._engine import (
         _close_transport,
         _open_transport,
+        _probe_builtin,
         _record_failure,
         _transport_spec,
         _verified_candidate,
@@ -108,49 +104,46 @@ def probe_modbus(
     failed = False
     try:
         transport = source.create_transport(channel, TransportKind.RS485)
+        native = _probe_builtin(
+            source,
+            channel,
+            TransportKind.RS485,
+            transport,
+            config,
+            candidates,
+            failures,
+        )
+        if native is not None:
+            return native
         _open_transport(transport)
         recipe = _transport_spec(source, channel, TransportKind.RS485)
-        for slave in config.rs485.slave_ids:
-            if _budget.expired():
-                break
-            results: list[IdentityResult] = []
-            problems: list[DiscoveryProblem] = []
-            for model, start, count in (
-                ("O6", 30, 15),
-                ("L6", 154, 10),
-                ("L20", 200, 23),
-            ):
-                if _budget.expired():
-                    break
-                try:
-                    registers = _read(transport, slave, start, count, config)
-                except (TransportTimeout, ModbusExceptionError):
-                    continue
-                result = _recognize(model, slave, registers)
-                if result is not None:
-                    results.append(result)
-            if _budget.expired():
-                # No model is accepted until every competing profile was checked.
-                break
+
+        def read(slave: int, start: int, count: int) -> tuple[int, ...] | None:
+            try:
+                return _read(transport, slave, start, count, config)
+            except (TransportTimeout, ModbusExceptionError):
+                return None
+
+        def emit(slave: int, matches: list[tuple[str, tuple[dict, tuple]]]) -> None:
             address = DiscoveryAddress("modbus_rtu", slave, slave, False, node_id=slave)
-            if len(results) == 1:
+            if len(matches) == 1:
+                model, decoded = matches[0]
+                result = project_identity(model, decoded, ModbusRouteKey(slave))
                 candidates.append(
                     _verified_candidate(
                         channel,
                         TransportKind.RS485,
                         address,
                         recipe,
-                        results[0],
-                        reported_side=results[0].device_info.side,
+                        result,
+                        reported_side=result.device_info.side,
                     )
                 )
-            elif len(results) > 1:
-                problems.append(
-                    DiscoveryProblem(
-                        "ambiguous_modbus_profile",
-                        "endpoint matches multiple Modbus identity layouts: "
-                        + ", ".join(r.device_info.model for r in results),
-                    )
+            else:
+                problem = DiscoveryProblem(
+                    "ambiguous_modbus_profile",
+                    "endpoint matches multiple Modbus identity layouts: "
+                    + ", ".join(model for model, _ in matches),
                 )
                 candidates.append(
                     DiscoveryCandidate(
@@ -160,9 +153,16 @@ def probe_modbus(
                         status=DiscoveryStatus.PARTIAL,
                         identity=DiscoveryIdentity(None, None),
                         transport=recipe,
-                        problems=tuple(problems),
+                        problems=(problem,),
                     )
                 )
+
+        discover = getattr(_native.hand_modbus, "discover", None)
+        if discover is None:
+            raise DiscoveryError(
+                "RS485 discovery requires the matching linkerbot-transport native wheel"
+            )
+        discover(config.rs485.slave_ids, read, lambda: not _budget.expired(), emit)
     except Exception as error:  # noqa: BLE001 - independent serial adapter boundary
         failed = True
         _record_failure(
@@ -187,35 +187,3 @@ def probe_modbus(
                     cleanup=partial(_close_transport, transport),
                 )
     return failed
-
-
-def _recognize(
-    model: str, slave: int, registers: tuple[int, ...]
-) -> IdentityResult | None:
-    if model in ("L6", "O6"):
-        # The agreed provisional rule is location + ASCII L/R, reinforced by
-        # DOF and the complete identity block. A generic nonzero reply is not ID.
-        if registers[0] != 6 or registers[5] not in (ord("L"), ord("R")):
-            return None
-        side = HandSide.LEFT if registers[5] == ord("L") else HandSide.RIGHT
-        return numeric_identity(
-            registers,
-            capabilities=get_declared_capabilities(
-                model, side=side, protocol="modbus_rtu"
-            ),
-            layout=L6_IDENTITY if model == "L6" else O6_IDENTITY,
-            endpoint_id=ModbusRouteKey(slave),
-        )
-    for side in (HandSide.LEFT, HandSide.RIGHT):
-        try:
-            product = product_identity(
-                registers[12:23], factory_models=L20_FACTORY_MODELS, side=side
-            )
-        except IdentityMismatchError:
-            continue
-        if product is not None:
-            return L20ModbusBackend(slave_id=slave).identity_from_registers(
-                registers,
-                get_declared_capabilities("L20", side=side, protocol="modbus_rtu"),
-            )
-    return None

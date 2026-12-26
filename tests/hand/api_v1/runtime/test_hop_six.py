@@ -42,10 +42,16 @@ from tests.hand.api_v1.sample_contract import native_sample
 
 
 def make_hand(
-    model="L6", side=HandSide.RIGHT, request_id=1, sensor_variant="NO_SENSOR", brs=False
+    model="L6",
+    side=HandSide.RIGHT,
+    request_id=1,
+    sensor_variant="NO_SENSOR",
+    brs=False,
+    *,
+    link=None,
 ):
     script = HOPSixScript(model, side, request_id, sensor_variant)
-    transport = ScriptedO30Transport(script)
+    transport = ScriptedO30Transport(script) if link is None else link(script)
     hand = HandDevice(
         model=model,
         side=side,
@@ -58,7 +64,7 @@ def make_hand(
 
 @pytest.mark.parametrize("model", ["L6", "O6"])
 @pytest.mark.parametrize("side", [HandSide.LEFT, HandSide.RIGHT])
-def test_dual_protocol_profiles_and_default_ids(model, side):
+def test_dual_protocol_profiles_and_default_ids(model, side, native_hand_link):
     legacy = get_declared_capabilities(model, side=side)
     hop = get_declared_capabilities(model, side=side, protocol="hop")
     assert legacy.protocol is ProtocolKind.LEGACY
@@ -70,7 +76,7 @@ def test_dual_protocol_profiles_and_default_ids(model, side):
     assert hop.joint_names == legacy.joint_names
     route = create_protocol_backend(hop).route_keys[0]
     assert isinstance(route, CANRouteKey) and route.arbitration_id == 0x401
-    script, _, hand = make_hand(model, side)
+    script, _, hand = make_hand(model, side, link=native_hand_link)
     assert not script.sent_messages
     with closing(hand.open()):
         assert hand.get_device_info(timeout=1).reported_side is side
@@ -100,13 +106,14 @@ def test_dual_protocol_profiles_and_default_ids(model, side):
         ("stall_hold_currents", 11, True),
     ],
 )
-def test_reads_actual_and_configured_views(model, name, mi, rts):
-    script, _, hand = make_hand(model)
+def test_reads_actual_and_configured_views(model, name, mi, rts, native_hand_link):
+    script, _, hand = make_hand(model, link=native_hand_link)
     with closing(hand.open()):
         count = len(script.sent_messages)
         sample = getattr(hand, f"get_{name}")(timeout=1)
         expected = tuple((100 if rts else 0) + pos for pos in POSITIONS)
         assert sample.raw == expected
+        assert tuple(map(type, sample.raw)) == (int,) * len(expected)
         assert script.sent_messages[-1].data[:3] == bytes(
             [mi | (0x80 if rts else 0), 5, 10]
         )
@@ -128,8 +135,8 @@ def test_reads_actual_and_configured_views(model, name, mi, rts):
         "stall_hold_currents",
     ],
 )
-def test_fd_write_zero_fills_holes_in_one_frame(model, name):
-    script, _, hand = make_hand(model)
+def test_fd_write_zero_fills_holes_in_one_frame(model, name, native_hand_link):
+    script, _, hand = make_hand(model, link=native_hand_link)
     with closing(hand.open()):
         before = dict(script.targets)
         count = len(script.command_messages)
@@ -149,8 +156,8 @@ def test_fd_write_zero_fills_holes_in_one_frame(model, name):
             assert hand.get_snapshot().angles.raw == (0, 1, 2, 3, 254, 255)
 
 
-def test_l6_pid_is_u16_and_torque_zero_has_no_legacy_mode_write():
-    script, _, hand = make_hand()
+def test_l6_pid_is_u16_and_torque_zero_has_no_legacy_mode_write(native_hand_link):
+    script, _, hand = make_hand(link=native_hand_link)
     with closing(hand.open()):
         for name, mi in (("position_kp", 0x21), ("position_kd", 0x23)):
             getattr(hand, f"set_{name}")([0, 1, 2, 3, 4, 255]).wait(1)
@@ -175,8 +182,8 @@ def test_l6_pid_is_u16_and_torque_zero_has_no_legacy_mode_write():
         ("O6", "calibrate"),
     ],
 )
-def test_undefined_operations_fail_without_wire_io(model, name):
-    script, _, hand = make_hand(model)
+def test_undefined_operations_fail_without_wire_io(model, name, native_hand_link):
+    script, _, hand = make_hand(model, link=native_hand_link)
     with closing(hand.open()):
         count = len(script.sent_messages)
         with pytest.raises(UnsupportedOperationError):
@@ -184,8 +191,8 @@ def test_undefined_operations_fail_without_wire_io(model, name):
         assert len(script.sent_messages) == count
 
 
-def test_hop_fault_bits_and_incomplete_sample_does_not_replace_cache():
-    script, _, hand = make_hand()
+def test_hop_fault_bits_and_incomplete_sample_does_not_replace_cache(native_hand_link):
+    script, _, hand = make_hand(link=native_hand_link)
     script.actual[12] = bytes([0xCF] * 36)
     with closing(hand.open()):
         sample = hand.get_faults(timeout=1)
@@ -201,8 +208,8 @@ def test_hop_fault_bits_and_incomplete_sample_does_not_replace_cache():
         assert hand.get_snapshot().angles.meta.sequence == before.meta.sequence
 
 
-def test_fd_write_rejection_is_not_acknowledged():
-    script, _, hand = make_hand()
+def test_fd_write_rejection_is_not_acknowledged(native_hand_link):
+    script, _, hand = make_hand(link=native_hand_link)
     with closing(hand.open()):
         script.reject_range = (1, 5)
         handle = hand.set_angles([42] * 6)
@@ -222,8 +229,14 @@ def test_shared_sensor_descriptor_values(model, variant, fields):
     _, _, hand = make_hand(model, sensor_variant=variant)
     with closing(hand.open()):
         sample = hand.get_force(*(f.lower() for f in fields), timeout=2)
-        assert len(sample.sensors) == 5
-        assert tuple(f.semantic for f in sample.sensors[0].fields) == fields
+        assert len(native_sample(sample).sensor_metadata) == 5
+        assert (
+            tuple(
+                f.semantic
+                for f in native_sample(sample).sensor_metadata[0].field_descriptors
+            )
+            == fields
+        )
 
 
 @pytest.mark.parametrize("model", ["L6", "O6", "O30"])
@@ -492,8 +505,8 @@ def test_configuration_bitrate_enums_roundtrip(nominal_code, data_code, nominal,
     assert result.data_bitrate == data
 
 
-def test_side_mismatch_rejected_before_baseline():
-    script, transport, _ = make_hand(side=HandSide.LEFT)
+def test_side_mismatch_rejected_before_baseline(native_hand_link):
+    script, transport, _ = make_hand(side=HandSide.LEFT, link=native_hand_link)
     hand = HandDevice(model="L6", side="right", protocol="hop", transport=transport)
     with pytest.raises(IdentityMismatchError):
         hand.open()

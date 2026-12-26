@@ -63,7 +63,6 @@ def test_top_level_exports_exactly_the_public_contract_packages() -> None:
         "O6",
         "L20lite",
         "L20",
-        "O20",
         "L30",
         "O30",
         "create_hand_device",
@@ -103,19 +102,14 @@ def test_angle_command_declares_only_verified_current_state_responses() -> None:
         ("l20", "right"),
         ("o30", "right"),
     }
-    dispatch_or_ack_profiles = {
-        ("o20", "right"),
-        ("l30", None),
-    }
 
     for model, side in response_profiles:
         capabilities = get_declared_capabilities(model, side=side)
         angles = capabilities.command(CommandSemantic.ANGLES)
         assert angles is not None and angles.returns_current_state
-    for model, side in dispatch_or_ack_profiles:
-        capabilities = get_declared_capabilities(model, side=side)
-        angles = capabilities.command(CommandSemantic.ANGLES)
-        assert angles is not None and not angles.returns_current_state
+
+    angles = get_declared_capabilities("l30").command(CommandSemantic.ANGLES)
+    assert angles is not None and not angles.returns_current_state
 
 
 def test_device_config_rejects_unbounded_or_invalid_limits() -> None:

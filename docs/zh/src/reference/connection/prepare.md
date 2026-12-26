@@ -14,7 +14,7 @@ sudo ip link set can0 up
 
 ## CAN FD
 
-O20、L30 和 O30 使用以下配置。`bitrate 1000000` 表示仲裁速率为 1 Mbit/s，`dbitrate 5000000` 表示数据速率为 5 Mbit/s。使用时将 `can0` 替换为实际接口名称。
+L30 和 O30 使用以下配置。`bitrate 1000000` 表示仲裁速率为 1 Mbit/s，`dbitrate 5000000` 表示数据速率为 5 Mbit/s。使用时将 `can0` 替换为实际接口名称。
 
 ```bash
 sudo ip link set can0 down

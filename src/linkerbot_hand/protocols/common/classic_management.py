@@ -16,6 +16,7 @@ from .classic_can import (
     classic_route,
     decode_u8_vector,
     matching_data,
+    vector_request,
 )
 
 _SAVE_PARAMETERS_OPCODE = 0xCF
@@ -70,7 +71,7 @@ def configuration_transaction(
     return ProtocolTransaction(
         key=("command", semantic),
         correlation_key=("opcode", route, opcode),
-        request_messages=(build_classic_message(route, bytes((opcode, *raw))),),
+        request_messages=(vector_request(route, opcode, raw),),
         response_timeout_s=0.1,
         estimated_duration_s=0.005,
         response_consumer=consume,

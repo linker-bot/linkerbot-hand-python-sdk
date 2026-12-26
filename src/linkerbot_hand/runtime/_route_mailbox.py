@@ -90,6 +90,16 @@ class RouteMailbox:
             self._closing = False
             self._route = route
 
+    def hand_cycle(self, command_period_s: float):
+        """Transfer this route to the native worker after identity verification."""
+        factory = getattr(self._binding, "hand_cycle", None)
+        if factory is None:
+            return None
+        with self._control_lock:
+            if self._route is None:
+                raise ProtocolError("cannot cycle a closed route")
+            return factory(command_period_s, self._route)
+
     def close(self) -> None:
         """Stop route admission and wake the actor without waiting."""
 
@@ -114,7 +124,17 @@ class RouteMailbox:
         if route is None:
             return None
         try:
-            routed = route.try_receive()
+            # A local command can have exactly the same ID and bytes as a reply.
+            # Bound the drain even if another sender continually refills the queue.
+            for _ in range(self._route_capacity):
+                routed = route.try_receive()
+                if (
+                    routed is None
+                    or getattr(routed.message, "is_rx", True) is not False
+                ):
+                    break
+            else:
+                return None
         except TransportClosedError as error:
             self._set_error_if_unexpected(route, error)
             return None
@@ -136,11 +156,14 @@ class RouteMailbox:
             return self._failure
 
     def has_pending(self) -> bool:
-        """Return whether a routed message is waiting without removing it."""
+        """Recheck both delivery and closure after the actor clears its wake event."""
 
         with self._control_lock:
             route = self._route
-        return route is not None and route.get_health().queue_depth > 0
+        if route is None:
+            return False
+        health = route.get_health()
+        return not health.active or health.queue_depth > 0
 
     def _set_error_if_unexpected(
         self,

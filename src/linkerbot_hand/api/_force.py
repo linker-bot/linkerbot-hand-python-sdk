@@ -22,8 +22,8 @@ def merge_force_samples(
         and all(
             field.query_channel == current.query_channel for field in previous.fields
         )
-        and (current.tactile or not previous.tactile)
-        and (current.sensors or not previous.sensors)
+        and (current.matrix_shapes or not previous.matrix_shapes)
+        and (current.sensor_metadata or not previous.sensor_metadata)
     ):
         return current
     # A shared read replaces every quantity that could belong to that query.
@@ -38,14 +38,8 @@ def merge_force_samples(
     unsupported_fields = tuple(name for name in FORCE_FIELDS if name in unsupported)
     return replace(
         current,
-        # Preserve the original matrix/descriptor view in snapshots that also
-        # receive independent scalar queries. Named fields carry scalar data.
-        raw=previous.raw
-        if (previous.tactile or previous.sensors)
-        and not (current.tactile or current.sensors)
-        else current.raw,
-        tactile=current.tactile or previous.tactile,
-        sensors=current.sensors or previous.sensors,
+        sensor_metadata=current.sensor_metadata or previous.sensor_metadata,
+        matrix_shapes=current.matrix_shapes or previous.matrix_shapes,
         fields=tuple(fields[name] for name in FORCE_FIELDS if name in fields),
         unsupported_fields=unsupported_fields,
     )

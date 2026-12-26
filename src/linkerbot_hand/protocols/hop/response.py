@@ -2,27 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 
 import can
 
+from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedFirmwareError
-from ..base import ProtocolTransaction, ResponseProgress
+from ...capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
+from .._native import fd
+from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from .framing import (
-    ERROR_MAIN_INDEX,
     HOPAddressing,
+    _AssembledRange,
     build_read_message,
-    matching_response_frame,
+    build_write_message,
+    matching_response_data,
 )
-
-_DEVICE_ERROR_MESSAGES = {
-    0x01: "main index does not exist",
-    0x02: "sub-index does not exist",
-    0x04: "register is not writable",
-    0x08: "data length mismatch",
-    0x10: "permission denied",
-    0x20: "returned data contains zero padding",
-}
 
 
 class HOPRangeAssembler:
@@ -38,156 +34,192 @@ class HOPRangeAssembler:
         response_id: int,
         object_unavailable_is_unsupported: bool = False,
     ) -> None:
-        self._main_index = main_index
-        self._sub_index = sub_index
-        self._length = length
-        self._rts = rts
         self._response_id = response_id
         self._object_unavailable_is_unsupported = object_unavailable_is_unsupported
-        self._buffer = bytearray(length)
-        self._received = bytearray(length)
-        self._remaining = length
+        self._native = fd.HOPRange(main_index, sub_index, length, rts)
 
     def consume(self, message: object) -> tuple[bool, bytes | None]:
         """Return ``(matched, complete_payload)`` for one routed message."""
 
-        frame = matching_response_frame(message, self._response_id)
-        if frame is None:
+        data = matching_response_data(message, self._response_id)
+        if data is None:
             return False, None
-        if (
-            frame.main_index == ERROR_MAIN_INDEX
-            and self._main_index != ERROR_MAIN_INDEX
-        ):
-            if len(frame.payload) != 1:
-                raise ProtocolError("HOP error response must contain one byte")
-            code = frame.payload[0]
-            if code == 0:
-                return False, None
-            descriptions = [
-                message for bit, message in _DEVICE_ERROR_MESSAGES.items() if code & bit
-            ]
-            if code & ~0x3F:
-                descriptions.append(f"unknown flags 0x{code & ~0x3F:02X}")
-            description = "; ".join(descriptions)
-            if (
-                self._object_unavailable_is_unsupported
-                and code & 0x03
-                and not code & ~0x23
-            ):
-                raise UnsupportedFirmwareError(
-                    f"HOP object 0x{self._main_index:02X}/"
-                    f"0x{self._sub_index:02X} is unavailable "
-                    f"(error 0x{code:02X}): {description}"
-                )
-            # 0x4F reports communication flags, not joint/mechanical faults.
-            # Its SI is an error-history slot, not the rejected object's SI.
-            raise ProtocolError(
-                f"HOP communication error 0x{code:02X} at history slot "
-                f"0x{frame.sub_index:02X}: {description}"
+        try:
+            return self._native.offer(
+                data,
+                self._object_unavailable_is_unsupported,
+                isinstance(message, _AssembledRange),
             )
-        if frame.main_index != self._main_index or frame.rts != self._rts:
-            return False, None
-        if not frame.payload:
-            raise ProtocolError("HOP response fragment is empty")
-        start = frame.sub_index - self._sub_index
-        end = start + len(frame.payload)
-        if start < 0 or end > self._length:
-            if end > 0 and start < self._length:
-                raise ProtocolError(
-                    "HOP response fragment overlaps requested range but exceeds it"
+        except fd.HOPUnsupported as exc:
+            raise UnsupportedFirmwareError(str(exc)) from exc
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from exc
+
+    def discard(self, message: object) -> ResponseProgress:
+        """Drain a late reply without running identity, mapping or cache callbacks."""
+        matched, payload = self.consume(message)
+        return ResponseProgress(matched=matched, complete=payload is not None)
+
+    def classic_requests(
+        self, request_id: int, payload: bytes = b""
+    ) -> tuple[can.Message, ...]:
+        frames = (
+            self._native.classic_writes(payload)
+            if payload
+            else self._native.classic_reads()
+        )
+        return tuple(
+            can.Message(
+                arbitration_id=request_id, is_extended_id=False, data=data, check=True
+            )
+            for data in frames
+        )
+
+    def serialize(
+        self, transaction: ProtocolTransaction, addressing: HOPAddressing
+    ) -> ProtocolTransaction:
+        """Classic CAN advances per ACK, but only publishes a complete object."""
+        if addressing.can_fd:
+            return transaction
+        write = transaction.response_acknowledges_command
+        requests = (
+            transaction.request_messages
+            if write
+            else self.classic_requests(addressing.request_id)
+        )
+        if len(requests) == 1:
+            return transaction
+
+        def stage(index: int) -> ProtocolTransaction:
+            final = index + 1 == len(requests)
+
+            def consume(response: object, *, late: bool = False) -> ResponseProgress:
+                data = matching_response_data(response, self._response_id)
+                if data is None:
+                    return ResponseProgress(matched=False)
+                try:
+                    matched, complete, frame = self._native.offer_classic(
+                        index, data, self._object_unavailable_is_unsupported
+                    )
+                except fd.HOPUnsupported as error:
+                    raise UnsupportedFirmwareError(str(error)) from error
+                except ValueError as error:
+                    raise ProtocolError(str(error)) from error
+                if complete and final and not late:
+                    if frame is None:
+                        raise ProtocolError("serialized HOP read omitted object bytes")
+                    return transaction.consume(
+                        _AssembledRange(self._response_id, frame)
+                    )
+                return ResponseProgress(
+                    matched=matched,
+                    complete=complete,
+                    acknowledged=complete and write and not late,
                 )
-            return False, None
-        # Normal fragments cover a previously empty range. Copy that range
-        # once in C instead of visiting every byte and rescanning the whole
-        # object after each fragment (especially costly on classic CAN).
-        received = self._received[start:end]
-        if any(received) and self._buffer[start:end] != frame.payload:
-            for offset, value in enumerate(frame.payload, start=start):
-                if self._received[offset] and self._buffer[offset] != value:
-                    raise ProtocolError("HOP duplicate fragment conflicts")
-        self._buffer[start:end] = frame.payload
-        self._received[start:end] = b"\x01" * len(frame.payload)
-        self._remaining -= received.count(0)
-        if self._remaining:
-            return True, None
-        return True, bytes(self._buffer)
+
+            return replace(
+                transaction,
+                request_messages=(requests[index],),
+                estimated_duration_s=transaction.estimated_duration_s / len(requests),
+                response_consumer=consume,
+                late_response_consumer=lambda message: consume(message, late=True),
+                next_transaction=transaction.next_transaction
+                if final
+                else stage(index + 1),
+                next_transaction_factory=transaction.next_transaction_factory
+                if final
+                else None,
+                yield_after_response=transaction.yield_after_response
+                if final
+                else False,
+            )
+
+        return stage(0)
 
 
-def serialize_classic_read(
-    transaction: ProtocolTransaction, addressing: HOPAddressing
-) -> ProtocolTransaction:
-    """Gate each five-byte classic read on its reply, reusing the full decoder.
+def byte_vector(
+    key: tuple,
+    addressing: HOPAddressing,
+    capabilities: DeviceCapabilities,
+    mi: int,
+    rts: bool,
+    size: int,
+    decode: Callable[[bytes], tuple[int, ...]],
+    *,
+    decode_statuses: Callable | None = None,
+    payload: bytes = b"",
+    following: ProtocolTransaction | None = None,
+    ranges: list[bytes] | None = None,
+) -> ProtocolTransaction | SamplePayload:
+    """Adapt a complete native V25/V36 object to a Python response or plan."""
+    write = bool(payload)
+    semantic = TelemetrySemantic.ANGLES if write else key[1]
 
-    Busy shared buses can expose firmware that drops burst response fragments.
-    Keep the original consumer across stages so only a complete object produces
-    a result. FD requests retain their existing framing and transaction shape.
-    """
-    if addressing.can_fd:
-        return transaction
-    message = transaction.request_messages[0]
-    if not isinstance(message, can.Message) or len(message.data) != 3:
-        raise ProtocolError("serialized classic read requires one HOP read request")
-    control, start, length = bytes(message.data)
-    if length <= 5:
-        return transaction
-    count = (length + 4) // 5
+    def sample(data: bytes) -> SamplePayload:
+        raw = decode(data)
+        return SamplePayload(
+            semantic=semantic,
+            raw=raw,
+            origin=DataOrigin.DEVICE_COMMAND_FEEDBACK
+            if write
+            else DataOrigin.DEVICE_CONFIG_RESPONSE
+            if rts
+            else DataOrigin.DEVICE_RESPONSE,
+            fault_statuses=decode_statuses(raw) if decode_statuses else (),
+        )._with_checked_range(capabilities)
 
-    def stage(offset: int) -> ProtocolTransaction:
-        size = min(5, length - offset)
-        final = offset + size == length
-        assembler = HOPRangeAssembler(
-            control & 0x7F,
-            sub_index=start + offset,
-            length=size,
-            rts=bool(control & 0x80),
-            response_id=addressing.response_id,
+    if ranges is not None:
+        # A successful native poll has already run the response-gated chain.
+        # Do not rebuild any of its messages, callbacks or transaction stages.
+        return sample(fd.hop_collect(mi, rts, size, ranges))
+
+    assembler = HOPRangeAssembler(
+        mi, sub_index=0, length=size, rts=rts, response_id=addressing.response_id
+    )
+
+    def consume(message: object) -> ResponseProgress:
+        matched, data = assembler.consume(message)
+        if data is None:
+            return ResponseProgress(matched=matched)
+        return ResponseProgress(
+            matched=True,
+            complete=True,
+            acknowledged=write,
+            result=sample(data)
+            if not write or key[1] is CommandSemantic.ANGLES
+            else None,
         )
 
-        def consume(response: object) -> ResponseProgress:
-            # Preserve the original object's unsupported/error classification.
-            frame = matching_response_frame(response, addressing.response_id)
-            if frame is not None and frame.main_index == ERROR_MAIN_INDEX:
-                return transaction.consume(response)
-            matched, complete = assembler.consume(response)
-            if not matched:
-                return ResponseProgress(matched=False)
-            progress = transaction.consume(response)
-            if complete is None:
-                return ResponseProgress(matched=matched)
-            if final:
-                if not progress.complete:
-                    raise ProtocolError("serialized HOP read omitted object bytes")
-                return progress
-            return ResponseProgress(matched=True, complete=True)
-
-        next_factory = None
-        if not final:
-            next_factory = lambda: stage(offset + size)
-        elif (
-            transaction.next_transaction is not None
-            or transaction.next_transaction_factory is not None
-        ):
-            next_factory = transaction.build_next_transaction
-        return replace(
-            transaction,
-            request_messages=(
-                build_read_message(
-                    control & 0x7F,
-                    sub_index=start + offset,
-                    length=size,
-                    request_id=addressing.request_id,
-                    rts=bool(control & 0x80),
-                    can_fd=False,
-                ),
+    if write and not addressing.can_fd:
+        requests = assembler.classic_requests(addressing.request_id, payload)
+    else:
+        build = build_write_message if write else build_read_message
+        requests = (
+            build(
+                mi,
+                sub_index=0,
+                rts=rts,
+                request_id=addressing.request_id,
+                brs=addressing.brs,
+                can_fd=addressing.can_fd,
+                **({"payload": payload} if write else {"length": size}),
             ),
-            estimated_duration_s=transaction.estimated_duration_s / count,
-            response_consumer=consume,
-            next_transaction=None,
-            next_transaction_factory=next_factory,
-            yield_after_response=transaction.yield_after_response if final else False,
         )
+    transaction = ProtocolTransaction(
+        key=key,
+        correlation_key=("hop", addressing.response_id),
+        request_messages=requests,
+        response_timeout_s=0.1,
+        estimated_duration_s=0.003 * len(requests)
+        if write
+        else capabilities.telemetry_channel(semantic).estimated_transaction_s,
+        response_consumer=consume,
+        response_acknowledges_command=write,
+        late_response_consumer=assembler.discard,
+        late_response_guard_s=0.01,
+        next_transaction=following,
+    )
+    return assembler.serialize(transaction, addressing)
 
-    return stage(0)
 
-
-__all__ = ["HOPRangeAssembler", "serialize_classic_read"]
+__all__ = ["HOPRangeAssembler", "byte_vector"]

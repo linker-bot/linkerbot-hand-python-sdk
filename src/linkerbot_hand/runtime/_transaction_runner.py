@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from collections import OrderedDict
 from collections.abc import Callable, Hashable
 from contextlib import closing
 from dataclasses import dataclass
@@ -17,9 +16,11 @@ from ..api.errors import (
     DeviceNotReadyError,
     ProtocolError,
     TimeoutError,
+    TransportError,
     ValidationError,
 )
 from ..capabilities.types import DeviceCapabilities, TelemetrySemantic
+from ..protocols._native import schedule
 from ..protocols.base import (
     IdentityResult,
     ProtocolBackend,
@@ -30,23 +31,18 @@ from ..protocols.base import (
 )
 from ._clock import RuntimeClock, collection_time
 from ._errors import ResponseTimeoutError
+from ._native_cycle import CycleResult, L6Request
 from ._route_mailbox import InboundMessage
 from ._transport_binding import TransportBinding
 from .metrics import RuntimeMetrics
 from .snapshot_store import SnapshotStore
-
-_STAGE_TIMING_CAPACITY = 64
 
 
 class TransactionSuperseded(Exception):
     """Internal signal that no frame in a replaceable batch was sent."""
 
 
-@dataclass(slots=True)
-class DispatchGuard:
-    """Device settling deadline retained when its connection runner is replaced."""
-
-    not_before_s: float = 0.0
+DispatchGuard = schedule.DispatchGuard
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,16 +85,6 @@ class _QuarantinedTransaction:
     deadline_at_s: float
 
 
-@dataclass(slots=True)
-class _BufferedResponse:
-    """Response progress received before transport delivery is published."""
-
-    progress: ResponseProgress | None = None
-    publication_batches: tuple[tuple[SamplePayload, ...], ...] = ()
-    error: BaseException | None = None
-    deferred_inbound: InboundMessage | None = None
-
-
 class TransactionRunner:
     """Dispatch request batches and feed routed responses to model codecs."""
 
@@ -137,7 +123,7 @@ class TransactionRunner:
         self._quarantined: dict[Hashable, _QuarantinedTransaction] = {}
         self._dispatch_guard = dispatch_guard or DispatchGuard()
         self._on_stage_start = on_stage_start
-        self._stage_durations: OrderedDict[Hashable, float] = OrderedDict()
+        self._stage_durations: dict[Hashable, float] = {}
         self._default_response_timeout_s = default_response_timeout_s
         self._execution_deadline_at_s = execution_deadline_at_s
 
@@ -246,14 +232,7 @@ class TransactionRunner:
             self._on_stage_start(_stage_wait_budget(transaction, response_timeout_s))
         self._wait_for_quarantine(
             transaction.correlation_key,
-            capabilities=capabilities,
-            generation=publish_generation,
-        )
-        self._wait_for_dispatch(
-            max(
-                self._dispatch_guard.not_before_s,
-                self._clock.monotonic() + transaction.pre_dispatch_delay_s,
-            ),
+            pre_dispatch_delay_s=transaction.pre_dispatch_delay_s,
             capabilities=capabilities,
             generation=publish_generation,
             deadline_at_s=deadline_at_s,
@@ -338,104 +317,178 @@ class TransactionRunner:
             IdentityResult | SamplePayload | SensorInfoResult | CANConfiguration | None
         ) = None
         acknowledged = False
+
+        def dispatched(timestamp: float, count: int) -> None:
+            if on_dispatched is not None:
+                on_dispatched(timestamp, sent_frames + count)
+
+        # Native cycles already own their stage transitions. This adapter
+        # resolves a Python backend's successor only after a successful reply.
         current = pending
-        staged = (
-            pending.transaction.next_transaction is not None
-            or pending.transaction.next_transaction_factory is not None
-        )
-
-        while True:
-            transaction = current.transaction
-            final_stage = (
-                transaction.next_transaction is None
-                and transaction.next_transaction_factory is None
-            )
-
-            def mark_final_dispatched(
-                timestamp: float,
-                stage_sent_frames: int,
-                prior_sent_frames: int = sent_frames,
-            ) -> None:
-                if on_dispatched is not None:
-                    on_dispatched(
-                        timestamp,
-                        prior_sent_frames + stage_sent_frames,
-                    )
-
-            try:
+        try:
+            while True:
+                tx = current.transaction
+                final = (
+                    tx.next_transaction is None and not tx.has_dynamic_next_transaction
+                )
                 outcome = self._complete_stage(
                     current,
-                    on_dispatched=(mark_final_dispatched if final_stage else None),
+                    on_dispatched=dispatched
+                    if final and on_dispatched is not None
+                    else None,
                 )
-            except BaseException as error:
-                _record_sent_frames(error, sent_frames)
-                raise
-
-            if staged:
-                duration = max(0.0, self._clock.monotonic() - current.started_at_s)
-                previous = self._stage_durations.pop(transaction.key, duration)
-                self._stage_durations[transaction.key] = (
-                    previous * 0.75 + duration * 0.25
-                )
-                if len(self._stage_durations) > _STAGE_TIMING_CAPACITY:
-                    self._stage_durations.popitem(last=False)
-
-            sent_frames += outcome.sent_frames
-            publications += outcome.publications
-            if outcome.result is not None:
-                result = outcome.result
-            acknowledged = outcome.acknowledged
-            try:
-                next_transaction = transaction.build_next_transaction()
-            except BaseException as error:
-                _record_sent_frames(error, sent_frames)
-                raise
-            if next_transaction is None:
-                if require_published_semantic is not None and not any(
-                    payload.semantic is require_published_semantic
-                    for payload, _sample in publications
-                ):
-                    error = ProtocolError(
-                        "read transaction did not publish "
-                        f"{require_published_semantic.value}"
+                sent_frames += outcome.sent_frames
+                publications += outcome.publications
+                if outcome.result is not None:
+                    result = outcome.result
+                acknowledged = outcome.acknowledged
+                if current is not pending or not final:
+                    schedule.record_stage(
+                        self._stage_durations,
+                        tx.key,
+                        current.started_at_s,
+                        self._clock.monotonic(),
                     )
-                    _record_sent_frames(error, sent_frames)
-                    raise error
-                completed_at = self._clock.monotonic()
-                self._metrics.transaction_completed(
-                    timestamp=completed_at,
-                    duration_s=max(0.0, completed_at - started_at_s),
-                )
-                return TransactionOutcome(
-                    result,
-                    acknowledged,
-                    publications,
-                    sent_frames,
-                )
-
-            if transaction.yield_after_response and on_stage_boundary is not None:
-                try:
+                following = tx.build_next_transaction()
+                if following is None:
+                    break
+                if tx.yield_after_response and on_stage_boundary is not None:
                     on_stage_boundary(
-                        next_transaction.estimated_duration_s,
-                        self._stage_durations.get(next_transaction.key),
+                        following.estimated_duration_s,
+                        self._stage_durations.get(following.key),
                     )
-                except BaseException as error:
-                    _record_sent_frames(error, sent_frames)
-                    raise
-
-            try:
                 current = self.begin(
-                    next_transaction,
-                    capabilities=current.capabilities,
-                    publish_generation=current.publish_generation,
+                    following,
+                    capabilities=pending.capabilities,
+                    publish_generation=pending.publish_generation,
                     latest_family=None,
-                    priority=current.priority,
-                    deadline_at_s=current.deadline_at_s,
-                    response_timeout_s=current.response_timeout_s,
+                    priority=pending.priority,
+                    deadline_at_s=pending.deadline_at_s,
+                    response_timeout_s=pending.response_timeout_s,
                 )
-            except BaseException as error:
-                _record_sent_frames(error, sent_frames)
-                raise
+            if require_published_semantic is not None and not any(
+                payload.semantic is require_published_semantic
+                for payload, _sample in publications
+            ):
+                raise ProtocolError(
+                    "read transaction did not publish "
+                    f"{require_published_semantic.value}"
+                )
+        except BaseException as error:
+            _record_sent_frames(error, sent_frames)
+            raise
+
+        completed_at = self._clock.monotonic()
+        self._metrics.transaction_completed(
+            timestamp=completed_at,
+            duration_s=max(0.0, completed_at - started_at_s),
+        )
+        return TransactionOutcome(result, acknowledged, publications, sent_frames)
+
+    def resume_deadline(self) -> float:
+        """Honor a prior synchronous transaction's settling and late-RX guards."""
+        return max(
+            self._dispatch_guard.not_before_s,
+            max(
+                (item.deadline_at_s for item in self._quarantined.values()), default=0.0
+            ),
+        )
+
+    def complete_native(
+        self,
+        transaction: ProtocolTransaction | L6Request | SamplePayload,
+        event: CycleResult,
+        *,
+        generation: int,
+        require_published_semantic: TelemetrySemantic | None = None,
+    ) -> TransactionOutcome:
+        """Publish a decoded L6 sample or replay a generic plan after wire completion."""
+        if event.sent_frames:
+            self._metrics.sent(timestamp=event.dispatched_at)
+        if any(event.replies) or (event.l6 and event.l6[2]):
+            self._metrics.received(timestamp=event.completed_at)
+        try:
+            current: ProtocolTransaction | None = None
+            payloads: tuple[SamplePayload, ...] = ()
+            result = None
+            acknowledged = False
+            if isinstance(transaction, SamplePayload):
+                result = transaction
+                payloads = (transaction,)
+            elif isinstance(transaction, L6Request):
+                if event.status == "timeout":
+                    raise ResponseTimeoutError(
+                        transaction.key,
+                        response_timeout_s=self._default_response_timeout_s
+                        or transaction.response_timeout_s,
+                        late_response_guard_s=transaction.late_response_guard_s,
+                    )
+                if event.status == "invalid":
+                    raise ProtocolError("invalid native L6 response")
+                if event.status != "ok":
+                    # An earlier finger's rows don't prove the next send succeeded.
+                    raise TransportError("native L6 transmission failed")
+                result = transaction.payload(event)
+                payloads = (result,)
+            else:
+                current = transaction
+            index = 0
+            while current is not None:
+                replies = event.replies[index] if index < len(event.replies) else ()
+                payloads += current.dispatch_publications
+                if current.expects_response:
+                    complete = False
+                    for message in replies:
+                        progress = current.consume(message)
+                        if not progress.matched:
+                            continue
+                        batch = progress.publications
+                        if isinstance(progress.result, SamplePayload):
+                            batch += (progress.result,)
+                        payloads += _deduplicate_payloads(batch)
+                        if progress.complete:
+                            complete = True
+                            result = progress.result
+                            acknowledged = progress.acknowledged
+                            if acknowledged != current.response_acknowledges_command:
+                                raise ProtocolError(
+                                    "native response ACK disagrees with codec"
+                                )
+                            break
+                    if not complete:
+                        if event.status == "timeout":
+                            raise ResponseTimeoutError(
+                                current.key,
+                                response_timeout_s=self._default_response_timeout_s
+                                or current.response_timeout_s,
+                                late_response_guard_s=current.late_response_guard_s,
+                            )
+                        if event.status == "failed" and not replies:
+                            raise TransportError("native hand transmission failed")
+                        raise ProtocolError("incomplete native hand response")
+                current = current.build_next_transaction()
+                index += 1
+            if event.status != "ok":
+                raise TransportError("native hand transaction failed")
+            if require_published_semantic is not None and not any(
+                payload.semantic is require_published_semantic for payload in payloads
+            ):
+                raise ProtocolError(
+                    f"read transaction did not publish {require_published_semantic.value}"
+                )
+            publications = self._publish(
+                payloads, generation=generation, received_at=event.completed_at
+            )
+            self._metrics.transaction_completed(
+                timestamp=event.completed_at,
+                duration_s=max(0.0, event.completed_at - event.dispatched_at),
+            )
+            return TransactionOutcome(
+                result, acknowledged, publications, event.sent_frames
+            )
+        except BaseException as error:
+            _record_sent_frames(error, event.sent_frames)
+            raise
 
     def _complete_stage(
         self,
@@ -449,7 +502,7 @@ class TransactionRunner:
         receipt = pending.receipt
         sent_frames = 0
         try:
-            buffered = self._wait_for_receipt(pending)
+            first_inbound = self._wait_for_receipt(pending)
             result = receipt.result()
             if result.outcome is SendOutcome.SUPERSEDED:
                 raise TransactionSuperseded
@@ -460,9 +513,8 @@ class TransactionRunner:
             dispatched_at = result.completed_at_s
             # Reserve the endpoint even if the ACK later times out or fails to
             # parse. The device may already have applied a mode-changing write.
-            self._dispatch_guard.not_before_s = max(
-                self._dispatch_guard.not_before_s,
-                dispatched_at + transaction.post_dispatch_delay_s,
+            self._dispatch_guard.reserve(
+                dispatched_at + transaction.post_dispatch_delay_s
             )
             sent_frames = len(transaction.request_messages)
             self._metrics.sent(timestamp=dispatched_at)
@@ -480,35 +532,26 @@ class TransactionRunner:
                     publications,
                     sent_frames,
                 )
-            if buffered.error is not None:
-                raise buffered.error
-            for payloads in buffered.publication_batches:
-                publications += self._publish(
-                    _deduplicate_payloads(payloads),
-                    generation=pending.publish_generation,
-                )
-
             response_timeout_s = (
                 transaction.response_timeout_s
                 if pending.response_timeout_s is None
                 else pending.response_timeout_s
             )
-            response_deadline = dispatched_at + response_timeout_s
-            if pending.deadline_at_s is not None:
-                response_deadline = min(response_deadline, pending.deadline_at_s)
-            progress = buffered.progress
-            if progress is None or not progress.complete:
-                progress, response_publications = self._wait_for_response(
-                    transaction,
-                    capabilities=pending.capabilities,
-                    generation=pending.publish_generation,
-                    not_before_s=result.claimed_at_s,
-                    not_before_order=getattr(result, "claimed_order", None),
-                    deadline_s=response_deadline,
-                    response_timeout_s=response_timeout_s,
-                    first_inbound=buffered.deferred_inbound,
-                )
-                publications += response_publications
+            progress, response_publications = self._wait_for_response(
+                transaction,
+                capabilities=pending.capabilities,
+                generation=pending.publish_generation,
+                window=schedule.ResponseWindow(
+                    result.claimed_at_s,
+                    getattr(result, "claimed_order", None),
+                    dispatched_at,
+                    response_timeout_s,
+                    pending.deadline_at_s,
+                ),
+                response_timeout_s=response_timeout_s,
+                first_inbound=first_inbound,
+            )
+            publications += response_publications
             if progress.acknowledged != transaction.response_acknowledges_command:
                 raise ProtocolError(
                     "response acknowledgement disagrees with transaction contract"
@@ -566,80 +609,45 @@ class TransactionRunner:
             return
         self._publish(payloads, generation=generation)
 
-    def _wait_for_receipt(
-        self,
-        pending: PendingTransaction,
-    ) -> _BufferedResponse:
+    def _wait_for_receipt(self, pending: PendingTransaction) -> InboundMessage | None:
         receipt = pending.receipt
-        deadline_at_s = pending.deadline_at_s
-        buffered = _BufferedResponse()
+        deadline = pending.deadline_at_s
+        first = None
         while not receipt.done():
             self.raise_if_interrupted()
-            now = self._clock.monotonic()
-            if deadline_at_s is not None and now >= deadline_at_s:
-                raise TimeoutError("transport queue deadline expired")
-            remaining = None if deadline_at_s is None else max(0.0, deadline_at_s - now)
             self._wake.clear()
             if receipt.done():
                 break
-            if self._process_before_receipt(
-                pending,
-                buffered,
-            ):
-                continue
+            now = self._clock.monotonic()
+            if deadline is not None and now >= deadline:
+                raise TimeoutError("transport queue deadline expired")
+            # Leave later replies in the existing bounded route, in RX order.
+            # A consumer can change identity, mapping or sensor caches: never
+            # invoke it on the strength of a claim alone. DISPATCHED and the
+            # final response window are checked by the normal receive path.
+            if first is None:
+                inbound = self._next_message()
+                if inbound is not None:
+                    if pending.transaction.expects_response and (
+                        receipt.done()
+                        or schedule.ResponseWindow.after_claim(
+                            inbound.received_at_s,
+                            inbound.received_order,
+                            receipt.claimed_at_s,
+                            getattr(receipt, "claimed_order", None),
+                        )
+                    ):
+                        first = inbound
+                    else:
+                        self.process_unsolicited(
+                            inbound,
+                            capabilities=pending.capabilities,
+                            generation=pending.publish_generation,
+                        )
+                    continue
             self.raise_if_interrupted()
-            self._clock.wait(self._wake, remaining)
-        return buffered
-
-    def _process_before_receipt(
-        self,
-        pending: PendingTransaction,
-        buffered: _BufferedResponse,
-    ) -> bool:
-        inbound = self._next_message()
-        if inbound is None:
-            return False
-        transaction = pending.transaction
-        waiting_for_response = (
-            transaction.expects_response
-            and buffered.error is None
-            and (buffered.progress is None or not buffered.progress.complete)
-        )
-        if waiting_for_response and pending.receipt.done():
-            # Receipt completion may race the pop above. Defer this frame until
-            # send success and the final response deadline have been checked.
-            buffered.deferred_inbound = inbound
-            return True
-        self._metrics.received(timestamp=inbound.received_at_s)
-        if self._consume_quarantined(inbound.message):
-            return True
-        # Read the claim after popping: a claim racing receive cannot make an
-        # earlier frame eligible. Completion is too late as a lower bound, since
-        # valid replies may arrive while the rest of a batch is still sending.
-        claimed_at_s = pending.receipt.claimed_at_s
-        if waiting_for_response and _received_after_claim(
-            inbound, claimed_at_s, getattr(pending.receipt, "claimed_order", None)
-        ):
-            try:
-                progress = transaction.consume(inbound.message)
-            except Exception as error:  # noqa: BLE001 - defer until DISPATCHED
-                buffered.error = error
-                return True
-            if progress.matched:
-                payloads = progress.publications
-                if isinstance(progress.result, SamplePayload):
-                    payloads += (progress.result,)
-                buffered.progress = progress
-                buffered.publication_batches += (payloads,)
-                return True
-        try:
-            self._publish(
-                self._backend.decode_report(inbound.message, pending.capabilities),
-                generation=pending.publish_generation,
-            )
-        except Exception as error:  # noqa: BLE001 - report callback boundary
-            self._report_error(error)
-        return True
+            self._clock.wait(self._wake, None if deadline is None else deadline - now)
+        return first
 
     def _wait_for_response(
         self,
@@ -647,10 +655,8 @@ class TransactionRunner:
         *,
         capabilities: DeviceCapabilities,
         generation: int | None,
-        not_before_s: float,
-        deadline_s: float,
+        window: schedule.ResponseWindow,
         response_timeout_s: float,
-        not_before_order: int | None = None,
         first_inbound: InboundMessage | None = None,
     ) -> tuple[ResponseProgress, tuple[tuple[SamplePayload, object], ...]]:
         """Accept only frames received before the response deadline.
@@ -671,10 +677,13 @@ class TransactionRunner:
                 first_inbound = None
                 if inbound is None:
                     inbound = self._next_message()
-                remaining = deadline_s - self._clock.monotonic()
-                if (inbound is not None and inbound.received_at_s >= deadline_s) or (
-                    inbound is None and remaining <= 0
-                ):
+                now = self._clock.monotonic()
+                eligible = window.admit(
+                    now,
+                    inbound.received_at_s if inbound is not None else None,
+                    inbound.received_order if inbound is not None else None,
+                )
+                if eligible is None:
                     expired_inbound = inbound
                     self.raise_if_interrupted()
                     raise ResponseTimeoutError(
@@ -686,13 +695,12 @@ class TransactionRunner:
                     self._metrics.received(timestamp=inbound.received_at_s)
                     if self._consume_quarantined(inbound.message):
                         continue
-                    if not _received_after_claim(
-                        inbound, not_before_s, not_before_order
-                    ):
+                    if not eligible:
                         self._publish_report(
                             inbound, capabilities=capabilities, generation=generation
                         )
                         continue
+                    self.raise_if_interrupted()
                     progress = transaction.consume(inbound.message)
                     if not progress.matched:
                         if generation is not None:
@@ -713,7 +721,7 @@ class TransactionRunner:
                         return progress, publications
                     continue
                 self.raise_if_interrupted()
-                self._clock.wait(self._wake, remaining)
+                self._clock.wait(self._wake, window.deadline - now)
         except TimeoutError:
             self._quarantine_failed_response(transaction)
             if expired_inbound is not None:
@@ -744,13 +752,22 @@ class TransactionRunner:
         payloads: tuple[SamplePayload, ...],
         *,
         generation: int | None,
+        received_at: float | None = None,
     ) -> tuple[tuple[SamplePayload, object], ...]:
         if generation is None:
             return ()
+        if payloads:
+            self.raise_if_interrupted()
         published: list[tuple[SamplePayload, object]] = []
         for payload in payloads:
             now = self._clock.monotonic()
             collected_at, collected_at_ns = collection_time(self._clock)
+            if received_at is not None:
+                # An actor delayed by GC must not make an old wire sample fresh.
+                lag = max(0.0, now - received_at)
+                collected_at_ns -= round(lag * 1_000_000_000)
+                collected_at = collected_at_ns / 1_000_000_000
+                now = received_at
             sample = self._snapshot_store.publish(
                 payload,
                 generation=generation,
@@ -761,24 +778,36 @@ class TransactionRunner:
             published.append((payload, sample))
         return tuple(published)
 
-    def _wait_for_dispatch(
+    def _wait_for_quarantine(
         self,
-        not_before_s: float,
+        correlation_key: Hashable,
         *,
+        pre_dispatch_delay_s: float,
         capabilities: DeviceCapabilities,
         generation: int | None,
         deadline_at_s: float | None,
     ) -> None:
-        """Wait for device settling without blocking close/recovery or RX."""
-
+        """Quarantine first, then settle. Check the budget even under continuous RX."""
+        ready_at = None
         while True:
             self.raise_if_interrupted()
             self._wake.clear()
             now = self._clock.monotonic()
-            if deadline_at_s is not None and now >= deadline_at_s:
+            guard = self._quarantined.get(correlation_key)
+            if guard is not None and now >= guard.deadline_at_s:
+                del self._quarantined[correlation_key]
+                guard = None
+            if guard is not None:
+                remaining = self._dispatch_guard.wait(
+                    now, guard.deadline_at_s, deadline_at_s, settle=False
+                )
+            else:
+                if ready_at is None:
+                    ready_at = now + pre_dispatch_delay_s
+                remaining = self._dispatch_guard.wait(now, ready_at, deadline_at_s)
+            if remaining is None:
                 raise TimeoutError("transaction deadline expired before dispatch")
-            remaining = not_before_s - now
-            if remaining <= 0:
+            if not remaining:
                 return
             inbound = self._next_message()
             if inbound is not None:
@@ -788,52 +817,8 @@ class TransactionRunner:
                     generation=generation,
                 )
                 continue
-            if deadline_at_s is not None:
-                remaining = min(remaining, deadline_at_s - now)
             self.raise_if_interrupted()
             self._clock.wait(self._wake, remaining)
-
-    def _wait_for_quarantine(
-        self,
-        correlation_key: Hashable,
-        *,
-        capabilities: DeviceCapabilities,
-        generation: int | None,
-    ) -> None:
-        while (quarantined := self._active_quarantine(correlation_key)) is not None:
-            self.raise_if_interrupted()
-            self._wake.clear()
-            while (inbound := self._next_message()) is not None:
-                self.process_unsolicited(
-                    inbound,
-                    capabilities=capabilities,
-                    generation=generation,
-                )
-                if correlation_key not in self._quarantined:
-                    return
-            remaining = max(
-                0.0,
-                quarantined.deadline_at_s - self._clock.monotonic(),
-            )
-            if self._execution_deadline_at_s is not None:
-                remaining = min(
-                    remaining,
-                    max(0.0, self._execution_deadline_at_s - self._clock.monotonic()),
-                )
-            self.raise_if_interrupted()
-            self._clock.wait(self._wake, remaining)
-
-    def _active_quarantine(
-        self, correlation_key: Hashable
-    ) -> _QuarantinedTransaction | None:
-        quarantined = self._quarantined.get(correlation_key)
-        if (
-            quarantined is not None
-            and self._clock.monotonic() >= quarantined.deadline_at_s
-        ):
-            del self._quarantined[correlation_key]
-            return None
-        return quarantined
 
     def _consume_quarantined(self, message: object) -> bool:
         now = self._clock.monotonic()
@@ -914,16 +899,6 @@ class TransactionRunner:
             raise receiver_error
 
 
-def _received_after_claim(
-    inbound: InboundMessage,
-    claimed_at_s: float | None,
-    claimed_order: int | None,
-) -> bool:
-    if inbound.received_order is not None and claimed_order is not None:
-        return inbound.received_order > claimed_order
-    return claimed_at_s is not None and inbound.received_at_s >= claimed_at_s
-
-
 def _stage_wait_budget(
     transaction: ProtocolTransaction, response_timeout_s: float | None
 ) -> float:
@@ -934,12 +909,13 @@ def _stage_wait_budget(
         if response_timeout_s is None
         else response_timeout_s
     )
-    return (
-        (response_wait if transaction.expects_response else 0.0)
-        + (len(transaction.request_messages) - 1) * transaction.request_interval_s
-        + transaction.pre_dispatch_delay_s
-        + transaction.post_dispatch_delay_s
-        + transaction.late_response_guard_s
+    return schedule.stage_budget(
+        response_wait if transaction.expects_response else 0.0,
+        len(transaction.request_messages),
+        transaction.request_interval_s,
+        transaction.pre_dispatch_delay_s,
+        transaction.post_dispatch_delay_s,
+        transaction.late_response_guard_s,
     )
 
 

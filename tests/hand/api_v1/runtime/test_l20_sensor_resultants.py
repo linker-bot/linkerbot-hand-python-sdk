@@ -35,14 +35,14 @@ def test_discovery_is_cached_and_fn_fns_share_a_complete_physical_read():
             assert force.fn is not None and force.fns is not None
             assert force.fn.meta is force.fns.meta
             assert len(force.fn.raw) == len(force.fns.raw) == 5
-            for matrix, points, resultant in zip(
-                force.tactile, force.fn.raw, force.fns.raw, strict=True
-            ):
-                assert (matrix.rows, matrix.columns) == (12, 6)
-                assert points == tuple(v for row in matrix.raw for v in row)
-                assert resultant == (sum(points),)
-            assert all(s.metadata.sensor_type == "HWK" for s in force.sensors)
-            assert all(s.metadata.data_unit == "count" for s in force.sensors)
+            assert all(len(points) == 72 for points in force.fn.raw)
+            assert force.fns.raw == tuple((value,) for value in script.l20_fns)
+            info = hand.get_sensor_info(timeout=1)
+            assert all(
+                s.sensor_type == "HWK" and s.layout == ((1,) * 6,) * 12
+                for s in info.values()
+            )
+            assert force.fns.units == ("count",) * 5
             assert [p for p in script.sent_payloads[before:] if p[0] != 0xB0] == [
                 bytes((op, 0xC6)) for op in range(0xB1, 0xB6)
             ]
@@ -51,7 +51,8 @@ def test_discovery_is_cached_and_fn_fns_share_a_complete_physical_read():
         assert hand._get_profile().force_field("ft").supported is False
         selected = hand.get_force("fn", timeout=1)
         assert selected.requested_fields == ("fn",)
-        assert len(selected.tactile) == 5
+        assert len(selected.fn.raw) == 5
+        assert hand.get_normal_force_resultant(timeout=1).raw == script.l20_fns
 
 
 @pytest.mark.parametrize("failure", ("missing", "short", "conflict", "missing_row"))
@@ -115,6 +116,26 @@ def test_sensor_type_failure_is_retryable_and_does_not_block_angles():
         assert script.read_counts[0xB0] == 2
 
 
+def test_v10_retries_an_invalid_probe_without_guessing_a_finger_layout():
+    script = make_script("L20", HandSide.LEFT)
+    script.firmware = (1, 0, 10)
+    script.sensor_type = 255
+    with closing(
+        HandDevice(
+            model="L20", side="left", transport=ScriptedClassicCANTransport(script)
+        ).open()
+    ) as hand:
+        with pytest.raises(ProtocolError, match="B0"):
+            hand.get_force(timeout=1)
+        assert not any(0xB1 <= p[0] <= 0xB5 for p in script.sent_payloads)
+        script.sensor_type = 3
+        force = hand.get_force(timeout=1)
+        assert script.read_counts[0xB0] == 2
+        assert force.fn is not None and force.fns is None
+        assert len(force.fn.raw) == 5
+        assert all(s.sensor_type == "FL" for s in hand.get_sensor_info().values())
+
+
 def test_pre_v10_firmware_keeps_its_matrix_only_path_without_b0_or_trailers(
     monkeypatch,
 ):
@@ -134,11 +155,13 @@ def test_pre_v10_firmware_keeps_its_matrix_only_path_without_b0_or_trailers(
     ) as hand:
         force = hand.get_force(timeout=1)
         assert force.fn is not None and force.fns is None
-        assert len(force.tactile) == 5
-        assert all(s.metadata.sensor_type == "UNKNOWN" for s in force.sensors)
+        assert len(force.fn.raw) == 5
+        assert all(s.sensor_type is None for s in hand.get_sensor_info().values())
         assert script.read_counts[0xB0] == 0
         with pytest.raises(UnsupportedOperationError):
             hand.get_force("fns", timeout=1)
+        with pytest.raises(UnsupportedOperationError):
+            hand.get_normal_force_resultant(timeout=1)
 
 
 @pytest.mark.parametrize("nibble_markers", (False, True))

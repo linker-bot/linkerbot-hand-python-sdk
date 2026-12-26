@@ -2,49 +2,55 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import replace
+from functools import lru_cache
 
-from ..api.enums import HandSide, ProtocolKind, TransportKind
-from ..api.errors import ValidationError
-from .models import (
-    a30_capabilities,
-    l6_capabilities,
-    l20_capabilities,
-    l20lite_capabilities,
-    l30_capabilities,
-    o6_capabilities,
-    o20_capabilities,
-    o30_capabilities,
+from linkerbot_transport import _native
+
+from ..api.commands import AckSupport
+from ..api.enums import (
+    Confidence,
+    HandSide,
+    JointMotionType,
+    ProtocolKind,
+    Quantization,
+    ReadMode,
+    SampleProjection,
+    TransportKind,
 )
-from .types import DeviceCapabilities, TelemetrySemantic
+from ..api.errors import ValidationError
+from .types import (
+    CommandCapability,
+    CommandSemantic,
+    DeviceCapabilities,
+    IdentityCapability,
+    JointCapability,
+    NumericRange,
+    OperationCapabilities,
+    PercentMapping,
+    PhysicalAngleMapping,
+    StallFieldCapability,
+    StallProtectionCapability,
+    TelemetryCapability,
+    TelemetrySemantic,
+    TransportCapability,
+)
 
-SUPPORTED_MODELS = ("L6", "O6", "L20Lite", "L20", "O20", "L30", "O30", "A30")
+try:
+    _PROFILES = _native.hand_profiles
+    _inspect = _native.hand_declared_capabilities
+    if any(
+        not {"families", "hop_l6"} <= profile.keys() for profile in _PROFILES.values()
+    ):
+        raise AttributeError("missing native Hand protocol families")
+except AttributeError as exc:
+    raise ImportError(
+        "Install a matching full linkerbot-transport[all]>=2.0.0,<3 wheel "
+        "before importing linkerbot-hand."
+    ) from exc
 
-# Public model spellings only. Historical product-code prefixes are handled by
-# each protocol's identity parser, not accepted as configuration aliases.
-_ALIASES = {
-    "l6": "L6",
-    "o6": "O6",
-    "l20lite": "L20Lite",
-    "l20-lite": "L20Lite",
-    "l20": "L20",
-    "o20": "O20",
-    "l30": "L30",
-    "o30": "O30",
-    "a30": "A30",
-}
-
-_PROFILE_FACTORIES: dict[str, Callable[[HandSide], DeviceCapabilities]] = {
-    "L6": l6_capabilities,
-    "O6": o6_capabilities,
-    "L20Lite": l20lite_capabilities,
-    "L20": l20_capabilities,
-    "O20": o20_capabilities,
-    "L30": l30_capabilities,
-    "O30": o30_capabilities,
-    "A30": a30_capabilities,
-}
+SUPPORTED_MODELS = tuple(_PROFILES)
+_ALIASES = {name.lower(): name for name in SUPPORTED_MODELS}
+_ALIASES["l20-lite"] = "L20Lite"
 
 
 def get_declared_capabilities(
@@ -72,7 +78,8 @@ def get_declared_capabilities(
     """
 
     canonical = _canonical_model(model)
-    if canonical == "L30":
+    profile = _PROFILES[canonical]
+    if not profile["sided"]:
         if side is not None:
             raise ValidationError("L30 must not specify side")
         resolved_side = HandSide.NOT_APPLICABLE
@@ -87,97 +94,189 @@ def get_declared_capabilities(
         if side not in {HandSide.LEFT, HandSide.RIGHT}:
             raise ValidationError("side must be left or right")
         resolved_side = side
+    default = ProtocolKind(profile["default"])
     try:
-        selected = (
-            ProtocolKind(protocol)
-            if protocol is not None
-            else (
-                ProtocolKind.HOP if canonical in {"O30", "A30"} else ProtocolKind.LEGACY
-            )
-        )
+        selected = ProtocolKind(protocol) if protocol is not None else default
     except (ValueError, TypeError) as error:
         raise ValidationError(
             "protocol must be legacy, hop, modbus_rtu or l30_z"
         ) from error
-    if selected is ProtocolKind.L30_Z:
-        if canonical != "L30":
-            raise ValidationError(f"{canonical} does not support l30_z")
-        from .models.l30_z import declared_capabilities as l30_z_profile
-
-        return _with_transport(l30_z_profile(resolved_side), transport_kind)
-    if selected is ProtocolKind.MODBUS_RTU:
-        # New models add their own register/capability profile here; the serial
-        # bus and register transaction helpers remain model-independent.
-        from .models.l6_modbus import declared_capabilities as l6_modbus
-        from .models.l20_modbus import declared_capabilities as l20_modbus
-        from .models.o6_modbus import declared_capabilities as o6_modbus
-
-        modbus_profiles = {"L6": l6_modbus, "O6": o6_modbus, "L20": l20_modbus}
-        if canonical not in modbus_profiles:
-            raise ValidationError(f"{canonical} does not yet support modbus_rtu")
-        return _with_transport(
-            modbus_profiles[canonical](resolved_side), transport_kind
+    family = profile["families"].get(selected.value)
+    if family is None:
+        support = (
+            "does not yet support"
+            if selected is ProtocolKind.MODBUS_RTU
+            else "does not support"
         )
-    if selected is ProtocolKind.HOP and canonical in {"L6", "O6"}:
-        from .models.hop_six import declared_capabilities
-
-        capabilities = declared_capabilities(canonical, resolved_side)
-        return _with_transport(capabilities, transport_kind)
-    expected = ProtocolKind.HOP if canonical in {"O30", "A30"} else ProtocolKind.LEGACY
-    if selected is not expected:
-        raise ValidationError(f"{canonical} does not support {selected.value}")
-    capabilities = _PROFILE_FACTORIES[canonical](resolved_side)
-    return _with_transport(capabilities, transport_kind)
-
-
-def _with_transport(
-    capabilities: DeviceCapabilities, transport_kind: TransportKind | str | None
-) -> DeviceCapabilities:
-    if transport_kind is None:
-        return capabilities
+        raise ValidationError(f"{canonical} {support} {selected.value}")
+    default_wire = {
+        ProtocolKind.MODBUS_RTU: TransportKind.RS485,
+        ProtocolKind.HOP: TransportKind.CAN_FD,
+    }.get(selected, TransportKind(profile["transport"]))
     try:
-        kind = TransportKind(transport_kind)
+        kind = default_wire if transport_kind is None else TransportKind(transport_kind)
     except (ValueError, TypeError) as error:
         raise ValidationError("transport_kind must be can, can_fd or rs485") from error
-    if (
-        capabilities.model in {"L6", "O6", "O30", "A30"}
-        and capabilities.protocol is ProtocolKind.HOP
-        and kind is TransportKind.CAN
+    if kind is not default_wire and not (
+        selected is ProtocolKind.HOP and kind is TransportKind.CAN
     ):
-        return replace(
-            capabilities,
-            telemetry=tuple(
-                replace(
-                    value,
-                    estimated_transaction_s=0.016
-                    if value.semantic
-                    in (TelemetrySemantic.POSITION_KP, TelemetrySemantic.POSITION_KD)
-                    else 0.008,
-                )
-                if capabilities.model in {"L6", "O6"}
-                and value.semantic is not TelemetrySemantic.FORCE
-                else value
-                for value in capabilities.telemetry
-            ),
-            transport=replace(
-                capabilities.transport,
-                kind=kind,
-                data_bitrate=None,
-                addressing_note=(
-                    "HOP explicit standard request ID required; "
-                    "response=request|0x400. Classic CAN; "
-                    "at most five payload bytes per frame; BRS unavailable."
-                    if capabilities.model == "A30"
-                    else "HOP configurable standard request ID; response=request|0x400. "
-                    "L6/O6 default to request ID 1 for both sides. "
-                    "O30 defaults to right 1, left 2. Classic CAN, default 1 Mbit/s; "
-                    "at most five payload bytes per frame; BRS unavailable."
-                ),
-            ),
+        raise ValidationError(f"{canonical} does not support {kind.value}")
+    return _declared(canonical, resolved_side, selected, kind)
+
+
+@lru_cache(maxsize=128)
+def _declared(model, side, protocol, wire):
+    data = _inspect(model, side.value, protocol.value, wire is TransportKind.CAN_FD)
+    return project_capabilities(data, model, side, protocol)
+
+
+def _range(data):
+    if data is None:
+        return None
+    lo, hi, integer, step = data
+    if integer:
+        lo, hi = int(lo), int(hi)
+        if step is not None and step.is_integer():
+            step = int(step)
+    return NumericRange(lo, hi, integer, step)
+
+
+def _joint(i, data):
+    name, motion, bounds, percent, physical, coupled = data
+    limits = _range(bounds)
+    if percent is not None:
+        low, high, zero, hundred, confidence, quantization = percent
+        if limits.integer_only:
+            low, high = int(low), int(high)
+        percent = PercentMapping(
+            low, high, zero, hundred, Confidence(confidence), Quantization(quantization)
         )
-    if kind is not capabilities.transport.kind:
-        raise ValidationError(f"{capabilities.model} does not support {kind.value}")
-    return capabilities
+    if physical is not None:
+        physical = PhysicalAngleMapping(*physical[:4], Confidence(physical[4]))
+    return JointCapability(
+        i, name, JointMotionType(motion), limits, percent, physical, tuple(coupled)
+    )
+
+
+def _command(data, joints):
+    name, channels, ranges, encoding, unit, note, confidence, ack, current = data
+    return CommandCapability(
+        CommandSemantic(name),
+        tuple(channels),
+        tuple(map(_range, ranges)),
+        encoding,
+        unit,
+        note,
+        Confidence(confidence),
+        AckSupport.SUPPORTED if ack else AckSupport.UNSUPPORTED,
+        current,
+        tuple(j.percent_mapping for j in joints) if name == "angles" else None,
+    )
+
+
+def _telemetry(data):
+    (
+        name,
+        channels,
+        mode,
+        encoding,
+        shape,
+        bounds,
+        unit,
+        note,
+        confidence,
+        measured,
+        queried,
+        stale_ms,
+        hz,
+        duration,
+        decoded,
+        projection,
+        fields,
+        cells,
+    ) = data
+    return TelemetryCapability(
+        TelemetrySemantic(name),
+        tuple(channels),
+        ReadMode(mode),
+        encoding,
+        tuple(shape),
+        _range(bounds),
+        unit,
+        note,
+        Confidence(confidence),
+        hz,
+        stale_ms / 1000,
+        duration,
+        device_measured=measured,
+        device_queried=queried,
+        decoded_statuses=decoded,
+        payload_projection=SampleProjection(projection),
+        force_fields=tuple(fields),
+        max_matrix_cells=cells,
+    )
+
+
+def _stall(data):
+    if data is None:
+        return None
+    bounds, encoding, unit, note, confidence = data
+    return StallFieldCapability(
+        _range(bounds), encoding, unit, note, Confidence(confidence)
+    )
+
+
+def project_capabilities(data, model, side, protocol):
+    """Convert a C++ profile into immutable public records, without new model rules."""
+    joints = tuple(_joint(i, item) for i, item in enumerate(data["joints"]))
+    wire, nominal, bitrate, note = data["transport"]
+    ops = data["operations"]
+    operations = OperationCapabilities(*ops[:8], tuple(ops[8]), *ops[9:])
+    detection, threshold, hold, confidence = data["stall"]
+    stall = None
+    if detection is not None:
+        stall = StallProtectionCapability(
+            tuple(j.name for j in joints),
+            _stall(detection),
+            _stall(threshold),
+            _stall(hold),
+            Confidence(confidence),
+            False,
+            operations.read_stall_protection,
+            operations.write_stall_protection,
+        )
+    return DeviceCapabilities(
+        identity=IdentityCapability(
+            model,
+            side,
+            False,
+            supported_fields=tuple(data["fields"]),
+            protocol_name=protocol.value
+            if protocol is ProtocolKind.MODBUS_RTU
+            else None,
+        ),
+        joints=joints,
+        commands=tuple(_command(row, joints) for row in data["commands"]),
+        telemetry=tuple(map(_telemetry, data["telemetry"])),
+        stall_protection=stall,
+        transport=TransportCapability(TransportKind(wire), nominal, bitrate, note),
+        operations=operations,
+        firmware_unsupported_telemetry=tuple(
+            map(TelemetrySemantic, data["unsupported"])
+        ),
+        protocol=protocol,
+    )
+
+
+def validate_modbus_matrix_size(model: str, size: tuple[int, int] | None) -> None:
+    if size is None:
+        return
+    # A variable input geometry does not imply a writable size register.
+    matrix = _native.hand_modbus.profile(model)[5]
+    if matrix[3] is None:
+        raise ValidationError(
+            f"{model} Modbus does not support configuring matrix size"
+        )
 
 
 def _canonical_model(model: object) -> str:

@@ -115,7 +115,7 @@ def test_scalar_publication_does_not_refresh_matrix_or_overwrite_raw_data():
     assert not at_read[TelemetrySemantic.FORCE_FNS].stale
     assert second.force.fns.raw[0] == (0,)
     assert second.force.fns.valid_values is None
-    assert second.force.tactile is matrices
+    assert second.force.fn.raw is first.force.fn.raw
     assert first.force.fns is None
     assert first.force.fn.meta.collected_at == 100
     ages = store.data_ages(captured_at=102, monotonic_now=12)

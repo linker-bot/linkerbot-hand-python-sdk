@@ -151,6 +151,31 @@ def test_continuous_receive_traffic_does_not_extend_response_window(traffic):
     assert rig.published == []
 
 
+def test_quarantine_honors_next_request_deadline_under_continuous_rx():
+    rig = RunnerRig()
+    transaction = read_transaction()
+    with pytest.raises(ResponseTimeoutError):
+        rig.complete(transaction)
+    deadline = rig.now + 0.003
+
+    def receive():
+        rig.now += 0.001
+        assert rig.now <= deadline + 0.001, "traffic extended the dispatch budget"
+        return InboundMessage("report", rig.now)
+
+    rig.receive_hook = receive
+    with pytest.raises(TimeoutError, match="deadline expired before dispatch"):
+        rig.runner.begin(
+            transaction,
+            capabilities=rig.capabilities,
+            publish_generation=1,
+            latest_family=None,
+            priority=100,
+            deadline_at_s=deadline,
+        )
+    assert rig.reports
+
+
 @pytest.mark.parametrize("delay", (0.02, 0.03))
 def test_complete_reply_at_or_after_deadline_cannot_succeed(delay):
     rig = RunnerRig()
@@ -395,6 +420,41 @@ def test_send_failure_discards_even_a_valid_buffered_reply():
     assert rig.published == []
 
 
+@pytest.mark.parametrize("action", ("success", "failure", "close"))
+def test_early_mapping_cannot_authorize_a_failed_or_ended_request(action):
+    from linkerbot_hand import HandSide
+    from linkerbot_hand.protocols.a30 import A30ProtocolBackend
+
+    from .a30_fake import A30DeviceScript
+
+    rig = RunnerRig()
+    script = A30DeviceScript()
+    backend = A30ProtocolBackend(HandSide.RIGHT, request_id=script.request_id)
+    tx = backend._mapping_transaction()
+    receipt = SendReceipt(monotonic=rig.clock.monotonic)
+    receipt._claim()
+    reply = script.respond(tx.request_messages[0])[0]
+    rig.incoming.append(InboundMessage(reply, 1.01))
+
+    def dispatch():
+        assert not backend.mapping_verified
+        rig.wait_hook = None
+        if action == "failure":
+            receipt._fail(OSError("send failed"))
+            return
+        if action == "close":
+            rig.stop.set()
+        receipt._dispatch()
+
+    rig.wait_hook = dispatch
+    if action == "success":
+        rig.complete(tx, receipt=receipt)
+    else:
+        with pytest.raises(OSError if action == "failure" else ClosedError):
+            rig.complete(tx, receipt=receipt)
+    assert backend.mapping_verified == (action == "success")
+
+
 @pytest.mark.parametrize("message", ("complete", "malformed"))
 def test_dispatch_completing_during_receive_cannot_bypass_response_deadline(message):
     rig = RunnerRig()
@@ -495,8 +555,14 @@ def test_stage_timing_hints_learn_successful_reads_and_keep_a_bounded_cache():
     assert hints[0] == (0.1, None)
     assert hints[1][0] == 0.1
     assert hints[1][1] == pytest.approx(0.0001)
-    for key in range(70):
+    for key in range(31):
         execute(key)
+    execute("repeat")  # Refresh both stages of the oldest entry.
+    execute(31)
+    execute(0)
+    assert hints[-1] == (0.1, None)
+    execute("repeat")
+    assert hints[-1][1] == pytest.approx(0.0001)
     assert len(rig.runner._stage_durations) == 64
 
 

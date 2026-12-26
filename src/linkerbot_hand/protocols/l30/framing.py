@@ -8,6 +8,7 @@ from linkerbot_transport import CANRouteKey
 from linkerbot_transport.canfd import CANFDMessage
 
 from ...api.errors import ProtocolError, ValidationError
+from .._native import fd
 
 DEFAULT_NODE_ID = 1
 DEFAULT_HOST_ID = 0
@@ -51,14 +52,7 @@ def build_can_id(
     _require_int_range(subcommand, "subcommand", 0, _SUBCOMMAND_MAX)
     _require_int_range(destination_id, "destination_id", 0, _NODE_ID_MAX)
     _require_int_range(source_id, "source_id", 0, _NODE_ID_MAX)
-    return (
-        (priority << 26)
-        | (access << 25)
-        | (parent << 21)
-        | (subcommand << 13)
-        | (destination_id << 8)
-        | (source_id << 3)
-    )
+    return fd.l30_id(priority, access, parent, subcommand, destination_id, source_id)
 
 
 def parse_can_id(arbitration_id: int) -> FrameId:
@@ -67,14 +61,7 @@ def parse_can_id(arbitration_id: int) -> FrameId:
     _require_int_range(arbitration_id, "arbitration_id", 0, 0x1FFFFFFF)
     if arbitration_id & _RESERVED_ID_MASK:
         raise ProtocolError("L30 arbitration ID reserved bits must be zero")
-    return FrameId(
-        priority=(arbitration_id >> 26) & _PRIORITY_MAX,
-        access=(arbitration_id >> 25) & ACCESS_WRITE,
-        parent=(arbitration_id >> 21) & _PARENT_MAX,
-        subcommand=(arbitration_id >> 13) & _SUBCOMMAND_MAX,
-        destination_id=(arbitration_id >> 8) & _NODE_ID_MAX,
-        source_id=(arbitration_id >> 3) & _NODE_ID_MAX,
-    )
+    return FrameId(*fd.l30_parse_id(arbitration_id))
 
 
 def response_route(
@@ -127,7 +114,7 @@ def build_request(
             destination_id=node_id,
             source_id=host_id,
         ),
-        data=bytes((len(payload), 0x00)) + payload,
+        data=fd.l30_request(payload, 0),
         dlc=dlc,
         is_extended_id=True,
     )

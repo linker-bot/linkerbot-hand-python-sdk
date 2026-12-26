@@ -38,7 +38,8 @@ class RecordingTransport(ScriptedClassicCANTransport):
         self.frames = []
 
     def send(self, message):
-        self.frames.append((time.monotonic(), bytes(message.data)))
+        # Measure wire intervals independently of the Windows system tick.
+        self.frames.append((time.perf_counter(), bytes(message.data)))
         return super().send(message)
 
 

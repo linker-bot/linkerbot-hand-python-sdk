@@ -16,6 +16,7 @@ from linkerbot_hand import (
     MeasuredSpeedSample,
     PollingPlan,
     TemperatureSample,
+    UnsupportedOperationError,
 )
 from tests.hand.api_v1.sample_contract import native_sample
 
@@ -57,14 +58,29 @@ def test_same_facade_calls_keep_joint_order_sample_types_and_command_handles(fac
         assert hand.get_angles(timeout=1).raw == before.raw
         force = hand.get_force(timeout=2)
         assert isinstance(force, ForceSample) and force.meta.sequence > 0
-        assert len(force.tactile) == 5
-        assert tuple(m.name for m in force.tactile) == (
+        assert len(force.fn.raw) == 5
+        assert native_sample(force.fn).sensor_names == (
             "thumb",
             "index",
             "middle",
             "ring",
             "pinky",
         )
+        if factory is l20_hand:
+            resultant = hand.get_normal_force_resultant(timeout=1)
+            assert resultant.raw == tuple(values[0] for values in force.fns.raw)
+            assert resultant.sensor_names == (
+                "thumb",
+                "index",
+                "middle",
+                "ring",
+                "pinky",
+            )
+            assert resultant.units == force.fns.units
+        else:
+            assert force.fns is None
+            with pytest.raises(UnsupportedOperationError):
+                hand.get_normal_force_resultant(timeout=1)
     assert slave.closed and not transport.get_health().connected
 
 

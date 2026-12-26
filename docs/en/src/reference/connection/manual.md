@@ -37,7 +37,7 @@ finally:
 
 ### CAN FD
 
-This example connects to a right O30 hand and also applies to O20 and L30.
+This example connects to a right O30 hand and also applies to L30.
 
 ```python
 from linkerbot_hand import HandDevice

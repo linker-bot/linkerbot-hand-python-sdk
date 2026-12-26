@@ -140,7 +140,7 @@ print(hand.get_temperatures(timeout=1.0).raw)
 
 ### 触觉点阵读取
 
-`get_force("fn")` 读取五个指尖的 12×6 触觉点阵。`fn` 表示法向触觉点阵；`force.tactile` 保留二维排列，`force.fn.raw` 保存同一批设备返回值。
+`get_force("fn")` 读取五个指尖的 12×6 触觉点阵。用 `force.fn.raw` 读取每指按行排列的点值，用 `hand.get_sensor_info()` 获取布局。
 
 `raw` 保存设备返回的触觉原始值。字段为 `None` 表示没有数据；`valid_values` 中的 `True` 表示对应数值有效，`False` 表示无效。
 
@@ -192,7 +192,7 @@ print(force.px.raw if force.px is not None else None)
 
 ### 默认触觉读取
 
-`get_force()` 默认读取法向触觉点阵 `fn` 和每根手指的法向汇总值 `fns`。不需要某项数据时，可在调用中将其关闭。
+`get_force()` 默认读取法向触觉点阵 `fn`，并尝试读取每根手指的法向汇总值 `fns`。如果固件不支持或未在时限内返回 `fns`，接口保留已取得的点阵，`force.fns` 为 `None`。显式调用 `get_force("fns")` 时，无法读取仍会报错。
 
 ```python
 # 读取指定触觉数据，不对点阵求和

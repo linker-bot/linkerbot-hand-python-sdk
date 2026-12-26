@@ -54,9 +54,36 @@ def _default_runtime_factory(
     protocol_backend: object | None,
     expected_fingerprint: Hashable | None = None,
     identity_context: str | None = None,
+    native_identity: object | None = None,
+    native_candidate: object | None = None,
+    native_node_id: int | None = None,
 ) -> DeviceRuntimeContract:
     """Import the concrete runtime only when the user explicitly opens."""
 
+    if (
+        clock is None
+        and (protocol_backend is None or native_identity is not None)
+        and (expected_fingerprint is None or native_identity is not None)
+    ):
+        runtime = _cpp_runtime_for(
+            transport,
+            capabilities,
+            config,
+            initial_snapshot,
+            initial_health,
+            native_identity=native_identity,
+            native_candidate=native_candidate,
+            node_id=native_node_id,
+        )
+        if runtime is not None:
+            return runtime
+
+    if native_node_id is not None and protocol_backend is None:
+        from ..protocols.registry import create_protocol_backend
+
+        protocol_backend = create_protocol_backend(
+            capabilities, l30_node_id=native_node_id
+        )
     try:
         module = import_module("linkerbot_hand.runtime.device_runtime")
         factory = cast("type[DeviceRuntime]", module.DeviceRuntime)
@@ -80,6 +107,22 @@ def _default_runtime_factory(
     )
 
 
+def _cpp_runtime_for(*args, **options):
+    # Applications with their own Transport can import without the built-in
+    # CAN writer. Its original constructor still diagnoses missing drivers.
+    try:
+        import_module("linkerbot_transport._native")
+        from ..runtime._cpp_runtime import try_cpp_runtime
+    except ModuleNotFoundError as error:
+        if error.name not in {
+            "linkerbot_transport.native",
+            "linkerbot_transport._native",
+        }:
+            raise
+        return None
+    return try_cpp_runtime(*args, **options)
+
+
 class _DeviceCore:
     """Private mechanics shared by the public, typed facade methods."""
 
@@ -97,7 +140,10 @@ class _DeviceCore:
     ) -> None:
         # Delayed to avoid the transitional capability package importing
         # ``api.enums`` while ``api`` itself is still being initialized.
-        from ..capabilities.registry import get_declared_capabilities
+        from ..capabilities.registry import (
+            get_declared_capabilities,
+            validate_modbus_matrix_size,
+        )
 
         if transport is None:
             raise ValidationError("transport must not be None")
@@ -114,13 +160,9 @@ class _DeviceCore:
             or self._config.modbus_matrix_size is not None
         ):
             raise ValidationError("Modbus configuration requires protocol='modbus_rtu'")
-        if (
-            capabilities.protocol is ProtocolKind.MODBUS_RTU
-            and capabilities.model in {"L6", "O6"}
-            and self._config.modbus_matrix_size is not None
-        ):
-            raise ValidationError(
-                f"{capabilities.model} Modbus does not support configuring matrix size"
+        if capabilities.protocol is ProtocolKind.MODBUS_RTU:
+            validate_modbus_matrix_size(
+                capabilities.model, self._config.modbus_matrix_size
             )
         if self._config.hop_transport is TransportKind.CAN:
             from linkerbot_transport.canfd import CANFDTransport
@@ -129,12 +171,9 @@ class _DeviceCore:
                 from ..discovery._minican import ClassicMiniCAN
 
                 self._transport = ClassicMiniCAN(transport)
-            if (
-                capabilities.model not in {"L6", "O6", "O30", "A30"}
-                or capabilities.protocol is not ProtocolKind.HOP
-            ):
+            if capabilities.protocol is not ProtocolKind.HOP:
                 raise ValidationError(
-                    "classic HOP CAN requires L6, O6, O30 or A30 with protocol='hop'"
+                    "classic HOP CAN requires a supported model with protocol='hop'"
                 )
             capabilities = get_declared_capabilities(
                 model, side=side, protocol=protocol, transport_kind=TransportKind.CAN
@@ -182,6 +221,17 @@ class _DeviceCore:
         factory = self._runtime_factory
         health = self._initial_health
         if self._auto_l30:
+            if self._clock is None:
+                runtime = _cpp_runtime_for(
+                    self._transport,
+                    capabilities,
+                    self._config,
+                    self._initial_snapshot,
+                    health,
+                    detect_l30=True,
+                )
+                if runtime is not None:
+                    return runtime
             from ..runtime._l30_probe import L30Probe
 
             self._probe = L30Probe(self._transport, self._config, self._clock)

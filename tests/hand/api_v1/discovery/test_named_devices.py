@@ -53,7 +53,7 @@ def _candidate(
             "o30_hop_endpoint" if model == "O30" else "test_endpoint",
             0x123,
             0x523,
-            model in {"O20", "L30"},
+            model == "L30",
             node_id=3 if model == "L30" else None,
         ),
         status=DiscoveryStatus.VERIFIED,
@@ -136,7 +136,6 @@ def test_mixed_hands_have_matching_candidate_and_device_keys_without_io(monkeypa
         ("O6", "o6l", "o6r"),
         ("L20Lite", "l20litel", "l20liter"),
         ("L20", "l20l", "l20r"),
-        ("O20", "o20l", "o20r"),
         ("L30", "l30l", "l30r"),
         ("O30", "o30l", "o30r"),
     ],
@@ -298,10 +297,6 @@ def test_real_discovery_of_all_models_builds_named_hands_without_more_traffic():
         L30DeviceScript,
         ScriptedL30Transport,
     )
-    from tests.hand.api_v1.runtime.o20_canfd_fake import (
-        O20DeviceScript,
-        ScriptedO20Transport,
-    )
     from tests.hand.api_v1.runtime.o30_canfd_fake import (
         O30DeviceScript,
         ScriptedO30Transport,
@@ -312,15 +307,13 @@ def test_real_discovery_of_all_models_builds_named_hands_without_more_traffic():
     factories = {}
     channels = []
     expected = {}
-    for model in ("L6", "O6", "L20Lite", "L20", "O20", "L30", "O30"):
+    for model in ("L6", "O6", "L20Lite", "L20", "L30", "O30"):
         for side in (HandSide.LEFT, HandSide.RIGHT):
             name = f"{model.lower()}{'l' if side is HandSide.LEFT else 'r'}"
             expected[name] = model
             channel = _candidate(model, side, f"can{len(channels)}").channel
             channels.append(channel)
-            if model == "O20":
-                factory = lambda side=side: ScriptedO20Transport(O20DeviceScript(side))
-            elif model == "L30":
+            if model == "L30":
                 factory = lambda side=side: ScriptedL30Transport(
                     L30DeviceScript(side_code=0 if side is HandSide.LEFT else 1)
                 )

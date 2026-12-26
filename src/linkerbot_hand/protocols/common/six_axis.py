@@ -19,9 +19,11 @@ from ..base import (
     ResponseProgress,
     SamplePayload,
 )
-from .classic_can import build_classic_message, decode_u8_vector
+from .classic_can import build_classic_message, decode_u8_vector, vector_request
 
 IdentityTransactionFactory = Callable[[DeviceCapabilities], ProtocolTransaction]
+ANGLE_TIMEOUT_S = 0.05
+ANGLE_GUARD_S = 0.005
 
 
 class ClassicSixAxisBackend:
@@ -134,14 +136,12 @@ class ClassicSixAxisBackend:
                 )
 
             response_consumer = consume
-            response_timeout_s = 0.05
-            late_response_guard_s = 0.005
+            response_timeout_s = ANGLE_TIMEOUT_S
+            late_response_guard_s = ANGLE_GUARD_S
         return ProtocolTransaction(
             key=("command", semantic),
             correlation_key=("opcode", self._route, opcode),
-            request_messages=(
-                build_classic_message(self._route, bytes((opcode, *raw))),
-            ),
+            request_messages=(vector_request(self._route, opcode, raw),),
             response_timeout_s=response_timeout_s,
             estimated_duration_s=0.001,
             response_consumer=response_consumer,
@@ -190,11 +190,11 @@ class ClassicSixAxisBackend:
         return ProtocolTransaction(
             key=("read", semantic),
             correlation_key=("opcode", self._route, opcode),
-            request_messages=(build_classic_message(self._route, bytes((opcode,))),),
-            response_timeout_s=0.05,
+            request_messages=(vector_request(self._route, opcode),),
+            response_timeout_s=ANGLE_TIMEOUT_S,
             estimated_duration_s=telemetry.estimated_transaction_s,
             response_consumer=consume,
-            late_response_guard_s=0.005,
+            late_response_guard_s=ANGLE_GUARD_S,
             firmware_optional=semantic in self._firmware_optional_reads,
         )
 

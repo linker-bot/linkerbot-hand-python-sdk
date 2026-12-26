@@ -43,6 +43,7 @@ class _GenerationState:
     device_info_sequence: int
     last_non_command_feedback_change: HandSnapshot
     force_builder: ForceSampleBuilder = field(default_factory=ForceSampleBuilder)
+    writable: bool = True
 
 
 class SnapshotStore:
@@ -122,6 +123,7 @@ class SnapshotStore:
             )
             invalid = snapshot_with_generation(initial, generation, captured_at)
             self._current = _generation_state(capabilities, invalid)
+            self._current.writable = False
             self._candidate = None
             self._changed.notify_all()
             self._changed_without_command_feedback.notify_all()
@@ -289,6 +291,7 @@ class SnapshotStore:
                 generation=generation,
                 captured_at=captured_at,
             )
+            self._current.writable = False
             self._current.collected_monotonic.clear()
             _record_visible_change(self._current, command_feedback=False)
             self._candidate = None
@@ -434,7 +437,7 @@ class SnapshotStore:
         candidate = self._candidate
         if candidate is not None and candidate.generation == generation:
             return candidate
-        if self._current.generation == generation:
+        if self._current.generation == generation and self._current.writable:
             return self._current
         raise ProtocolError("sample belongs to a stale connection generation")
 

@@ -11,6 +11,7 @@ from linkerbot_transport.canfd import CANFDMessage
 
 from ...api.enums import HandSide
 from ...api.errors import ProtocolError, ValidationError
+from .._native import fd
 
 # O30 defaults to a standard-frame CAN ID pair per side. The response
 # ID is the request ID with the top standard-frame bit (0x400) set.
@@ -73,6 +74,14 @@ def addressing_for_side(side: HandSide) -> HOPAddressing:
 
 
 @dataclass(frozen=True, slots=True)
+class _AssembledRange:
+    """One verified HOP range, which may exceed the size of a CAN FD frame."""
+
+    arbitration_id: int
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class HOPFrame:
     """One decoded HOP response with CAN FD padding removed."""
 
@@ -105,21 +114,8 @@ def build_read_message(
         raise ValidationError("brs must be bool")
     if not isinstance(rts, bool):
         raise ValidationError("rts must be bool")
-    control = main_index | (RTS_MASK if rts else 0)
-    if type(can_fd) is not bool or (not can_fd and brs):
-        raise ValidationError("classic HOP CAN requires can_fd=False and BRS off")
-    if not can_fd:
-        return can.Message(
-            arbitration_id=request_id,
-            data=bytes((control, sub_index, length)),
-            is_extended_id=False,
-            check=True,
-        )
-    return CANFDMessage(
-        arbitration_id=request_id,
-        data=bytes((control, sub_index, length)),
-        is_extended_id=False,
-        frame_type=FRAME_TYPE | (0x08 if brs else 0),
+    return _build_message(
+        main_index, sub_index, length, b"", request_id, rts, brs, can_fd
     )
 
 
@@ -146,21 +142,33 @@ def build_write_message(
     if not isinstance(rts, bool):
         raise ValidationError("rts must be bool")
     _validate_object_range(main_index, sub_index, len(payload))
-    control = main_index | (RTS_MASK if rts else 0)
+    return _build_message(
+        main_index, sub_index, len(payload), payload, request_id, rts, brs, can_fd
+    )
+
+
+def _build_message(
+    main_index: int,
+    sub_index: int,
+    length: int,
+    payload: bytes,
+    request_id: int,
+    rts: bool,
+    brs: bool,
+    can_fd: bool,
+) -> CANFDMessage | can.Message:
     if type(can_fd) is not bool or (not can_fd and brs):
         raise ValidationError("classic HOP CAN requires can_fd=False and BRS off")
+    if not can_fd and len(payload) > 5:
+        raise ValidationError("classic HOP CAN write payload cannot exceed 5 bytes")
+    data = fd.hop_request(main_index, sub_index, length, payload, rts)
     if not can_fd:
-        if len(payload) > 5:
-            raise ValidationError("classic HOP CAN write payload cannot exceed 5 bytes")
         return can.Message(
-            arbitration_id=request_id,
-            data=bytes((control, sub_index, len(payload))) + payload,
-            is_extended_id=False,
-            check=True,
+            arbitration_id=request_id, data=data, is_extended_id=False, check=True
         )
     return CANFDMessage(
         arbitration_id=request_id,
-        data=bytes((control, sub_index, len(payload))) + payload,
+        data=data,
         is_extended_id=False,
         frame_type=FRAME_TYPE | (0x08 if brs else 0),
     )
@@ -169,6 +177,14 @@ def build_write_message(
 def matching_response_frame(message: object, response_id: int) -> HOPFrame | None:
     """Decode one exact endpoint response or ignore unrelated CAN traffic."""
 
+    data = matching_response_data(message, response_id)
+    return decode_frame(data) if data is not None else None
+
+
+def matching_response_data(message: object, response_id: int) -> bytes | None:
+    """Filter endpoint and frame flags before passing bytes to the codec."""
+    if isinstance(message, _AssembledRange):
+        return message.data if message.arbitration_id == response_id else None
     if (
         not isinstance(message, (CANFDMessage, can.Message))
         or message.is_extended_id
@@ -180,7 +196,7 @@ def matching_response_frame(message: object, response_id: int) -> HOPFrame | Non
             return None
         if message.is_fd or message.bitrate_switch or len(message.data) > 8:
             return None
-    return decode_frame(bytes(message.data))
+    return bytes(message.data)
 
 
 def decode_frame(data: bytes) -> HOPFrame:
@@ -188,19 +204,10 @@ def decode_frame(data: bytes) -> HOPFrame:
 
     if not isinstance(data, bytes) or len(data) < 3:
         raise ProtocolError("HOP response is shorter than its header")
-    control, sub_index, effective_length = data[:3]
-    required = 3 + effective_length
-    if len(data) < required:
-        raise ProtocolError(
-            f"HOP response declares {effective_length} payload bytes but "
-            f"contains {max(0, len(data) - 3)}"
-        )
-    return HOPFrame(
-        main_index=control & MAIN_INDEX_MASK,
-        sub_index=sub_index,
-        payload=data[3:required],
-        rts=bool(control & RTS_MASK),
-    )
+    try:
+        return HOPFrame(*fd.hop_frame(data))
+    except ValueError as error:
+        raise ProtocolError(str(error)) from error
 
 
 def _validate_object_range(main_index: int, sub_index: int, length: int) -> None:

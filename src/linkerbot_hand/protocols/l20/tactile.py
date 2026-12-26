@@ -14,6 +14,7 @@ from ...api._readings import (
 )
 from ...api.errors import ProtocolError, UnsupportedOperationError
 from ...capabilities.types import DeviceCapabilities, TelemetrySemantic
+from .._native import classic, fd
 from ..base import (
     ProtocolTransaction,
     ResponseProgress,
@@ -21,18 +22,7 @@ from ..base import (
     SensorInfoResult,
 )
 from ..common.classic_can import build_classic_message, matching_data
-from ..common.tactile import TactileAssembler
-
-_SENSOR_TYPES = (
-    "NO_SENSOR",
-    "TS_GATHER",
-    "HWK",
-    "FL",
-    "TS",
-    "TSSP_JZG",
-    "TS_UART",
-    "TSSP_HWK",
-)
+from ..common.tactile import MATRIX_12X6_GUARD_S, MATRIX_12X6_TIMEOUT_S
 
 
 class L20TactileReader:
@@ -40,24 +30,28 @@ class L20TactileReader:
 
     def __init__(self, route: CANRouteKey) -> None:
         self._route = route
-        self._sensor_type: int | None = None
+        self._profile = None
         self._metadata: tuple[TactileSensorMetadata, ...] = ()
 
     def reset(self) -> None:
         """Re-discover the sensor after every identity/connection handshake."""
-        self._sensor_type = None
+        self._profile = None
         self._metadata = ()
 
-    def transaction(self, capabilities: DeviceCapabilities) -> ProtocolTransaction:
-        info = self.sensor_info_transaction(capabilities)
-        firmware = capabilities.identity.firmware
-        legacy = firmware is not None and tuple(map(int, firmware.split("."))) < (
-            1,
-            0,
-            10,
+    @property
+    def profile_known(self) -> bool:
+        return self._profile is not None
+
+    def transaction(
+        self, capabilities: DeviceCapabilities, *, replay_probe: bool = False
+    ) -> ProtocolTransaction:
+        info = (
+            self._probe(capabilities)
+            if replay_probe
+            else self.sensor_info_transaction(capabilities)
         )
         if isinstance(info, SensorInfoResult):
-            return self._matrix_transaction(capabilities, legacy=legacy)
+            return self._matrix_transaction(capabilities)
         return replace(
             info,
             next_transaction_factory=lambda: self._matrix_transaction(capabilities),
@@ -71,22 +65,25 @@ class L20TactileReader:
             raise UnsupportedOperationError(
                 "L20 profile does not support tactile queries"
             )
-        firmware = capabilities.identity.firmware
-        legacy = firmware is not None and tuple(map(int, firmware.split("."))) < (
-            1,
-            0,
-            10,
-        )
-        if legacy or self._sensor_type is not None:
+        if self._profile is not None:
             return self._sensor_info(capabilities)
+        firmware = capabilities.identity.firmware
+        version = None if firmware is None else tuple(map(int, firmware.split(".")))
+        if not classic.L20Tactile.needs_probe(version):
+            self._profile = classic.L20Tactile()
+            return self._sensor_info(capabilities)
+        return self._probe(capabilities)
 
+    def _probe(self, capabilities: DeviceCapabilities) -> ProtocolTransaction:
         def consume(message: object) -> ResponseProgress:
             data = matching_data(message, self._route)
-            if not data or data[0] != 0xB0:
+            try:
+                profile = classic.L20Tactile.decode(data or b"")
+            except ValueError as error:
+                raise ProtocolError(str(error)) from error
+            if profile is None:
                 return ResponseProgress(matched=False)
-            if len(data) != 2 or data[1] >= len(_SENSOR_TYPES):
-                raise ProtocolError("L20 B0 must return one defined sensor type byte")
-            self._sensor_type = data[1]
+            self._profile = profile
             return ResponseProgress(
                 matched=True, complete=True, result=self._sensor_info(capabilities)
             )
@@ -94,11 +91,11 @@ class L20TactileReader:
         return ProtocolTransaction(
             key=("read", TelemetrySemantic.FORCE),
             correlation_key=("l20_sensor_type", self._route),
-            request_messages=(build_classic_message(self._route, b"\xb0"),),
-            response_timeout_s=0.15,
+            request_messages=(build_classic_message(self._route, classic.l20_probe),),
+            response_timeout_s=MATRIX_12X6_TIMEOUT_S,
             estimated_duration_s=0.002,
             response_consumer=consume,
-            late_response_guard_s=0.1,
+            late_response_guard_s=MATRIX_12X6_GUARD_S,
             firmware_optional=True,
         )
 
@@ -106,15 +103,14 @@ class L20TactileReader:
         if not self._metadata:
             telemetry = capabilities.telemetry_channel(TelemetrySemantic.FORCE)
             assert telemetry is not None
-            sensor_type = self._sensor_type
-            type_name = "UNKNOWN" if sensor_type is None else _SENSOR_TYPES[sensor_type]
+            profile = self._profile
             self._metadata = tuple(
-                _metadata(index, name, type_name, sensor_type == 2)
-                if sensor_type not in (0, 5, 7)
+                _metadata(index, name, profile.name, profile.resultant)
+                if profile.available
                 else TactileSensorMetadata(
                     index,
                     name,
-                    type_name,
+                    profile.name,
                     None,
                     0,
                     0,
@@ -132,105 +128,83 @@ class L20TactileReader:
         return SensorInfoResult(self._metadata)
 
     def _matrix_transaction(
-        self, capabilities: DeviceCapabilities, *, legacy: bool = False
+        self, capabilities: DeviceCapabilities
     ) -> ProtocolTransaction:
-        sensor_type = self._sensor_type
-        if sensor_type == 0:
-            raise UnsupportedOperationError("L20 reports NO_SENSOR")
-        if sensor_type in (5, 7):
-            raise UnsupportedOperationError(
-                f"L20 {_SENSOR_TYPES[sensor_type]} response framing is not yet "
-                "verified; a legacy matrix layout must not be substituted"
-            )
-        assert sensor_type is not None or legacy
+        profile = self._profile
+        try:
+            requests = profile.requests()
+        except RuntimeError as error:
+            raise UnsupportedOperationError(str(error)) from error
         telemetry = capabilities.telemetry_channel(TelemetrySemantic.FORCE)
         assert telemetry is not None
-        with_resultant = not legacy and sensor_type == 2
-        self._sensor_info(capabilities)
         metadata = self._metadata
-        assembler = TactileAssembler(
-            route=self._route, finger_names=telemetry.channels, rows=12, columns=6
+        with_resultant = profile.resultant
+        # Share the native Matrix parser with periodic CAN cycles. Only turn
+        # complete payloads into Python samples after the final finger.
+        fingers = tuple(
+            classic.Matrix(
+                data[0], item.requested_rows, item.requested_columns, with_resultant
+            )
+            for data, item in zip(requests, metadata, strict=True)
         )
-        trailers: dict[int, bytes] = {}
-        completed_rows: set[int] = set()
-        matrices = ()
         next_transaction = None
-        for opcode in reversed(range(0xB1, 0xB6)):
+        for payload, finger in reversed(tuple(zip(requests, fingers, strict=True))):
             final = next_transaction is None
 
             def consume(
-                message: object, *, expected: int = opcode, publish: bool = final
+                message: object, *, matrix=finger, publish: bool = final
             ) -> ResponseProgress:
-                nonlocal matrices
                 data = matching_data(message, self._route)
-                if not data or data[0] != expected:
+                if not data:
                     return ResponseProgress(matched=False)
-                if len(data) >= 2 and data[1] == 0xFF:
-                    if not with_resultant:
+                try:
+                    complete = matrix.offer(data)
+                    if complete is None:
                         return ResponseProgress(matched=False)
-                    if len(data) != 4:
-                        raise ProtocolError(
-                            "L20 resultant trailer must contain 4 bytes"
-                        )
-                    previous = trailers.get(expected)
-                    if previous is not None and previous != data[2:]:
-                        raise ProtocolError("L20 resultant conflicts with a duplicate")
-                    trailers[expected] = data[2:]
-                else:
-                    progress = assembler.offer(message, expected_opcode=expected)
-                    if progress.finger_complete:
-                        completed_rows.add(expected)
-                    if progress.matrices is not None:
-                        matrices = progress.matrices
-                complete = expected in completed_rows and (
-                    not with_resultant or expected in trailers
-                )
-                if not complete or not publish:
-                    return ResponseProgress(matched=True, complete=complete)
-                sensors = []
-                for code, matrix, sensor_metadata in zip(
-                    range(0xB1, 0xB6), matrices, metadata, strict=True
-                ):
-                    values = tuple(value for row in matrix.raw for value in row)
-                    fields = [
-                        TactileFieldSample(sensor_metadata.field_descriptors[0], values)
-                    ]
-                    raw_data = bytes(int(value) for value in values)
-                    if with_resultant:
-                        raw_data += trailers[code]
-                        fields.append(
-                            TactileFieldSample(
-                                sensor_metadata.field_descriptors[1],
-                                (int.from_bytes(trailers[code], "little"),),
-                            )
-                        )
-                    sensors.append(
-                        TactileSensorSample(sensor_metadata, raw_data, tuple(fields))
+                    if not complete or not publish:
+                        return ResponseProgress(matched=True, complete=complete)
+                    sensors = tuple(
+                        _sample(sensor, reader.raw())
+                        for sensor, reader in zip(metadata, fingers, strict=True)
                     )
+                except ValueError as error:
+                    raise ProtocolError(str(error)) from error
                 return ResponseProgress(
                     matched=True,
                     complete=True,
                     result=SamplePayload(
-                        semantic=TelemetrySemantic.FORCE, sensors=tuple(sensors)
+                        semantic=TelemetrySemantic.FORCE, sensors=sensors
                     ),
                 )
 
             next_transaction = ProtocolTransaction(
                 key=("read", TelemetrySemantic.FORCE),
-                correlation_key=("l20_tactile", self._route, opcode),
-                request_messages=(
-                    build_classic_message(self._route, bytes((opcode, 0xC6))),
+                correlation_key=(
+                    "l20_tactile",
+                    self._route,
+                    payload[0],
+                    with_resultant,
                 ),
-                response_timeout_s=0.15,
-                estimated_duration_s=telemetry.estimated_transaction_s / 5,
+                request_messages=(build_classic_message(self._route, payload),),
+                response_timeout_s=MATRIX_12X6_TIMEOUT_S,
+                estimated_duration_s=telemetry.estimated_transaction_s / len(requests),
                 response_consumer=consume,
                 next_transaction=next_transaction,
                 yield_after_response=not final,
-                late_response_guard_s=0.1,
+                late_response_guard_s=MATRIX_12X6_GUARD_S,
                 firmware_optional=True,
             )
         assert next_transaction is not None
         return next_transaction
+
+
+def _sample(metadata: TactileSensorMetadata, data: bytes) -> TactileSensorSample:
+    fields = metadata.field_descriptors
+    cells = metadata.requested_rows * metadata.requested_columns
+    values = (TactileFieldSample(fields[0], tuple(data[:cells])),)
+    if len(fields) > 1:
+        values += (TactileFieldSample(fields[1], (fd.hop_u16(data[cells:]),)),)
+    return TactileSensorSample(metadata, values)
 
 
 def _metadata(

@@ -5,28 +5,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ...api._readings import RawNumber
-from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError
 from ...capabilities.types import (
     CommandSemantic,
     DeviceCapabilities,
-    TelemetrySemantic,
 )
-from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
+from ..base import ProtocolTransaction
+from ..hop.response import byte_vector
 from .codec import (
-    MI_CURRENT,
+    COMMANDS,
     MI_FAULT,
-    MI_POSITION,
-    MI_SPEED,
-    MI_STALL_HOLD_CURRENT,
-    MI_STALL_TIME,
     PUBLIC_JOINT_COUNT,
     WIRE_SLOT_COUNT,
     decode_v25,
     encode_v25,
 )
-from .framing import HOPAddressing, build_write_message
-from .response import HOPRangeAssembler
+from .framing import HOPAddressing
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,11 +35,7 @@ class _CommandObject:
 
 
 _COMMAND_OBJECTS = {
-    CommandSemantic.ANGLES: _CommandObject(MI_POSITION),
-    CommandSemantic.SPEEDS: _CommandObject(MI_SPEED),
-    CommandSemantic.CURRENT_LIMITS: _CommandObject(MI_CURRENT, rts=True),
-    CommandSemantic.STALL_DETECTION_TIMES: _CommandObject(MI_STALL_TIME),
-    CommandSemantic.STALL_HOLD_CURRENTS: _CommandObject(MI_STALL_HOLD_CURRENT),
+    CommandSemantic(name): _CommandObject(*fields) for name, fields in COMMANDS.items()
 }
 
 
@@ -113,64 +103,17 @@ def _write_v25(
     *,
     following: ProtocolTransaction | None = None,
 ) -> ProtocolTransaction:
-    main_index = command.main_index
-    fragment_size = WIRE_SLOT_COUNT if addressing.can_fd else 5
-    feedback_bytes = bytearray(WIRE_SLOT_COUNT)
-
-    def stage(start: int) -> ProtocolTransaction:
-        end = min(start + fragment_size, WIRE_SLOT_COUNT)
-        final = end == WIRE_SLOT_COUNT
-        assembler = HOPRangeAssembler(
-            main_index,
-            sub_index=start,
-            length=end - start,
-            rts=command.rts,
-            response_id=addressing.response_id,
-        )
-
-        def consume(message: object) -> ResponseProgress:
-            matched, complete = assembler.consume(message)
-            if complete is None:
-                return ResponseProgress(matched=matched)
-            feedback_bytes[start:end] = complete
-            feedback = None
-            if final and main_index == MI_POSITION:
-                # Publish a complete vector only after all ranges acknowledge.
-                # Segmented writes and the returned states are not simultaneous.
-                returned = decode_v25(bytes(feedback_bytes))
-                feedback = SamplePayload(
-                    semantic=TelemetrySemantic.ANGLES,
-                    raw=returned,
-                    origin=DataOrigin.DEVICE_COMMAND_FEEDBACK,
-                )._with_checked_range(capabilities)
-            return ResponseProgress(
-                matched=True, complete=True, acknowledged=True, result=feedback
-            )
-
-        return ProtocolTransaction(
-            key=key,
-            correlation_key=("hop", addressing.response_id),
-            request_messages=(
-                build_write_message(
-                    main_index,
-                    sub_index=start,
-                    payload=payload[start:end],
-                    rts=command.rts,
-                    request_id=addressing.request_id,
-                    brs=addressing.brs,
-                    can_fd=addressing.can_fd,
-                ),
-            ),
-            response_timeout_s=0.1,
-            estimated_duration_s=0.003,
-            response_consumer=consume,
-            response_acknowledges_command=True,
-            late_response_guard_s=0.01,
-            next_transaction=following if final else None,
-            next_transaction_factory=None if final else lambda: stage(end),
-        )
-
-    return stage(0)
+    return byte_vector(
+        key,
+        addressing,
+        capabilities,
+        command.main_index,
+        command.rts,
+        WIRE_SLOT_COUNT,
+        decode_v25,
+        payload=payload,
+        following=following,
+    )
 
 
 def _validated_values(

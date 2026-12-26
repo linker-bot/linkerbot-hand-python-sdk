@@ -274,7 +274,9 @@ def test_recovery_drops_a_target_queued_behind_another_endpoint() -> None:
 
 
 def test_recovery_never_replaces_an_arbiter_whose_claimed_send_did_not_drain() -> None:
-    hand, _state, transport = make_hand(config=DeviceConfig(shutdown_timeout_s=0.02))
+    # Opening uses the same budget as draining. The gate below, not a 20 ms
+    # thread startup race, must cause the two recovery attempts to fail.
+    hand, _state, transport = make_hand(config=DeviceConfig(shutdown_timeout_s=0.1))
     hand.open()
     transport.command_send_started.clear()
     transport.command_gate.clear()

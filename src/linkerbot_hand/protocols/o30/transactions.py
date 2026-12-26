@@ -3,7 +3,7 @@
 from ...api._readings import RawNumber
 from ...api.enums import HandSide
 from ...capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
-from ..base import ProtocolTransaction
+from ..base import ProtocolTransaction, SamplePayload
 from ..hop.backend import HOPBackend
 from ..hop.management import (
     configuration_transaction,
@@ -46,11 +46,15 @@ class O30ProtocolBackend(HOPBackend):
         return command_transaction(semantic, values, capabilities, self._addressing)
 
     def read_transaction(
-        self, semantic: TelemetrySemantic, capabilities: DeviceCapabilities
-    ) -> ProtocolTransaction:
+        self,
+        semantic: TelemetrySemantic,
+        capabilities: DeviceCapabilities,
+        *,
+        ranges: list[bytes] | None = None,
+    ) -> ProtocolTransaction | SamplePayload:
         if semantic is TelemetrySemantic.FORCE:
             return self.sensor_transaction(capabilities)
-        return read_transaction(semantic, capabilities, self._addressing)
+        return read_transaction(semantic, capabilities, self._addressing, ranges=ranges)
 
     def operation_transaction(
         self,

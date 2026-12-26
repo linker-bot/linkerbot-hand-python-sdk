@@ -27,6 +27,7 @@ from ..capabilities.types import (
     DeviceCapabilities,
     TelemetrySemantic,
 )
+from ..protocols._native import schedule
 from ._clock import RuntimeClock
 
 _DEADLINE_EPSILON_S = 1e-12
@@ -34,19 +35,7 @@ _CHANNEL_ORDER = {semantic: index for index, semantic in enumerate(TelemetrySema
 _LOGGER = logging.getLogger(__name__)
 
 
-@dataclass(slots=True)
-class _PollState:
-    requested_hz: float
-    period_s: float
-    next_deadline_s: float
-    started_at_s: float
-    completed_reads: int = 0
-    command_feedback_samples: int = 0
-    feedback_samples: int = 0
-    missed_deadlines: int = 0
-    timeouts: int = 0
-    consecutive_failures: int = 0
-    paused: bool = False
+_PollState = schedule.PollState
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +57,7 @@ class PollScheduler:
         self._force_metrics_intent: _ForceMetricsIntent | None = None
         self._states: dict[TelemetrySemantic, _PollState] = {}
         self._disabled_states: dict[TelemetrySemantic, _PollState] = {}
+        self._periods = None
         self._in_flight = 0
         self._idle = threading.Event()
         self._idle.set()
@@ -95,24 +85,18 @@ class PollScheduler:
                 changed = False
                 for state in self._states.values():
                     if state.paused:
-                        state.paused = False
-                        state.consecutive_failures = 0
-                        state.next_deadline_s = now + state.period_s
+                        state.rearm(now)
+                        self._periods = None
                         changed = True
                 return changed
             self._plan = plan
             states: dict[TelemetrySemantic, _PollState] = {}
             for semantic, rate in resolve_poll_rates(plan, self._capabilities).items():
-                period_s = 1.0 / rate
                 waits_for_first_period = semantic is TelemetrySemantic.ANGLES and (
                     plan.angle_feedback is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY
                 )
-                states[semantic] = _PollState(
-                    requested_hz=rate,
-                    period_s=period_s,
-                    next_deadline_s=now + period_s if waits_for_first_period else now,
-                    started_at_s=now,
-                )
+                states[semantic] = _PollState(rate, now, waits_for_first_period)
+            self._periods = None
             self._states = states
             self._disabled_states.clear()
             return True
@@ -123,6 +107,7 @@ class PollScheduler:
         with self._lock:
             changed = self._plan is not None
             self._plan = None
+            self._periods = None
             self._states.clear()
             self._disabled_states.clear()
             return changed
@@ -144,6 +129,7 @@ class PollScheduler:
                         "sensor descriptor does not expose %s; disabling its requested polling",
                         field.name,
                     )
+            self._periods = None
             rates = resolve_poll_rates(self._plan, capabilities, strict=False)
             for semantic in tuple(self._states):
                 if semantic not in FORCE_QUERIES:
@@ -153,8 +139,7 @@ class PollScheduler:
                 if rate == 0:
                     self._disabled_states[semantic] = self._states.pop(semantic)
                 elif rate != state.requested_hz:
-                    state.requested_hz = rate
-                    state.period_s = 1 / rate
+                    state.set_rate(rate)
 
     def force_metrics(self, *, now: float) -> tuple[ForceFieldMetrics, ...]:
         """Expose field intent without counting a shared query twice."""
@@ -212,25 +197,52 @@ class PollScheduler:
             )
         return tuple(result)
 
+    def cycle_periods(
+        self,
+    ) -> tuple[dict[TelemetrySemantic, tuple[float, float]], AngleFeedbackPolicy]:
+        """Export installed periods without claiming a deadline from Python."""
+        with self._lock:
+            policy = self._angle_feedback_policy_locked()
+            if self._periods is None:
+                # Passive angles have no wire work. Account for elapsed periods
+                # at feedback and inspection time instead of emitting empty ticks.
+                self._periods = {
+                    key: (state.period_s, state.installed_at_s)
+                    for key, state in self._states.items()
+                    if not state.paused
+                    and not (
+                        key is TelemetrySemantic.ANGLES
+                        and policy is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY
+                    )
+                }
+            return self._periods, policy
+
+    def record_cycle_tick(self, semantic: TelemetrySemantic, *, now: float) -> bool:
+        """Account for a native tick, rejecting events from a superseded plan.
+
+        The deadline here only tracks missed samples. A timestamp slightly
+        earlier than projected must never suppress an actual native tick.
+        """
+        with self._lock:
+            state = self._states.get(semantic)
+            if state is None or state.paused or now < state.installed_at_s:
+                return False
+            if state.next_deadline_s <= now + _DEADLINE_EPSILON_S:
+                self._advance_due_locked(semantic, state, now)
+            return not (
+                semantic is TelemetrySemantic.ANGLES
+                and self._angle_feedback_policy_locked()
+                is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY
+            )
+
     def take_due(self, *, now: float) -> TelemetrySemantic | None:
         """Take one most-overdue channel and advance directly into the future."""
 
         _validate_time(now)
         with self._lock:
-            selected = None
-            deadline = math.inf
-            for semantic, state in self._states.items():
-                if state.paused:
-                    continue
-                candidate = state.next_deadline_s
-                if candidate > now + _DEADLINE_EPSILON_S:
-                    continue
-                if candidate < deadline or (
-                    candidate == deadline
-                    and selected is not None
-                    and _CHANNEL_ORDER[semantic] < _CHANNEL_ORDER[selected]
-                ):
-                    selected, deadline = semantic, candidate
+            selected = schedule.select(
+                self._states, _CHANNEL_ORDER, now + _DEADLINE_EPSILON_S
+            )
             if selected is None:
                 return None
             return self._advance_due_locked(selected, self._states[selected], now)
@@ -269,17 +281,7 @@ class PollScheduler:
     ) -> TelemetrySemantic | None:
         """Advance one due state while ``_lock`` is held."""
 
-        periods = math.floor(max(0.0, now - state.next_deadline_s) / state.period_s) + 1
-        state.next_deadline_s += periods * state.period_s
-        if (
-            semantic is TelemetrySemantic.ANGLES
-            and self._angle_feedback_policy_locked()
-            is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY
-        ):
-            state.missed_deadlines += periods
-            return None
-        state.missed_deadlines += max(0, periods - 1)
-        return semantic
+        return semantic if state.advance(now) else None
 
     def mark_completed(
         self,
@@ -297,23 +299,9 @@ class PollScheduler:
             state = self._states.get(semantic) or self._disabled_states.get(semantic)
             if state is None:
                 return
-            state.completed_reads += 1
             if state.paused:
-                state.next_deadline_s = now + state.period_s
-            state.paused = False
-            state.consecutive_failures = 0
-            fulfills_feedback = not (
-                semantic is TelemetrySemantic.ANGLES
-                and self._angle_feedback_policy_locked()
-                is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY
-            )
-            if fulfills_feedback:
-                state.feedback_samples += 1
-            if fulfills_feedback and not requested_by_poll:
-                state.next_deadline_s = max(
-                    state.next_deadline_s,
-                    now + state.period_s,
-                )
+                self._periods = None
+            state.complete(now, requested_by_poll)
 
     def mark_angle_command_feedback(self, *, now: float) -> bool:
         """Record verified current-state feedback from an angle command.
@@ -332,18 +320,12 @@ class PollScheduler:
                     "angle command feedback was recorded for a capability "
                     "without verified current-state responses"
                 )
-            state.command_feedback_samples += 1
-            state.paused = False
-            state.consecutive_failures = 0
-            policy = self._angle_feedback_policy_locked()
-            if policy is AngleFeedbackPolicy.QUERY_ONLY:
-                return False
-            state.feedback_samples += 1
-            state.next_deadline_s = max(
-                state.next_deadline_s,
-                now + state.period_s,
+            if state.paused:
+                self._periods = None
+            return state.command(
+                now,
+                self._angle_feedback_policy_locked() is AngleFeedbackPolicy.QUERY_ONLY,
             )
-            return True
 
     def mark_command_feedback_timeout(self) -> None:
         """Count one missing response from a verified angle command."""
@@ -351,7 +333,7 @@ class PollScheduler:
         with self._lock:
             state = self._states.get(TelemetrySemantic.ANGLES)
             if state is not None and self._angle_commands_return_current_state_locked():
-                state.timeouts += 1
+                state.timeout(False)
 
     def mark_timeout(
         self, semantic: TelemetrySemantic, *, pause_after_failures: bool = False
@@ -360,13 +342,11 @@ class PollScheduler:
 
         with self._lock:
             state = self._states.get(semantic) or self._disabled_states.get(semantic)
-            if state is not None:
-                state.timeouts += 1
-                if pause_after_failures and semantic in self._states:
-                    state.consecutive_failures += 1
-                    if state.consecutive_failures >= 3 and not state.paused:
-                        state.paused = True
-                        return True
+            if state is not None and state.timeout(
+                pause_after_failures and semantic in self._states
+            ):
+                self._periods = None
+                return True
             return False
 
     def disable_firmware_unsupported(
@@ -383,9 +363,10 @@ class PollScheduler:
         if semantic not in capabilities.firmware_unsupported_telemetry:
             raise ValidationError("capabilities do not mark semantic unsupported")
         with self._lock:
+            self._periods = None
             state = self._states.pop(semantic, None)
             if state is not None:
-                state.paused = False
+                state.reset()
                 self._disabled_states[semantic] = state
             self._capabilities = capabilities
 
@@ -471,10 +452,9 @@ class PollScheduler:
                 is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY
             ):
                 return None
-            delay = state.next_deadline_s - now
-            if delay > 0 and duration_s >= delay + state.period_s:
-                return delay
-            return None
+            return schedule.angle_poll_delay(
+                state.next_deadline_s, state.period_s, now, duration_s
+            )
 
     @property
     def active(self) -> bool:
@@ -525,6 +505,20 @@ class PollScheduler:
     ) -> ChannelMetrics:
         active_state = self._states.get(semantic)
         state = active_state or self._disabled_states.get(semantic)
+        policy = (
+            self._angle_feedback_policy_locked()
+            if state is not None and semantic is TelemetrySemantic.ANGLES
+            else None
+        )
+        missed = 0 if state is None else state.missed_deadlines
+        if (
+            active_state is not None
+            and not active_state.paused
+            and policy is AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY
+        ):
+            # A pending feedback event can have an earlier timestamp. Project
+            # misses without committing them or moving the feedback deadline.
+            missed += active_state.missed_before(now)
         elapsed = 0.0 if state is None else max(0.0, now - state.started_at_s)
         achieved = (
             0.0
@@ -535,18 +529,14 @@ class PollScheduler:
             channel=semantic.value,
             requested_hz=0.0 if active_state is None else active_state.requested_hz,
             achieved_hz=achieved,
-            missed_deadlines=0 if state is None else state.missed_deadlines,
+            missed_deadlines=missed,
             timeouts=0 if state is None else state.timeouts,
             completed_reads=0 if state is None else state.completed_reads,
             command_feedback_samples=(
                 0 if state is None else state.command_feedback_samples
             ),
             feedback_samples=0 if state is None else state.feedback_samples,
-            feedback_policy=(
-                self._angle_feedback_policy_locked()
-                if state is not None and semantic is TelemetrySemantic.ANGLES
-                else None
-            ),
+            feedback_policy=policy,
             data_age=data_ages[semantic],
             paused=False if state is None else state.paused,
         )

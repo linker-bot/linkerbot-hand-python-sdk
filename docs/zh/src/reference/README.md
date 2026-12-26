@@ -1,6 +1,6 @@
 # linkerbot-hand 使用手册
 
-`linkerbot-hand` 是用于连接和控制 LinkerHand 系列灵巧手的 Python SDK。支持型号有：L6、O6、L20Lite、L20、O20、L30 和 O30；另提供 A30 协议预览支持，尚未经过实机验证。
+`linkerbot-hand` 是用于连接和控制 LinkerHand 系列灵巧手的 Python SDK。支持型号有：L6、O6、L20Lite、L20、L30 和 O30；另提供 A30 协议预览支持，尚未经过实机验证。
 
 > [!TIP]
 > 首次使用时，请完整阅读使用手册
@@ -28,7 +28,6 @@ A30 协议预览和 RS485 自 1.0.1 起支持。需要开发 SDK 时，参阅独
 | [O6](./tutorials/o6.md) | 身份识别、角度控制、速度控制、加速度设置、传感器数据读取 |
 | [L20Lite](./tutorials/l20lite.md) | 身份识别、角度控制、速度控制、加速度设置、传感器数据读取 |
 | [L20](./tutorials/l20.md) | 身份识别、角度控制、速度控制、传感器数据读取 |
-| [O20](./tutorials/o20.md) | 身份识别、角度控制、速度控制、传感器数据读取 |
 | [L30](./tutorials/l30.md) | 身份识别、角度控制、速度控制、传感器数据读取、使能与失能、设备标定 |
 | [O30](./tutorials/o30.md) | 身份识别、角度控制、速度控制、电流限制、传感器数据读取 |
 | [A30（协议预览）](./tutorials/a30.md) | HOP 经典 CAN / CAN FD、21 关节原始读写、限制值与描述符触觉；显式请求 ID，实机未验证 |
@@ -59,9 +58,11 @@ force = hand.get_force(timeout=1.0)  # 沿用原来的调用与原始数值，�
 
 字典键是传感器槽位名称，值 `SensorInfo` 包含 `sensor_type`、`layout`、`fields`、`units`，其中 `units` 与 `fields` 一一对应。未知型号或布局是 `None`；`NO_SENSOR` 表示设备明确报告无传感器。布局是静态 0/1 矩阵，1 表示存在触点，不表示当前有力、在线或有效。规则点阵全为 1，元触 TSSP_YC 已验证的 19 点按行扫描 1 的顺序对应 packed 数值；get_force 不补零、不改序。无法确认几何时 layout=None，不按触点数猜形状。
 
+所有型号的 `fns` 都来自设备回传，SDK 不会从 `fn` 点阵计算。设备不提供 `fns` 时不暴露该字段；`get_normal_force_resultant()` 要求设备回传每个指尖的一个 `fns` 值。
+
 HOP 使用 0x31 读取描述符并缓存；经典 L20V10 使用 B0，其他经典型号沿用协议固定布局，无法查询的型号名保持未知。get_sensor_info 不获取触觉数值。先读信息或先 get_force 都复用同一份连接内缓存；重连后重新识别，信息读取失败可重试。L20 未明确的大尺寸触觉分片仍不支持：能读到传感器类型，不冒充已支持其数据或布局。
 
-所有型号（包括 O20）的触觉样本均不输出传感器 `online` 或新增 `valid` 标志；`TactileMatrix` 只含名称、行列和原始数值。零值正常保留，缺失字段和协议明确的无效触点沿用已有表示。O20 不再根据触觉报文的首字节生成整指无效掩码；首字节仍不计入触点数值。
+所有型号的触觉样本均不输出传感器 `online` 或新增 `valid` 标志；`TactileMatrix` 只含名称、行列和原始数值。零值正常保留，缺失字段和协议明确的无效触点沿用已有表示。
 
 ## 温度单位与可选格式
 
@@ -76,7 +77,7 @@ print(sample.raw, sample.unit)  # 原始值及单位保持不变
 print(sample.fahrenheit)  # 同一次设备回复换算的华氏温度
 ```
 
-`formats` 可包含 `raw`、`fahrenheit`；不请求时不换算，也不把换算值写入内部缓存或后续快照。O20、O30 及 HOP L6/O6 当前的关节温度物理单位尚未确认，仍保留原来的 `count` 或未知单位；请求华氏度会在发送报文前抛出 `UnsupportedOperationError`，不会猜测单位。本节针对关节温度，触觉传感器的 `get_force("t")` 行为不变。
+`formats` 可包含 `raw`、`fahrenheit`；不请求时不换算，也不把换算值写入内部缓存或后续快照。O30 及 HOP L6/O6 当前的关节温度物理单位尚未确认，仍保留原来的 `count` 或未知单位；请求华氏度会在发送报文前抛出 `UnsupportedOperationError`，不会猜测单位。本节针对关节温度，触觉传感器的 `get_force("t")` 行为不变。
 
 ## 单位字段
 

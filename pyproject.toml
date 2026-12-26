@@ -1,6 +1,6 @@
 [project]
 name = "linkerbot-hand"
-version = "1.2.0"
+version = "2.0.0"
 description = "Lifecycle-safe, transport-neutral Linkerbot hand SDK"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -8,7 +8,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Linkerbot" }]
 dependencies = [
-  "linkerbot-transport[all]>=1.0.1,<2.0.0",
+  "linkerbot-transport[all]>=2.0.0,<3",
 ]
 classifiers = [
   "Intended Audience :: Developers",
@@ -22,7 +22,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-rs485 = ["linkerbot-transport[rs485]>=1.0.1,<2.0.0"]
+rs485 = ["linkerbot-transport[rs485]>=2.0.0,<3"]
 
 [project.urls]
 Documentation = "https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/zh/src/reference/README.md"
@@ -67,7 +67,6 @@ markers = [
   "l20lite: L20Lite hand tests",
   "l20: L20 hand tests",
   "l30: L30 hand tests",
-  "o20: O20 hand tests",
   "o30: O30 hand tests",
   "canfd: CAN FD communication tests",
   "lifecycle: connection and lifecycle tests",

@@ -12,7 +12,10 @@ from linkerbot_hand import (
     UnsupportedOperationError,
 )
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
-from tests.hand.api_v1.sample_contract import native_sample
+from tests.hand.api_v1.sample_contract import (
+    assert_force_matches_payloads,
+    native_sample,
+)
 
 from .o30_canfd_fake import O30DeviceScript
 from .test_o30_yuanchu_force import YuanChuScript, make_hand
@@ -43,8 +46,8 @@ def test_default_read_discovers_all_fields_on_first_and_cached_queries(
             assert sample.meta.sequence == sequence
             assert sample.requested_fields == expected
             assert tuple(f.name for f in sample.fields) == expected
-            assert tuple(s.raw_data for s in sample.sensors) == tuple(
-                script._sensor_finger(i).data for i in range(1, 6)
+            assert_force_matches_payloads(
+                sample, (script._sensor_finger(i).data for i in range(1, 6))
             )
 
 

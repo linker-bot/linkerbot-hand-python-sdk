@@ -12,6 +12,8 @@ python -m pip show linkerbot-hand linkerbot-transport
 
 此命令更新到与当前 Python 环境兼容的最新已发布版 SDK，按需更新 Transport，不会获取仅存在于 Git 中的改动。更新后重启使用 SDK 的程序。
 
+2.x 需要配套的 Transport 2.x，不能沿用 1.x 的固定依赖。同一环境如还安装了 `linkerbot-arm`，请一起更新到兼容的版本，或使用独立环境。也可按[本地 wheel 安装说明](./quick-start.md#local-wheels)操作。
+
 ## 更新源码安装
 
 可编辑安装请按[源码安装教程](./source-install.md#3-更新已有源码安装)更新，其中说明如何更新 SDK、按需更新 Transport 以及切回 PyPI。通过包索引升级不会更新源码仓库。
@@ -32,7 +34,7 @@ print(sample.to_dict())  # 不序列化未请求的表示
 
 `formats` 支持 `raw`、`percent`、`rad`，默认 `("raw",)`；空元组也只返回 raw。raw 始终保留；未请求的 `percent/rad` 属性为 `None`。原 `physical_rad` 改名为 `rad`。请求的表示只要有一个关节缺少标定，整次调用就会在设备查询前抛出 `UnsupportedOperationError`，不返回逐关节有效位或占位零值。当前各默认型号配置均未提供物理弧度标定，显式请求 `rad` 会报不支持；URDF 显示插值不是物理标定。
 
-百分比转换覆盖 L6（6 关节）、O6（6）、L20Lite（10）、L20（16）、O20（16）、L30（17）、O30（20），包括 L6/O6 的 legacy 与 HOP 配置。所有手型共用 `raw_angles_to_percent()` / `percent_to_raw_angles()`，按各型号的逐关节 `percent_mapping` 换算；不同关节的范围、方向及 0%/100% 含义由该映射确定。HOP L6/O6 的映射当前标记为近似值（`APPROXIMATE`）。
+百分比转换覆盖 L6（6 关节）、O6（6）、L20Lite（10）、L20（16）、L30（17）、O30（20），包括 L6/O6 的 legacy 与 HOP 配置。所有手型共用 `raw_angles_to_percent()` / `percent_to_raw_angles()`，按各型号的逐关节 `percent_mapping` 换算；不同关节的范围、方向及 0%/100% 含义由该映射确定。HOP L6/O6 的映射当前标记为近似值（`APPROXIMATE`）。
 
 只有显式请求 `formats=("percent",)` 或 `formats=("rad",)` 时，`get_angles()` 才调用相应转换器；接收和缓存只维护 raw。当前全部默认手型的 `rad` 都不支持，调用会在设备查询前报“未配置标定弧度转换器”；不会用百分比或 URDF 角度推算替代。已有 raw 也可在本地显式换算，不必重新查询：
 
@@ -60,8 +62,8 @@ percent = raw_angles_to_percent(sample.raw, hand)
 
 - 每个字段默认含 `name/raw/meta`；`raw` 按固定传感器顺序保存，某指缺失为 `None`，有效零值仍为 `0`。
 - `valid_values=None` 表示已有元素全部有效；存在局部无效元素时才提供掩码。`xyz` 的一个掩码项对应一个三轴触点。
-- 字段布局、单位、编码与传感器信息从显式传感器或矩阵视图读取，不逐帧重复展开。`.units` 可显式读取单位。
-- `.raw/.tactile/.sensors` 保留为显式兼容或原生诊断视图；`.meta` 仅概括最后一次查询，独立查询应使用各字段自己的时间。
+- 静态布局和传感器信息通过 `get_sensor_info()` 查询；单位保留在各 ForceFieldSample 上。ForceSample 只暴露所选业务字段和查询元数据，不重复保存矩阵视图、顶层 raw 向量或传感器样本集合。
+- `.meta` 仅概括最后一次查询，独立查询应使用各字段自己的时间。`.raw` 仍可从每个 ForceFieldSample 和 NormalForceResultantSample 读取。
 - 原生 `TactileFieldSample` 改为引用 `descriptor` 与 `values`，语义、偏移等属性从同一描述符读取。手动构造时使用这两个参数。
 
 `to_dict()` 仅导出业务字段并省略未提供项，适合 JSON 导出。`dataclasses.asdict()` 仍遵循标准库行为，会包含值为 `None` 的可选字段。
@@ -82,4 +84,4 @@ print(hand.get_snapshot().fault_statuses)
 
 `get_faults()` 名称保留；返回值和快照使用 `fault_statuses`，不再公开故障 raw 与包含原值的 `.statuses`，旧型号专用原始故障类型不再从公共包导出。某关节的空元组表示已解码且无故障；`unknown_fault` 表示保留位被置位；`unknown_status` 表示该型号没有可靠位定义，不能将未知状态当作正常。可使用 `describe_fault(code)` 查询中文含义。
 
-L30 按舵机位定义解码：bit0 电压、bit1 磁编码、bit2 温度、bit3 电流、bit5 负载，bit4/6/7 保留。L20 按每个有效返回通道解码，bit7 至 bit0 分别为电机通信异常、软件判断过流、过温、电机自检异常、电机电压异常、失速、过流、堵转；协议英文名 `soft_rotor_lock` 对应“软件判断过流”。L6、O6、L20Lite、O30 保留各自协议定义，O20 暂报告 `unknown_status`。
+L30 按舵机位定义解码：bit0 电压、bit1 磁编码、bit2 温度、bit3 电流、bit5 负载，bit4/6/7 保留。L20 按每个有效返回通道解码，bit7 至 bit0 分别为电机通信异常、软件判断过流、过温、电机自检异常、电机电压异常、失速、过流、堵转；协议英文名 `soft_rotor_lock` 对应“软件判断过流”。L6、O6、L20Lite、O30 保留各自协议定义。

@@ -64,7 +64,7 @@ def test_invalid_temperature_formats_fail_before_io(formats):
 
 
 @pytest.mark.parametrize(
-    "model,protocol", [("O20", None), ("O30", None), ("O6", "hop"), ("L6", "hop")]
+    "model,protocol", [("O30", None), ("O6", "hop"), ("L6", "hop")]
 )
 def test_unknown_units_remain_unknown_and_reject_fahrenheit_before_io(model, protocol):
     caps = get_declared_capabilities(model, side="left", protocol=protocol)

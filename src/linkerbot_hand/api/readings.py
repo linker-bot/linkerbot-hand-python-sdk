@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from typing import cast
 
 from ._force_names import validate_force_field
 from ._readings import (
@@ -324,54 +323,6 @@ class ForceSample(SampleView):
             return "available"
         source = getattr(self, "_source", None)
         return source.status(name) if source is not None else "not_read"
-
-    @property
-    def tactile(self) -> tuple[TactileMatrix, ...]:
-        """Explicit compatibility view of matrices; does not perform device I/O."""
-        matrices = self._native("tactile", ())
-        if matrices:
-            return matrices
-        # L20 used to cache matrices. Preserve that explicit legacy view after
-        # moving its canonical values into Fn/FnS, without changing HOP views.
-        capabilities = getattr(self, "_capabilities", None)
-        if capabilities is None or capabilities.model != "L20":
-            return ()
-        result = []
-        for sensor in self.sensors:
-            metadata = sensor.metadata
-            values = cast(
-                tuple[RawNumber, ...],
-                tuple(
-                    value
-                    for field in sensor.fields
-                    if field.semantic.lower() == "fn"
-                    for value in field.values
-                ),
-            )
-            rows, columns = metadata.requested_rows, metadata.requested_columns
-            if rows and columns and len(values) == rows * columns:
-                result.append(
-                    TactileMatrix(
-                        metadata.sensor_name,
-                        rows,
-                        columns,
-                        tuple(
-                            values[i : i + columns]
-                            for i in range(0, len(values), columns)
-                        ),
-                    )
-                )
-        return tuple(result)
-
-    @property
-    def sensors(self) -> tuple[TactileSensorSample, ...]:
-        """Explicit native diagnostic view, including original sensor bytes."""
-        return self._native("sensors", ())
-
-    @property
-    def raw(self) -> tuple[RawNumber, ...]:
-        """Explicit legacy scalar view; use fields for general tactile data."""
-        return self._native("raw", ())
 
     @property
     def fn(self):

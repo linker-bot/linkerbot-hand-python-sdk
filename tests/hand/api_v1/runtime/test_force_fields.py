@@ -71,7 +71,7 @@ def test_reads_and_polling_use_the_same_firmware_rejection_source(monkeypatch):
         resolve_poll_rates(PollingPlan(force_fns_hz=20), disabled)
 
 
-@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L30", "O20"])
+@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L30"])
 def test_matrix_models_expose_normal_points_with_existing_shape(model):
     caps = get_declared_capabilities(model, side=None if model == "L30" else "left")
     expected = ("fn", "fns", "fts", "fds", "px") if model == "L20Lite" else ("fn",)
@@ -104,7 +104,7 @@ def test_matrix_models_expose_normal_points_with_existing_shape(model):
     assert sample.fn.raw[0] == tuple(range(rows * columns))
     assert native_sample(sample.fn).units == (force.raw_unit,) * 5
     assert native_sample(sample.fn).sensor_names == force.channels
-    assert sample.tactile is matrices
+    assert sample.matrix_shapes == ((rows, columns),) * 5
     assert native_sample(sample).status("fns") == (
         "not_read" if model == "L20Lite" else "unsupported"
     )
@@ -141,7 +141,12 @@ def test_o30_queries_both_normal_fields_and_learns_descriptors():
         second = hand.get_force("fn", "fns", timeout=1)
         requests = script.sent_messages[count:]
         assert second.fn is not None and second.fns is not None
-        assert sum(message.data[:3] == b"\x31\x6e\x01" for message in requests) == 5
+        # Metadata is cached; each selection is checked again after its data.
+        assert [m.data for m in requests if m.data[0] == 0x31] == [
+            msg
+            for finger in range(1, 6)
+            for msg in (bytes((0x31, 0x6E, 1, finger)), b"\x31\x6e\x01")
+        ]
         count = len(script.sent_messages)
         for _ in range(10):
             assert second.fn.raw

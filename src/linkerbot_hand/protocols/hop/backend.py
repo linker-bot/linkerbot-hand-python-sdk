@@ -11,18 +11,11 @@ from ...capabilities.types import (
     DeviceCapabilities,
     TelemetrySemantic,
 )
+from .._native import baseline
 from ..base import IdentityResult, ProtocolTransaction, SamplePayload, SensorInfoResult
 from .framing import HOPAddressing, response_route
 from .identity import identity_transaction
-from .sensors import sensor_info_transaction, tactile_transaction
-
-_BASELINE = (
-    TelemetrySemantic.ANGLES,
-    TelemetrySemantic.FAULTS,
-    TelemetrySemantic.STALL_DETECTION_TIMES,
-    TelemetrySemantic.STALL_THRESHOLDS,
-    TelemetrySemantic.STALL_HOLD_CURRENTS,
-)
+from .sensors import sensor_info_transaction, sensor_poll_sample, tactile_transaction
 
 
 class HOPBackend:
@@ -98,19 +91,18 @@ class HOPBackend:
         """Return motion, fault, and safety configuration required before ready."""
 
         stall = capabilities.stall_protection
-        baseline = tuple(
-            semantic
-            for semantic in _BASELINE
-            if semantic != TelemetrySemantic.STALL_THRESHOLDS
-            or (stall and stall.threshold is not None)
+        channels = baseline(
+            capabilities.model,
+            hop=True,
+            thresholds=stall is not None and stall.threshold is not None,
         )
-        for semantic in baseline:
+        for semantic in channels:
             telemetry = capabilities.telemetry_channel(semantic)
             if telemetry is None or not telemetry.device_queried:
                 raise ProtocolError(
                     f"HOP baseline semantic {semantic.value} is not queryable"
                 )
-        return baseline
+        return channels
 
     def sensor_info_transaction(
         self, capabilities: DeviceCapabilities
@@ -119,8 +111,34 @@ class HOPBackend:
             capabilities, self._addressing, metadata_cache=self._sensor_metadata
         )
 
+    @property
+    def sensor_metadata_ready(self) -> bool:
+        return len(self._sensor_metadata) == 5
+
+    def invalidate_sensor_metadata(self) -> None:
+        self._sensor_metadata.clear()
+
+    def sensor_poll_sample(self, ranges: list[bytes]) -> SamplePayload:
+        if not self.sensor_metadata_ready:
+            raise ProtocolError("HOP sensor profile needs discovery")
+        return sensor_poll_sample(
+            tuple(self._sensor_metadata.values()),
+            self._tactile_batch_reads and self._addressing.can_fd,
+            ranges,
+        )
+
+    def sensor_poll_options(self, capabilities: DeviceCapabilities):
+        address = self._addressing
+        return (
+            address.request_id,
+            address.can_fd,
+            address.brs,
+            capabilities.identity.firmware == "1.0.0",
+            self._tactile_batch_reads,
+        )
+
     def sensor_transaction(
-        self, capabilities: DeviceCapabilities
+        self, capabilities: DeviceCapabilities, *, replay_discovery: bool = False
     ) -> ProtocolTransaction:
         """Read descriptor-based force data with endpoint-scoped metadata."""
         return tactile_transaction(
@@ -128,6 +146,7 @@ class HOPBackend:
             self._addressing,
             metadata_cache=self._sensor_metadata,
             batch_reads=self._tactile_batch_reads,
+            replay_discovery=replay_discovery,
         )
 
     def decode_report(
