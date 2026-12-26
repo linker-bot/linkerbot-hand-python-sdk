@@ -11,6 +11,7 @@
 - Use the C++ runtime for built-in device discovery, communication, polling and recovery. Existing Python constructors, commands and reading types retain their usage.
 
 ### Fixed
+- Keep native command timestamps and polling on the same clock on Windows. Preserve read ordering and isolate late replies.
 - Keep snapshots and health information tied to the connection that produced them. Report the source of each independently queried tactile field.
 - Query Classical CAN O6 configured speeds using opcode `0x05`. Reading the speed does not require a prior write.
 - Keep RS485 samples consistent between direct reads and snapshots.
