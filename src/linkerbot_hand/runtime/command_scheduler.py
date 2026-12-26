@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import threading
-from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+
+from linkerbot_transport import _native
 
 from ..api._readings import RawNumber
 from ..api.commands import AckSupport, CommandFamily, CommandHandle, CommandStage
@@ -138,8 +139,7 @@ class CommandIngress:
         self._admission_error: HandError = ClosedError("device is closed")
         self._generation = 0
         self._next_sequence = 0
-        self._latest: dict[CommandFamily, ScheduledCommand] = {}
-        self._fifo: deque[ScheduledCommand] = deque()
+        self._pending = _native.HandCommandQueue()
         self._metrics = {family: _MutableMetrics() for family in CommandFamily}
 
     def activate(self, *, generation: int) -> None:
@@ -148,7 +148,7 @@ class CommandIngress:
         if type(generation) is not int or generation <= 0:
             raise ValidationError("generation must be a positive int")
         with self._lock:
-            if self._latest or self._fifo:
+            if self._pending:
                 raise DeviceNotReadyError("cannot activate with retained commands")
             self._generation = generation
             self._accepting = True
@@ -222,7 +222,10 @@ class CommandIngress:
         with self._lock:
             if not self._accepting:
                 raise fresh_error(self._admission_error)
-            if policy is SchedulingPolicy.FIFO and len(self._fifo) >= self._capacity:
+            if (
+                policy is SchedulingPolicy.FIFO
+                and self._pending.depth >= self._capacity
+            ):
                 raise QueueFullError(
                     "device configuration and operation queue is full",
                     generation=self._generation,
@@ -244,11 +247,13 @@ class CommandIngress:
                 values=values,
                 operation=operation,
             )
-            if policy is SchedulingPolicy.LATEST:
-                replaced = self._latest.get(family)
-                self._latest[family] = scheduled
-            else:
-                self._fifo.append(scheduled)
+            replaced = self._pending.push(
+                scheduled.sequence,
+                family.value,
+                policy is SchedulingPolicy.LATEST,
+                operation == "force_set_angles",
+                scheduled,
+            )
             metrics = self._metrics[family]
             metrics.accepted += 1
             if replaced is not None:
@@ -261,39 +266,14 @@ class CommandIngress:
         """Atomically claim the oldest currently retained command."""
 
         with self._lock:
-            candidates = tuple(self._latest.values())
-            if self._fifo:
-                candidates += (self._fifo[0],)
-            if not candidates:
-                return None
-            command = min(candidates, key=lambda value: value.sequence)
-            if command.policy is SchedulingPolicy.LATEST:
-                del self._latest[command.family]
-            else:
-                claimed = self._fifo.popleft()
-                if claimed is not command:
-                    raise RuntimeError("command FIFO changed while locked")
-            return command
+            return self._pending.pop()
 
     def _can_take_latest_locked(self, family: CommandFamily) -> bool:
         if not isinstance(family, CommandFamily):
             raise ValidationError("family must be CommandFamily")
         if scheduling_policy_for(family) is not SchedulingPolicy.LATEST:
             raise ValidationError("family does not use latest scheduling")
-        candidate = self._latest.get(family)
-        # Feedback-priority dispatch and transport replacement must not jump
-        # over a mode transition or an earlier forced pose.
-        return candidate is not None and not any(
-            command.sequence < candidate.sequence
-            and (
-                command.family is CommandFamily.TORQUE_TARGET
-                or (
-                    family is CommandFamily.ANGLE_TARGET
-                    and command.operation == "force_set_angles"
-                )
-            )
-            for command in self._fifo
-        )
+        return self._pending.can_replace(family.value)
 
     def can_take_latest(self, family: CommandFamily) -> bool:
         """A queued target behind a FIFO barrier cannot run between read stages."""
@@ -307,7 +287,7 @@ class CommandIngress:
         with self._lock:
             if not self._can_take_latest_locked(family):
                 return None
-            return self._latest.pop(family)
+            return self._pending.take(family.value)
 
     def restore_latest(self, command: ScheduledCommand) -> bool:
         """Restore a target when its prior transport job was already claimed.
@@ -333,13 +313,10 @@ class CommandIngress:
                 )
                 metrics.failed += 1
             else:
-                newer = self._latest.get(command.family)
-                if newer is None:
-                    self._latest[command.family] = command
-                    retained = True
-                else:
-                    if newer.sequence <= command.sequence:
-                        raise RuntimeError("latest command sequence moved backwards")
+                retained = self._pending.restore(
+                    command.family.value, command.sequence, command
+                )
+                if not retained:
                     command.handle._mark_superseded(timestamp=now)
                     metrics.superseded += 1
         if retained:
@@ -352,9 +329,7 @@ class CommandIngress:
         if not isinstance(error, HandError):
             raise ValidationError("error must be HandError")
         with self._lock:
-            pending = tuple(self._latest.values()) + tuple(self._fifo)
-            self._latest.clear()
-            self._fifo.clear()
+            pending = self._pending.drain()
             now = self._monotonic()
             for command in pending:
                 command.handle._mark_failed(error, timestamp=now, sent_frames=0)
@@ -382,7 +357,7 @@ class CommandIngress:
         """Return bounded unclaimed depth without transport access."""
 
         with self._lock:
-            return len(self._latest) + len(self._fifo)
+            return len(self._pending)
 
     def has_pending(self, family: CommandFamily) -> bool:
         """Return whether one scheduling family has unclaimed work."""
@@ -390,30 +365,23 @@ class CommandIngress:
         if not isinstance(family, CommandFamily):
             raise ValidationError("family must be CommandFamily")
         with self._lock:
-            if family in self._latest:
-                return True
-            return any(command.family is family for command in self._fifo)
+            return bool(self._pending.count(family.value))
 
     @property
     def discrete_depth(self) -> int:
         """Return current configuration/discrete FIFO depth."""
 
         with self._lock:
-            return len(self._fifo)
+            return self._pending.depth
 
     def metrics(self) -> tuple[CommandFamilyMetrics, ...]:
         """Return immutable counters and current per-family pending depths."""
 
         with self._lock:
-            pending = {family: 0 for family in CommandFamily}
-            for family in self._latest:
-                pending[family] += 1
-            for command in self._fifo:
-                pending[command.family] += 1
             return tuple(
                 CommandFamilyMetrics(
                     family=family,
-                    pending=pending[family],
+                    pending=self._pending.count(family.value),
                     accepted=value.accepted,
                     dispatched=value.dispatched,
                     acknowledged=value.acknowledged,

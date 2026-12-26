@@ -17,6 +17,10 @@ class ClassicMiniCAN:
         return getattr(self._transport, name)
 
     def send(self, message):
+        return self._transport.send(self.to_frame(message))
+
+    @staticmethod
+    def to_frame(message):
         if (
             not isinstance(message, can.Message)
             or message.is_fd
@@ -24,13 +28,11 @@ class ClassicMiniCAN:
             or message.is_error_frame
         ):
             raise ValidationError("expected classic CAN data frame")
-        return self._transport.send(
-            CANFDMessage(
-                arbitration_id=message.arbitration_id,
-                is_extended_id=message.is_extended_id,
-                data=bytes(message.data),
-                frame_type=0,
-            )
+        return CANFDMessage(
+            arbitration_id=message.arbitration_id,
+            is_extended_id=message.is_extended_id,
+            data=bytes(message.data),
+            frame_type=0,
         )
 
     def subscribe_routes(self, *args, **kwargs):
@@ -50,7 +52,11 @@ class _ClassicInbox:
     @staticmethod
     def _convert(item):
         frame = item.message
-        if frame.frame_type != 0 or len(frame.data) > 8:
+        if (
+            getattr(frame, "is_rx", True) is False
+            or frame.frame_type != 0
+            or len(frame.data) > 8
+        ):
             return None
         return replace(
             item,

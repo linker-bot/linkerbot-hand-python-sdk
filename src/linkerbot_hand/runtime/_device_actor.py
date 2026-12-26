@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Protocol, cast
 
 from ..api._readings import ForceSample, RawNumber
@@ -23,11 +22,19 @@ from ..api.errors import (
     TimeoutError,
     TransportError,
     UnsupportedFirmwareError,
+    UnsupportedOperationError,
 )
 from ..api.sensor_info import sensor_info_from_profile
 from ..capabilities.force import FORCE_QUERIES
-from ..capabilities.types import DeviceCapabilities, TelemetrySemantic
-from ..protocols.base import ProtocolBackend, ProtocolTransaction, SensorInfoResult
+from ..capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
+from ..protocols._native import schedule
+from ..protocols.base import (
+    ProtocolBackend,
+    ProtocolTransaction,
+    SamplePayload,
+    SensorInfoResult,
+)
+from ..protocols.modbus.backend import ModbusRegisterBackend
 from ._can_configuration import (
     CAN_CONFIGURATION_KEY,
     CANConfigurationBackend,
@@ -36,8 +43,15 @@ from ._can_configuration import (
 from ._clock import RuntimeClock, low_latency_waits
 from ._connection_initializer import ConnectionInitializer
 from ._errors import ResponseTimeoutError, as_hand_error
+from ._native_cycle import (
+    ActorWake,
+    CycleResult,
+    L6Request,
+    NativeCycles,
+    poll_result,
+)
 from ._operation_ticket import OperationTicket
-from ._route_mailbox import RouteMailbox
+from ._route_mailbox import InboundMessage, RouteMailbox
 from ._runtime_state import RuntimeState
 from ._transaction_runner import (
     DispatchGuard,
@@ -59,10 +73,6 @@ from .transactions import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-_MAX_INTERSTAGE_ANGLE_TRANSACTIONS = 4
-_MAX_INTERSTAGE_COMMAND_TRANSACTIONS = 2
-_MAX_ANGLE_COMMAND_HANDOFF_S = 0.00015
-_MAX_ANGLE_POLL_RESERVATIONS_PER_READ = 2
 
 
 class _ValueOperationBackend(Protocol):
@@ -75,15 +85,6 @@ class _ValueOperationBackend(Protocol):
         *,
         values: tuple[RawNumber, ...],
     ) -> ProtocolTransaction: ...
-
-
-@dataclass(slots=True)
-class _RecoveryState:
-    ticket: OperationTicket | None = None
-    due_at_s: float | None = None
-    delay_s: float = 0.0
-    started_at_s: float | None = None
-    deadline_at_s: float | None = None
 
 
 class DeviceActor:
@@ -102,7 +103,7 @@ class DeviceActor:
         snapshot_store: SnapshotStore,
         metrics: RuntimeMetrics,
         clock: RuntimeClock,
-        wake: threading.Event,
+        wake: ActorWake,
     ) -> None:
         self._config = config
         self._backend = backend
@@ -115,6 +116,7 @@ class DeviceActor:
         self._metrics = metrics
         self._clock = clock
         self._wake = wake
+        self._cycle: NativeCycles | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._mailbox = RouteMailbox(
@@ -138,8 +140,10 @@ class DeviceActor:
         self._can_reconfiguring = threading.Event()
         self._control_lock = threading.Lock()
         self._initial_ticket: OperationTicket | None = None
-        self._recovery = _RecoveryState(delay_s=config.reconnect_initial_delay_s)
-        self._performing_recovery = False
+        self._recovery = schedule.RecoveryWindow(
+            config.reconnect_initial_delay_s, config.auto_reconnect
+        )
+        self._recovery_ticket: OperationTicket | None = None
         self._saved_polling_plan: PollingPlan | None = None
         self._next_command_at = 0.0
         self._dispatch_guard = DispatchGuard()
@@ -160,10 +164,10 @@ class DeviceActor:
             self._initial_ticket = OperationTicket(
                 deadline_at_s=self._clock.monotonic() + self._config.shutdown_timeout_s
             )
-            self._recovery = _RecoveryState(
-                delay_s=self._config.reconnect_initial_delay_s
+            self._recovery = schedule.RecoveryWindow(
+                self._config.reconnect_initial_delay_s, self._config.auto_reconnect
             )
-            self._performing_recovery = False
+            self._recovery_ticket = None
             self._saved_polling_plan = None
             self._next_command_at = 0.0
             self._prefer_transaction = False
@@ -180,6 +184,10 @@ class DeviceActor:
         """Suppress automatic recovery with old connection parameters."""
         self._can_reconfiguring.set()
 
+    @property
+    def _performing_recovery(self) -> bool:
+        return self._recovery.running
+
     def request_recovery(self, *, preparation_deadline_s: float) -> OperationTicket:
         """Coalesce explicit recovery callers onto the next safe generation."""
 
@@ -190,24 +198,28 @@ class DeviceActor:
             generation=self._state.generation(),
         )
         with self._control_lock:
-            ticket = self._recovery.ticket
+            ticket = self._recovery_ticket
             if ticket is not None and not ticket.event.is_set():
                 return ticket
             ticket = OperationTicket()
-            self._recovery.ticket = ticket
             prepare_transport = not self._performing_recovery
+            if prepare_transport:
+                # A shared arm can veto a channel reset. Check before revoking
+                # admission or invalidating the hand's current generation.
+                try:
+                    self._binding.check_recovery_allowed()
+                except Exception as error:  # noqa: BLE001 - recovery validation boundary
+                    ticket.fail(self._classify(error, "recover"))
+                    return ticket
+            self._recovery_ticket = ticket
             if not prepare_transport:
                 # Join an automatic recovery without changing its deadline or
                 # closing admission again while it is committing its baseline.
                 return ticket
-            self._performing_recovery = True
-            self._recovery.due_at_s = None
-            now = self._clock.monotonic()
-            self._recovery.started_at_s = now
-            self._recovery.deadline_at_s = now + self._config.recovery_timeout_s
-            preparation_deadline_s = min(
-                preparation_deadline_s, self._recovery.deadline_at_s
+            deadline = self._recovery.begin(
+                self._clock.monotonic(), self._config.recovery_timeout_s, True
             )
+            preparation_deadline_s = min(preparation_deadline_s, deadline)
         self._state.stop_admission()
         self._commands.reject_new(not_ready)
         self._transactions.reject_new(not_ready)
@@ -217,6 +229,7 @@ class DeviceActor:
                 # Make queued transport work unreachable before its public handle
                 # can become FAILED. A bounded drain failure is returned to the
                 # caller instead of scheduling a delayed, unobserved recovery.
+                self.halt_native()
                 self._binding.stop_admission_and_drain(
                     timeout_s=max(
                         1e-6, preparation_deadline_s - self._clock.monotonic()
@@ -230,13 +243,9 @@ class DeviceActor:
         self._commands.fail_pending(not_ready)
         self._transactions.fail_all(not_ready)
         with self._control_lock:
-            if prepare_transport:
-                self._performing_recovery = False
-            if drain_failure is None:
-                self._recovery.due_at_s = self._clock.monotonic()
-            else:
+            self._recovery.prepared(self._clock.monotonic(), drain_failure is None)
+            if drain_failure is not None:
                 ticket.fail(drain_failure)
-                self._recovery.due_at_s = None
         self._wake.set()
         return ticket
 
@@ -253,7 +262,7 @@ class DeviceActor:
             if thread.is_alive():
                 raise TimeoutError("device actor did not stop before shutdown deadline")
         with self._control_lock:
-            ticket = self._recovery.ticket
+            ticket = self._recovery_ticket
             if ticket is not None:
                 ticket.fail(
                     DeviceNotReadyError(
@@ -263,9 +272,10 @@ class DeviceActor:
                         generation=self._state.generation(),
                     )
                 )
-            self._recovery = _RecoveryState(
-                delay_s=self._config.reconnect_initial_delay_s
+            self._recovery = schedule.RecoveryWindow(
+                self._config.reconnect_initial_delay_s, self._config.auto_reconnect
             )
+            self._recovery_ticket = None
             self._saved_polling_plan = None
             self._thread = None
 
@@ -286,6 +296,7 @@ class DeviceActor:
                 recovery=False,
                 polling_plan=None,
             )
+            self._start_native()
         except Exception as error:  # noqa: BLE001 - actor lifecycle boundary
             classified = self._classify(error, "open")
             self._reject_failed_initialization(classified)
@@ -297,6 +308,7 @@ class DeviceActor:
             # Startup budgeting must not remain on the steady-state hot path.
             self._run_main_loop(self._make_runner())
         finally:
+            self._end_native(ClosedError("device actor stopped"))
             self._mailbox.stop(
                 deadline_s=self._clock.monotonic() + self._config.shutdown_timeout_s
             )
@@ -330,16 +342,9 @@ class DeviceActor:
             self._stop.set()
 
     def _advance_command_deadline(self, now: float) -> None:
-        period = 1.0 / self._config.command_rate_hz
-        # Bound phase correction by the existing wake-up slack. A tactile
-        # stage just beyond that slack must not discard all of it and add a
-        # full new period. Drop delays older than one period; never bank a
-        # backlog or shorten the next interval below period - slack.
-        slack = min(period / 2, 0.00025)
-        previous = self._next_command_at
-        late = now - previous
-        correction = min(late, slack) if previous > 0 and 0 <= late <= period else 0
-        self._next_command_at = now + period - correction
+        self._next_command_at = schedule.next_command(
+            self._next_command_at, now, 1.0 / self._config.command_rate_hz
+        )
 
     def _main_loop(self, runner: TransactionRunner) -> None:
         while not self._stop.is_set():
@@ -355,6 +360,25 @@ class DeviceActor:
                 continue
             if not self._state.ready():
                 self._wait_for_work()
+                continue
+
+            if self._cycle is not None:
+                if self._state.admitting():
+                    self._native_iteration(self._cycle, runner)
+                elif (
+                    self._can_reconfiguring.is_set()
+                    and self._transactions.pending_count
+                ):
+                    # Ordinary admission is already closed. Park at a transaction
+                    # boundary and never resume the writer on the old CAN route.
+                    self._cycle.pause()
+                    claim = self._transactions.take_next()
+                    if claim is not None and isinstance(
+                        claim.key, CANConfigurationWrite
+                    ):
+                        self._execute_read(runner, claim)
+                else:
+                    self._wait_for_work()
                 continue
 
             now = self._clock.monotonic()
@@ -408,10 +432,317 @@ class DeviceActor:
                 continue
             self._wait_for_work()
 
-    def _process_inbound(self, runner: TransactionRunner) -> bool:
+    def _start_native(self) -> None:
+        wire = self._mailbox.hand_cycle(1.0 / self._config.command_rate_hz)
+        if wire is None:
+            return
+        cycle = NativeCycles(wire, self._config.transaction_timeout_s)
+        self._cycle = cycle
+        self._wake.cycle = wire
+        cycle.configure(self._polling, self._backend, self._state.capabilities())
+        cycle.resume(self._dispatch_guard.not_before_s or None)
+
+    def halt_native(self) -> None:
+        """Stop the writer before revoking or replacing the CAN session."""
+        cycle = self._cycle
+        if cycle is not None:
+            cycle.stop()
+
+    def stop_native_polling(self, deadline: float) -> bool:
+        cycle = self._cycle
+        if cycle is None:
+            return True
+        cycle.clear_polls()
+        return cycle.wire.wait_polls(max(0.0, deadline - self._clock.monotonic()))
+
+    def _end_native(self, error: HandError) -> None:
+        cycle = self._cycle
+        if cycle is None:
+            return
+        self._cycle = None
+        self._wake.cycle = None
+        cycle.stop()
+        if not cycle.commands:
+            return
+        # The worker may have dispatched frames while the actor was still
+        # handling another result. Never publish telemetry or assume an ACK
+        # from the old generation, but keep the actual transport receipts.
+        sent = {}
+        for token, status, count, when in cycle.wire.command_receipts():
+            if token not in cycle.commands:
+                continue
+            handle = cycle.commands[token][0].handle
+            if handle.done:
+                continue
+            if status == "dispatched":
+                handle._mark_dispatched(timestamp=when, sent_frames=count)
+                self._commands.record_stage(handle, CommandStage.DISPATCHED)
+            elif status == "superseded":
+                handle._mark_superseded(timestamp=when)
+                self._commands.record_stage(handle, CommandStage.SUPERSEDED)
+            else:
+                sent[token] = count
+        for token, (command, _) in cycle.commands.items():
+            handle = command.handle
+            if not handle.done:
+                handle._mark_failed(
+                    error,
+                    timestamp=self._clock.monotonic(),
+                    sent_frames=max(sent.get(token, 0), handle.sent_frames),
+                )
+                self._commands.record_stage(handle, CommandStage.FAILED)
+
+    def _native_iteration(self, cycle: NativeCycles, runner: TransactionRunner) -> None:
+        """Service completions and user requests. C++ owns every periodic deadline."""
+        cycle.configure(self._polling, self._backend, self._state.capabilities())
+        event = cycle.take()
+        if event is not None:
+            self._native_event(cycle, runner, event)
+            if self._cycle is not cycle or not self._state.admitting():
+                return
+
+        if cycle.deferred is not None:
+            # A delayed protocol command still owns a FIFO position. Leave the
+            # worker polling and serve active reads until its shared slot opens.
+            delay = None
+            if len(cycle.commands) == 1 and cycle.read_key is None:
+                token = cycle.deferred
+                command, transaction = cycle.commands[token]
+                assert isinstance(transaction, ProtocolTransaction)
+                try:
+                    delay = cycle.wire.reserve_command()
+                    if not delay:
+                        del cycle.commands[token]
+                        cycle.deferred = None
+                        self._native_exclusive(cycle, runner, command, transaction)
+                        return
+                except Exception as error:  # noqa: BLE001 - command owns failure
+                    cycle.commands.pop(token, None)
+                    cycle.deferred = None
+                    self._fail_command(command, error)
+                    return
+            if cycle.read_key is None and self._transactions.pending_count:
+                self._native_read(cycle, runner)
+            elif event is None:
+                cycle.wire.wait(delay)
+            return
+
+        if (
+            cycle.read_key is None
+            and self._transactions.pending_count
+            and (self._prefer_transaction or not self._commands.pending_count)
+        ):
+            self._prefer_transaction = False
+            self._native_read(cycle, runner)
+            return
+        command = None
+        if cycle.commands:
+            # Only a pending command of the same latest-wins family can be
+            # replaced. Never overtake a FIFO mode switch or forced pose.
+            active, _ = next(iter(cycle.commands.values()))
+            if active.policy is SchedulingPolicy.LATEST:
+                command = self._commands.take_latest(active.family)
+        else:
+            command = self._commands.take_next()
+        if command is not None:
+            self._prefer_transaction = True
+            self._native_command(cycle, runner, command)
+            return
+        if event is None:
+            cycle.wire.wait()
+
+    def _native_command(
+        self,
+        cycle: NativeCycles,
+        runner: TransactionRunner,
+        command: ScheduledCommand,
+        *,
+        between_stages: bool = False,
+    ) -> None:
+        try:
+            caps = self._state.capabilities()
+            # The active native poll owns the feedback policy. A verified
+            # response breaks a timeout streak even under QUERY_ONLY.
+            angle = (
+                caps.command(CommandSemantic.ANGLES)
+                if command.family is CommandFamily.ANGLE_TARGET
+                else None
+            )
+            feedback = angle is not None and angle.returns_current_state
+            if cycle.l6_command(command, caps, feedback):
+                return
+            if cycle.commands and hasattr(
+                self._backend, "_pending_command_transaction"
+            ):
+                # Reuse a write counter only if the writer still has the original
+                # token in its pending slot. A race with dispatch needs a new one.
+                token = next(reversed(cycle.commands))
+                previous, pending = cycle.commands[token]
+                if (
+                    command.semantic is not None
+                    and command.semantic is previous.semantic
+                    and isinstance(pending, ProtocolTransaction)
+                ):
+                    replacement = self._build_command_transaction(
+                        command, caps, replacement_of=pending
+                    )
+                    if cycle.command(
+                        command, replacement, feedback, replace_token=token
+                    ):
+                        return
+            transaction = self._build_command_transaction(command, caps)
+            if not cycle.command(command, transaction, feedback):
+                if between_stages:
+                    self._commands.restore_latest(command)
+                else:
+                    cycle.commands[command.sequence] = command, transaction
+                    cycle.deferred = command.sequence
+        except Exception as error:  # noqa: BLE001 - one rejected command
+            self._fail_command(command, error)
+
+    def _native_stage_boundary(
+        self, cycle: NativeCycles, runner: TransactionRunner
+    ) -> None:
+        """Temporarily return the route for one C++-selected ready job."""
+        self._raise_if_generation_ended()
+        if cycle.deferred is None and all(
+            queued.family is CommandFamily.ANGLE_TARGET
+            and queued.policy is SchedulingPolicy.LATEST
+            for queued, _ in cycle.commands.values()
+        ):
+            command = self._commands.take_latest(CommandFamily.ANGLE_TARGET)
+            if command is not None:
+                self._native_command(cycle, runner, command, between_stages=True)
+        if cycle.wire.yield_once(runner.resume_deadline() or None):
+            while (event := cycle.take()) is not None:
+                self._native_event(cycle, runner, event)
+                self._raise_if_generation_ended()
+
+    def _native_read(self, cycle: NativeCycles, runner: TransactionRunner) -> None:
+        claim = self._transactions.take_next()
+        if claim is None:
+            return
+        if isinstance(claim.key, TelemetrySemantic) and not claim.requested_by_poll:
+            try:
+                if cycle.query(self._backend, claim.key, self._state.capabilities()):
+                    return
+            except Exception:
+                _LOGGER.debug(
+                    "Native query could not run; using the normal read", exc_info=True
+                )
+        self._native_exclusive(cycle, runner, claim=claim)
+
+    def _native_exclusive(
+        self,
+        cycle: NativeCycles,
+        runner: TransactionRunner,
+        command: ScheduledCommand | None = None,
+        transaction: ProtocolTransaction | None = None,
+        *,
+        claim: TransactionClaim | None = None,
+    ) -> None:
+        """Handoff one inbox at a transaction boundary for exclusive work."""
+        cycle.pause()
+        try:
+            if self._cycle is not cycle or not self._state.admitting():
+                if command is not None:
+                    self._fail_command(
+                        command, DeviceNotReadyError("hand generation ended")
+                    )
+                return
+            while (event := cycle.take()) is not None:
+                self._native_event(cycle, runner, event)
+                if self._cycle is not cycle or not self._state.admitting():
+                    if command is not None:
+                        self._fail_command(
+                            command, DeviceNotReadyError("hand generation ended")
+                        )
+                    return
+            if command is not None:
+                self._execute_command(runner, command, transaction)
+            elif claim is not None and self._transactions.is_claimed(claim.key):
+                self._execute_read(runner, claim)
+        finally:
+            if self._cycle is cycle and self._state.admitting():
+                # Discovery can resolve a timer-only sensor query. Upgrade it
+                # before the worker can enqueue another deferred read.
+                cycle.configure(
+                    self._polling, self._backend, self._state.capabilities()
+                )
+                cycle.resume(runner.resume_deadline() or None)
+
+    def _native_event(
+        self, cycle: NativeCycles, runner: TransactionRunner, event: CycleResult
+    ) -> None:
+        if event.status == "closed":
+            self._disconnect(TransportError("native hand receive route closed"))
+            return
+        if event.status == "inbound":
+            self._process_inbound(
+                runner, InboundMessage(event.replies[0][0], event.completed_at)
+            )
+            return
+        if event.key:
+            semantic = TelemetrySemantic(event.key)
+            if event.token:
+                if cycle.read_key is not semantic:
+                    raise ProtocolError("native hand result has an unknown read key")
+                cycle.read_key = None
+                self._execute_read(
+                    runner, TransactionClaim(semantic, False), native=event
+                )
+                return
+            if not self._polling.record_cycle_tick(
+                semantic,
+                now=event.dispatched_at if event.sent_frames else event.completed_at,
+            ):
+                return
+            if event.status == "due":
+                self._transactions.request_poll(semantic)
+                return
+            if not self._polling.begin_poll(semantic):
+                return
+            try:
+                self._execute_read(
+                    runner, TransactionClaim(semantic, True), native=event
+                )
+            finally:
+                self._polling.finish_poll()
+            return
+
+        command, transaction = cycle.commands[event.token]
+        handle = command.handle
+        if event.status == "dispatched":
+            handle._mark_dispatched(
+                timestamp=event.dispatched_at, sent_frames=event.sent_frames
+            )
+            self._commands.record_stage(handle, CommandStage.DISPATCHED)
+            return
+        del cycle.commands[event.token]
+        if event.status == "superseded":
+            handle._mark_superseded(timestamp=event.completed_at)
+            self._commands.record_stage(handle, CommandStage.SUPERSEDED)
+            return
+        try:
+            outcome = runner.complete_native(
+                transaction, event, generation=self._state.generation()
+            )
+            self._record_command_feedback(outcome.publications, now=event.completed_at)
+            if handle.ack_support is AckSupport.SUPPORTED:
+                if not outcome.acknowledged:
+                    raise ProtocolError("native command was not acknowledged")
+                handle._mark_acknowledged(timestamp=event.completed_at)
+                self._commands.record_stage(handle, CommandStage.ACKNOWLEDGED)
+        except Exception as error:  # noqa: BLE001 - command handle owns failure
+            self._fail_command(command, error)
+
+    def _process_inbound(
+        self, runner: TransactionRunner, inbound: InboundMessage | None = None
+    ) -> bool:
         """Process one report so sustained scheduled work cannot starve RX."""
 
-        inbound = self._mailbox.pop()
+        if inbound is None:
+            inbound = self._mailbox.pop()
         if inbound is None:
             return False
         try:
@@ -425,12 +756,16 @@ class DeviceActor:
         return True
 
     def _execute_command(
-        self, runner: TransactionRunner, command: ScheduledCommand
+        self,
+        runner: TransactionRunner,
+        command: ScheduledCommand,
+        transaction: ProtocolTransaction | None = None,
     ) -> None:
         active = command
         try:
             capabilities = self._state.capabilities()
-            transaction = self._build_command_transaction(active, capabilities)
+            if transaction is None:
+                transaction = self._build_command_transaction(active, capabilities)
             pending = runner.begin(
                 transaction,
                 capabilities=capabilities,
@@ -471,32 +806,37 @@ class DeviceActor:
             active.handle._mark_superseded(timestamp=self._clock.monotonic())
             self._commands.record_stage(active.handle, CommandStage.SUPERSEDED)
         except Exception as error:  # noqa: BLE001 - command handle owns failure
-            classified = self._classify(error, "command")
-            if active.family is CommandFamily.ANGLE_TARGET and isinstance(
-                classified, TimeoutError
-            ):
-                self._polling.mark_command_feedback_timeout()
-            handle = active.handle
-            if not handle.done:
-                sent_frames = _sent_frames(error, handle.sent_frames)
-                handle._mark_failed(
-                    classified,
-                    timestamp=self._clock.monotonic(),
-                    sent_frames=sent_frames,
-                )
-                self._commands.record_stage(handle, CommandStage.FAILED)
-            if _connection_failure(classified):
-                # Nested interstage work may already have ended this generation
-                # and disconnected; a second _disconnect would clobber the saved
-                # polling plan, so only disconnect the generation still running.
-                if self._state.ready():
-                    self._disconnect(classified)
-            else:
-                self._metrics.record_error(classified)
+            self._fail_command(active, error)
+
+    def _fail_command(self, active: ScheduledCommand, error: BaseException) -> None:
+        classified = self._classify(error, "command")
+        if active.family is CommandFamily.ANGLE_TARGET and isinstance(
+            classified, TimeoutError
+        ):
+            self._polling.mark_command_feedback_timeout()
+        handle = active.handle
+        if not handle.done:
+            sent_frames = _sent_frames(error, handle.sent_frames)
+            handle._mark_failed(
+                classified,
+                timestamp=self._clock.monotonic(),
+                sent_frames=sent_frames,
+            )
+            self._commands.record_stage(handle, CommandStage.FAILED)
+        if _connection_failure(classified):
+            # Nested interstage work may already have ended this generation
+            # and disconnected; a second _disconnect would clobber the saved
+            # polling plan, so only disconnect the generation still running.
+            if self._state.ready():
+                self._disconnect(classified)
+        else:
+            self._metrics.record_error(classified)
 
     def _record_command_feedback(
         self,
         publications: tuple[tuple[object, object], ...],
+        *,
+        now: float | None = None,
     ) -> None:
         """Let verified angle-command feedback fulfill the periodic plan."""
 
@@ -507,7 +847,12 @@ class DeviceActor:
         )
         if not has_angle_feedback:
             return
-        if self._polling.mark_angle_command_feedback(now=self._clock.monotonic()):
+        if now is None and self._cycle is not None:
+            # A dynamic command ran synchronously while the worker was parked.
+            self._cycle.wire.reset_poll_failures(TelemetrySemantic.ANGLES.value)
+        if self._polling.mark_angle_command_feedback(
+            now=self._clock.monotonic() if now is None else now
+        ):
             self._transactions.cancel_pending_poll(TelemetrySemantic.ANGLES)
 
     def _replace_unclaimed_target(
@@ -611,9 +956,17 @@ class DeviceActor:
             raise ProtocolError("transaction ACK behavior disagrees with capability")
         return transaction
 
-    def _execute_read(self, runner: TransactionRunner, claim: TransactionClaim) -> None:
-        poll_in_flight = False
-        transaction: ProtocolTransaction | None = None
+    def _execute_read(
+        self,
+        runner: TransactionRunner,
+        claim: TransactionClaim,
+        *,
+        native: CycleResult | None = None,
+    ) -> None:
+        poll_in_flight = native is not None and claim.requested_by_poll
+        transaction: ProtocolTransaction | L6Request | SamplePayload | None = None
+        read_deadline = None
+        caller_limited = False
         try:
             if claim.key == CAN_CONFIGURATION_KEY or isinstance(
                 claim.key, CANConfigurationWrite
@@ -676,7 +1029,23 @@ class DeviceActor:
                 )
                 return
             if claim.key == DEVICE_INFO_KEY:
-                published, sequence = self._initializer.refresh_identity(runner)
+                was_verified = getattr(self._backend, "mapping_verified", True)
+                try:
+                    published, sequence = self._initializer.refresh_identity(runner)
+                finally:
+                    # A command accepted during a failed mapping check or its
+                    # retry must never become valid retroactively. The worker
+                    # is parked until both queues have been revoked.
+                    if not was_verified or not getattr(
+                        self._backend, "mapping_verified", True
+                    ):
+                        invalid = UnsupportedOperationError(
+                            "A30 joint mapping has not been verified; retry get_device_info()"
+                        )
+                        if self._cycle is not None:
+                            for command in self._cycle.invalidate_plans():
+                                self._fail_command(command, invalid)
+                        self._commands.fail_pending(invalid)
                 self._transactions.complete(
                     claim.key,
                     published,
@@ -686,25 +1055,28 @@ class DeviceActor:
             if not isinstance(claim.key, TelemetrySemantic):
                 raise ProtocolError("active transaction key is not telemetry")
             semantic = claim.key
-            if claim.requested_by_poll:
+            if claim.requested_by_poll and native is None:
                 poll_in_flight = self._polling.begin_poll(semantic)
                 if not poll_in_flight and self._transactions.cancel_poll_if_unobserved(
                     semantic
                 ):
                     return
             capabilities = self._state.capabilities()
-            transaction = self._backend.read_transaction(semantic, capabilities)
             reservations = 0
 
             def on_stage_boundary(
                 estimated_duration_s: float, observed_duration_s: float | None
             ) -> None:
                 nonlocal reservations
+                if self._cycle is not None:
+                    self._native_stage_boundary(self._cycle, runner)
+                    return
                 command_deadline = self._next_command_at
                 if self._dispatch_interstage_angle_work(
                     runner,
                     next_stage_duration_s=estimated_duration_s,
-                    allow_handoff=reservations < _MAX_ANGLE_POLL_RESERVATIONS_PER_READ,
+                    allow_handoff=reservations
+                    < schedule.MAX_ANGLE_RESERVATIONS_PER_READ,
                 ):
                     reservations += 1
                 if (
@@ -713,7 +1085,7 @@ class DeviceActor:
                     # command/query allowance. Keep pure-query reservations.
                     and self._next_command_at == command_deadline
                     and observed_duration_s is not None
-                    and reservations < _MAX_ANGLE_POLL_RESERVATIONS_PER_READ
+                    and reservations < schedule.MAX_ANGLE_RESERVATIONS_PER_READ
                     and self._wait_for_interstage_angle_poll(
                         runner, stage_duration_s=observed_duration_s
                     )
@@ -722,15 +1094,40 @@ class DeviceActor:
                     self._dispatch_one_interstage_angle_transaction(runner)
                     self._raise_if_generation_ended()
 
-            outcome = runner.execute(
-                transaction,
-                capabilities=capabilities,
-                publish_generation=self._state.generation(),
-                latest_family=None,
-                priority=80,
-                on_stage_boundary=on_stage_boundary,
-                require_published_semantic=semantic,
-            )
+            if native is not None:
+                transaction = poll_result(self._backend, semantic, capabilities, native)
+                outcome = runner.complete_native(
+                    transaction,
+                    native,
+                    generation=self._state.generation(),
+                    require_published_semantic=semantic,
+                )
+            else:
+                if semantic is TelemetrySemantic.FORCE and isinstance(
+                    self._backend, ModbusRegisterBackend
+                ):
+                    budget, plan = self._backend.prepare_matrix()
+                    now = self._clock.monotonic()
+                    limit = now + budget
+                    read_deadline = self._transactions.read_deadline(claim, limit, now)
+                    caller_limited = read_deadline < limit
+                    if read_deadline <= now:
+                        raise TimeoutError(
+                            "Modbus matrix round no longer has an active reader"
+                        )
+                    transaction = plan(read_deadline)
+                else:
+                    transaction = self._backend.read_transaction(semantic, capabilities)
+                outcome = runner.execute(
+                    transaction,
+                    capabilities=capabilities,
+                    publish_generation=self._state.generation(),
+                    latest_family=None,
+                    priority=80,
+                    deadline_at_s=read_deadline,
+                    on_stage_boundary=on_stage_boundary,
+                    require_published_semantic=semantic,
+                )
             published = next(
                 (
                     sample
@@ -752,17 +1149,32 @@ class DeviceActor:
                     observed, generation=published.meta.connection_generation
                 )
                 self._polling.observe_force_capabilities(observed)
-            self._transactions.complete(semantic, published, sequence=sequence)
+            # Native events can wait in the actor queue. A later caller cannot
+            # use the publication sequence alone to distinguish an old sample.
+            self._transactions.complete(
+                semantic,
+                published,
+                sequence=sequence,
+                collected_at_s=native.completed_at if native is not None else None,
+            )
             self._polling.mark_completed(
                 semantic,
-                now=self._clock.monotonic(),
+                now=self._clock.monotonic() if native is None else native.completed_at,
                 requested_by_poll=poll_in_flight,
             )
+            if native is None and self._cycle is not None:
+                self._cycle.wire.reset_poll_failures(semantic.value)
         except Exception as error:  # noqa: BLE001 - transaction waiter boundary
             classified = self._classify(error, "read")
+            if claim.key in FORCE_QUERIES and isinstance(
+                classified, (ProtocolError, TimeoutError)
+            ):
+                invalidate = getattr(self._backend, "invalidate_sensor_metadata", None)
+                if invalidate is not None:
+                    invalidate()
             if (
                 isinstance(claim.key, TelemetrySemantic)
-                and transaction is not None
+                and isinstance(transaction, (ProtocolTransaction, L6Request))
                 and transaction.firmware_optional
                 and _sent_frames(error, 0) > 0
                 and isinstance(classified, UnsupportedFirmwareError)
@@ -777,7 +1189,18 @@ class DeviceActor:
                         "optional-query degradation failed for %s",
                         claim.key.value,
                     )
-            self._transactions.fail(claim.key, classified)
+            self._transactions.fail(
+                claim.key,
+                classified,
+                failed_at_s=native.completed_at if native is not None else None,
+                deadline_through_s=read_deadline
+                if (
+                    caller_limited
+                    and isinstance(classified, TimeoutError)
+                    and self._clock.monotonic() >= read_deadline
+                )
+                else None,
+            )
             if (
                 poll_in_flight
                 and isinstance(claim.key, TelemetrySemantic)
@@ -801,7 +1224,7 @@ class DeviceActor:
             else:
                 self._metrics.record_error(classified)
         finally:
-            if poll_in_flight:
+            if poll_in_flight and native is None:
                 self._polling.finish_poll()
 
     def _dispatch_interstage_angle_work(
@@ -819,42 +1242,24 @@ class DeviceActor:
         second dispatch; no boundary waits again after that allowance is used.
         """
 
-        dispatched = 0
-        handoff = False
-        reserved = False
-        limit = (
-            _MAX_INTERSTAGE_COMMAND_TRANSACTIONS
-            if self._commands.can_take_latest(CommandFamily.ANGLE_TARGET)
-            else _MAX_INTERSTAGE_ANGLE_TRANSACTIONS
-        )
-        while dispatched < limit:
+        def dispatch() -> bool | None:
             previous_command_deadline = self._next_command_at
-            if self._dispatch_one_interstage_angle_transaction(runner):
-                self._raise_if_generation_ended()
-                dispatched += 1
-                command_dispatched = self._next_command_at != previous_command_deadline
-                handoff = (
-                    allow_handoff
-                    and command_dispatched
-                    and self._polling.angle_command_can_fulfill_feedback
-                )
-                if command_dispatched:
-                    limit = min(limit, _MAX_INTERSTAGE_COMMAND_TRANSACTIONS)
-                continue
-            # ACK wakes a single-in-flight producer, but this actor can reach
-            # the next tactile stage before that thread submits its new target.
-            # Yield briefly once, within the existing two-transaction allowance.
-            if dispatched and not handoff:
-                return reserved
-            reserved = reserved or handoff
-            if not self._wait_for_imminent_interstage_angle_command(
+            if not self._dispatch_one_interstage_angle_transaction(runner):
+                return None
+            self._raise_if_generation_ended()
+            return self._next_command_at != previous_command_deadline
+
+        return schedule.interstage_angles(
+            self._commands.can_take_latest(CommandFamily.ANGLE_TARGET),
+            allow_handoff,
+            dispatch,
+            lambda: self._polling.angle_command_can_fulfill_feedback,
+            lambda seconds: self._wait_for_imminent_interstage_angle_command(
                 runner,
                 next_stage_duration_s=next_stage_duration_s,
-                handoff_s=_MAX_ANGLE_COMMAND_HANDOFF_S if handoff else 0.0,
-            ):
-                return reserved
-            handoff = False
-        return reserved
+                handoff_s=seconds,
+            ),
+        )
 
     def _raise_if_generation_ended(self) -> None:
         """Abort the outer transaction when nested work ended this generation.
@@ -1052,6 +1457,7 @@ class DeviceActor:
 
     def _disconnect(self, error: HandError) -> None:
         self._state.mark_not_ready()
+        self._end_native(error)
         self._mailbox.close()
         not_ready = DeviceNotReadyError(
             "connection generation ended",
@@ -1072,12 +1478,12 @@ class DeviceActor:
                 generation=generation,
                 captured_at=self._clock.time(),
             )
-        if self._config.auto_reconnect and not isinstance(error, IdentityMismatchError):
+        with self._control_lock:
+            retrying = self._recovery.disconnected(
+                self._clock.monotonic(), isinstance(error, IdentityMismatchError)
+            )
+        if retrying:
             self._metrics.recovering(error)
-            with self._control_lock:
-                self._recovery.due_at_s = (
-                    self._clock.monotonic() + self._recovery.delay_s
-                )
         else:
             self._metrics.faulted(error)
 
@@ -1085,13 +1491,9 @@ class DeviceActor:
         with self._control_lock:
             if self._performing_recovery:
                 return runner
-            self._performing_recovery = True
-            if self._recovery.started_at_s is None:
-                self._recovery.started_at_s = self._clock.monotonic()
-                self._recovery.deadline_at_s = (
-                    self._recovery.started_at_s + self._config.recovery_timeout_s
-                )
-            deadline = self._recovery.deadline_at_s
+            deadline = self._recovery.begin(
+                self._clock.monotonic(), self._config.recovery_timeout_s, False
+            )
         self._metrics.recovering()
         if self._state.ready():
             self._disconnect(
@@ -1111,44 +1513,34 @@ class DeviceActor:
             runner = self._make_runner(execution_deadline_at_s=deadline)
             runner.raise_if_interrupted()
             self._initialize_recovery(runner)
+            self._start_native()
         except Exception as error:  # noqa: BLE001 - recovery lifecycle boundary
             classified = self._classify(error, "recover")
             self._reject_failed_initialization(classified)
             self._metrics.faulted(classified)
             with self._control_lock:
-                ticket = self._recovery.ticket
+                ticket = self._recovery_ticket
                 if ticket is not None:
                     ticket.fail(classified)
-                    self._recovery.ticket = None
-                if self._config.auto_reconnect and not isinstance(
-                    classified, IdentityMismatchError
-                ):
-                    self._recovery.delay_s = min(
-                        self._config.reconnect_max_delay_s,
-                        max(
-                            self._config.reconnect_initial_delay_s,
-                            self._recovery.delay_s * 2,
-                        ),
-                    )
-                    self._recovery.due_at_s = (
-                        self._clock.monotonic() + self._recovery.delay_s
-                    )
-                else:
-                    self._recovery.due_at_s = None
-                self._performing_recovery = False
-                self._recovery.started_at_s = None
-                self._recovery.deadline_at_s = None
+                    self._recovery_ticket = None
+                self._recovery.finish(
+                    self._clock.monotonic(),
+                    False,
+                    not isinstance(classified, IdentityMismatchError),
+                    self._config.reconnect_max_delay_s,
+                )
         else:
             with self._control_lock:
-                self._recovery.delay_s = self._config.reconnect_initial_delay_s
-                self._recovery.due_at_s = None
-                ticket = self._recovery.ticket
+                self._recovery.finish(
+                    self._clock.monotonic(),
+                    True,
+                    False,
+                    self._config.reconnect_max_delay_s,
+                )
+                ticket = self._recovery_ticket
                 if ticket is not None:
                     ticket.succeed()
-                    self._recovery.ticket = None
-                self._performing_recovery = False
-                self._recovery.started_at_s = None
-                self._recovery.deadline_at_s = None
+                    self._recovery_ticket = None
         return self._make_runner()
 
     def _initialize_recovery(self, runner: TransactionRunner) -> None:
@@ -1169,7 +1561,14 @@ class DeviceActor:
                 # Reuse the transport and runner so neither shared-channel peers
                 # nor device settling deadlines are reset for a lost reply.
                 self._reject_failed_initialization(error)
-                if attempt == limit:
+                quiet_s = self._recovery.retry_quiet(
+                    attempt,
+                    limit,
+                    self._config.recovery_retry_delay_s,
+                    error.response_timeout_s,
+                    error.late_response_guard_s,
+                )
+                if quiet_s is None:
                     raise TimeoutError(
                         f"recovery failed after {attempt}/{limit} initialization "
                         f"attempts: {error}",
@@ -1181,11 +1580,6 @@ class DeviceActor:
                 # The terminal error is recorded once by the outer lifecycle
                 # boundary; only intermediate failures need recording here.
                 self._metrics.record_error(self._classify(error, "recover"))
-                quiet_s = max(
-                    self._config.recovery_retry_delay_s,
-                    error.response_timeout_s,
-                    error.late_response_guard_s,
-                )
                 _LOGGER.warning(
                     "%s recovery attempt %d/%d timed out: %s; "
                     "waiting for %.3f s of quiet before retry",
@@ -1201,6 +1595,7 @@ class DeviceActor:
         """Close every admission gate and discard a partial baseline."""
 
         self._state.mark_not_ready()
+        self._end_native(error)
         not_ready = DeviceNotReadyError(
             "connection generation did not initialize",
             operation=error.operation,
@@ -1223,7 +1618,7 @@ class DeviceActor:
 
     def _recovery_requested(self) -> bool:
         with self._control_lock:
-            ticket = self._recovery.ticket
+            ticket = self._recovery_ticket
             return (
                 not self._performing_recovery
                 and ticket is not None
@@ -1232,20 +1627,13 @@ class DeviceActor:
 
     def _auto_recovery_due(self) -> bool:
         with self._control_lock:
-            due = self._recovery.due_at_s
-            performing = self._performing_recovery
-        return (
-            self._config.auto_reconnect
-            and not performing
-            and due is not None
-            and due <= self._clock.monotonic()
-        )
+            return self._recovery.ready(self._clock.monotonic())
 
     def _recovery_deadline(self) -> float | None:
-        if not self._config.auto_reconnect or self._can_reconfiguring.is_set():
+        if self._can_reconfiguring.is_set():
             return None
         with self._control_lock:
-            return None if self._performing_recovery else self._recovery.due_at_s
+            return self._recovery.next_attempt()
 
     def _make_runner(
         self,

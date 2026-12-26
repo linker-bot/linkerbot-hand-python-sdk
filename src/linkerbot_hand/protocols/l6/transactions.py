@@ -11,6 +11,7 @@ from ...capabilities.types import (
     DeviceCapabilities,
     TelemetrySemantic,
 )
+from .._native import classic
 from ..base import ProtocolTransaction
 from ..common.classic_can import classic_route
 from ..common.classic_management import (
@@ -106,12 +107,12 @@ class L6ProtocolBackend(ClassicSixAxisBackend):
                 # with the previous settings. Any zero may return a joint to
                 # position mode, including mixed-mode vectors. Guard both sides
                 # of the transition without gating on a firmware version.
-                settle_s = 0.15 if 0 in values else 0.02
+                before_s, settle_s = classic.l6_torque_delays(values)
                 transaction = replace(
                     transaction,
-                    pre_dispatch_delay_s=0.02,
+                    pre_dispatch_delay_s=before_s,
                     post_dispatch_delay_s=settle_s,
-                    estimated_duration_s=0.02 + settle_s + 0.005,
+                    estimated_duration_s=before_s + settle_s + 0.005,
                 )
             return transaction
         return super().command_transaction(semantic, values, capabilities)

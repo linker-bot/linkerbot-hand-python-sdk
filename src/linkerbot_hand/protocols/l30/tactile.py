@@ -6,6 +6,7 @@ from ...api._readings import TactileMatrix
 from ...api.enums import DataOrigin
 from ...api.errors import ProtocolError, UnsupportedOperationError
 from ...capabilities.types import DeviceCapabilities, TelemetrySemantic
+from .._native import fd
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from .codec import (
     PARENT_TACTILE,
@@ -56,7 +57,7 @@ def _finger_transaction(
     next_transaction: ProtocolTransaction | None,
 ) -> ProtocolTransaction:
     subcommand = finger_index + 1
-    fragments: dict[int, bytes] = {}
+    native = fd.L30Tactile()
 
     def consume(message: object) -> ResponseProgress:
         data = matching_response_data(
@@ -69,14 +70,14 @@ def _finger_transaction(
         )
         if data is None:
             return ResponseProgress(matched=False)
-        sequence, fragment = decode_tactile_fragment(data)
-        previous = fragments.get(sequence)
-        if previous is not None and previous != fragment:
-            raise ProtocolError("L30 tactile fragment conflicts with a duplicate")
-        fragments[sequence] = fragment
-        if len(fragments) != 2:
+        try:
+            raw = native.offer(data)
+        except ValueError as error:
+            # Restore the public status / framing error on an invalid frame.
+            decode_tactile_fragment(data)
+            raise ProtocolError(str(error)) from error
+        if raw is None:
             return ResponseProgress(matched=True)
-        raw = fragments[0] + fragments[1]
         if len(raw) != TACTILE_LENGTH:
             raise ProtocolError("L30 tactile matrix length is not 72 bytes")
         matrices[finger_index] = _matrix(_FINGERS[finger_index], raw)

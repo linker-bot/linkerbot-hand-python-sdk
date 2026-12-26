@@ -2,33 +2,18 @@
 
 from dataclasses import dataclass
 
+from linkerbot_transport import _native
+
 from .errors import ValidationError
 
-NOMINAL_BITRATES = (
-    1_000_000,
-    800_000,
-    500_000,
-    400_000,
-    250_000,
-    200_000,
-    125_000,
-    100_000,
-)
-DATA_BITRATES = (
-    8_000_000,
-    5_000_000,
-    4_000_000,
-    3_000_000,
-    2_000_000,
-    1_000_000,
-    800_000,
-    500_000,
-    400_000,
-    250_000,
-    200_000,
-    125_000,
-    100_000,
-)
+try:
+    NOMINAL_BITRATES = _native.hand_fd.hop_nominal_bitrates
+    DATA_BITRATES = _native.hand_fd.hop_data_bitrates
+except AttributeError as exc:
+    raise ImportError(
+        "linkerbot-hand requires a full linkerbot-transport[all]>=2.0.0,<3 "
+        "wheel with HOP support. Install matching Hand and Transport wheels."
+    ) from exc
 
 
 @dataclass(frozen=True, slots=True)

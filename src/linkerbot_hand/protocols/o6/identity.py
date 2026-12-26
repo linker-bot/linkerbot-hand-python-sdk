@@ -18,7 +18,6 @@ def o6_identity_transaction(
     return basic_classic_identity_transaction(
         capabilities,
         public_model="O6",
-        factory_models=("LHO6",),
     )
 
 

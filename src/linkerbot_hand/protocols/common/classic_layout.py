@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import can
 
 from linkerbot_transport import CANRouteKey
 
 from ...api.errors import ProtocolError, ValidationError
+from .._native import classic
 from .classic_can import build_classic_message, matching_data
+
+
+def sdk_layouts(profile) -> tuple[ClassicObjectLayout, ...]:
+    count, *groups = profile
+    return tuple(
+        ClassicObjectLayout(count, tuple(ClassicFrameLayout(*frame) for frame in group))
+        for group in groups
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +85,12 @@ class ClassicObjectLayout:
             raise ProtocolError(
                 f"classic object requires {self.channel_count} protocol values"
             )
+        code = _sdk_code(self)
+        if code is not None:
+            return tuple(
+                build_classic_message(route, data)
+                for data in classic.encode(route.arbitration_id, code, values)
+            )
         return tuple(
             build_classic_message(
                 route,
@@ -89,10 +105,24 @@ class ClassicObjectLayout:
     def query(self, route: CANRouteKey) -> tuple[can.Message, ...]:
         """Build one query frame for every fragment of this object."""
 
+        code = _sdk_code(self)
+        if code is not None:
+            return tuple(
+                build_classic_message(route, data)
+                for data in classic.query(route.arbitration_id, code)
+            )
         return tuple(
             build_classic_message(route, bytes((frame.opcode,)))
             for frame in self.frames
         )
+
+
+@lru_cache(maxsize=32)
+def _sdk_code(layout: ClassicObjectLayout) -> int | None:
+    code = layout.frames[0].opcode
+    if classic.layout(code) == tuple((f.opcode, f.slots) for f in layout.frames):
+        return code
+    return None
 
 
 class ClassicObjectAssembler:
@@ -101,6 +131,10 @@ class ClassicObjectAssembler:
     def __init__(self, *, route: CANRouteKey, layout: ClassicObjectLayout) -> None:
         self._route = route
         self._layout = layout
+        code = _sdk_code(layout)
+        self._assembler = (
+            classic.Assembler(route.arbitration_id, code) if code is not None else None
+        )
         self._frame_by_opcode = {value.opcode: value for value in layout.frames}
         self._values: dict[int, tuple[int, ...]] = {}
 
@@ -118,6 +152,12 @@ class ClassicObjectAssembler:
             raise ProtocolError(
                 f"opcode 0x{frame.opcode:02X} response must contain {expected} bytes"
             )
+        if self._assembler is not None:
+            try:
+                raw = self._assembler.offer(data)
+            except ValueError as error:
+                raise ProtocolError(str(error)) from error
+            return True, None if raw is None else tuple(raw)
         payload = tuple(data[1:])
         previous = self._values.get(frame.opcode)
         if previous is not None and previous != payload:

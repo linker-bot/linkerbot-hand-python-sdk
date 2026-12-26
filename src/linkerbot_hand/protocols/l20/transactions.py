@@ -44,6 +44,15 @@ class L20ProtocolBackend(ClassicMultiAxisBackend):
             self._tactile.reset()
         return super().identity_transaction(capabilities)
 
+    @property
+    def sensor_metadata_ready(self) -> bool:
+        return self._tactile.profile_known
+
+    def replay_force_probe(
+        self, capabilities: DeviceCapabilities
+    ) -> ProtocolTransaction:
+        return self._tactile.transaction(capabilities, replay_probe=True)
+
     def sensor_info_transaction(
         self, capabilities: DeviceCapabilities
     ) -> ProtocolTransaction | SensorInfoResult:

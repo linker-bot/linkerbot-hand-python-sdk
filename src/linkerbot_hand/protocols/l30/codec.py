@@ -4,33 +4,36 @@ from __future__ import annotations
 
 from ...api._readings import RawNumber
 from ...api.errors import DeviceFaultError, ProtocolError
+from .._native import fd
 
-JOINT_COUNT = 17
-PARENT_CONTROL = 0x1
-PARENT_TACTILE = 0x2
-PARENT_CONFIG = 0x3
-PARENT_QUERY = 0x5
-
-SUB_POSITION = 0x01
-SUB_CURRENT_LIMIT = 0x02
-SUB_CURRENT = 0x02
-SUB_SPEED = 0x03
-SUB_TEMPERATURE = 0x04
-SUB_FAULT = 0x05
-SUB_ENABLE = 0x07
-SUB_DISABLE = 0x08
-SUB_CONFIG_UNLOCK = 0x01
-SUB_DEVICE_INFO = 0x02
-SUB_PRODUCT_CODE = 0x03
-SUB_CALIBRATE = 0x05
-
-DEVICE_INFO_LENGTH = 18
-TACTILE_ROWS = 12
-TACTILE_COLUMNS = 6
-TACTILE_LENGTH = TACTILE_ROWS * TACTILE_COLUMNS
-TACTILE_FIRST_LENGTH = 61
-TACTILE_SECOND_LENGTH = 11
-CONFIG_UNLOCK_PASSWORD = bytes.fromhex("12 34 56 78 9A BC")
+(
+    PARENT_CONTROL,
+    PARENT_TACTILE,
+    PARENT_CONFIG,
+    PARENT_QUERY,
+    SUB_POSITION,
+    SUB_CURRENT_LIMIT,
+    SUB_CURRENT,
+    SUB_SPEED,
+    SUB_TEMPERATURE,
+    SUB_FAULT,
+    SUB_ENABLE,
+    SUB_DISABLE,
+    SUB_CONFIG_UNLOCK,
+    SUB_DEVICE_INFO,
+    SUB_PRODUCT_CODE,
+    SUB_CALIBRATE,
+) = fd.l30_control
+(
+    JOINT_COUNT,
+    DEVICE_INFO_LENGTH,
+    TACTILE_ROWS,
+    TACTILE_COLUMNS,
+    TACTILE_LENGTH,
+    TACTILE_FIRST_LENGTH,
+    TACTILE_SECOND_LENGTH,
+) = fd.l30_shape
+CONFIG_UNLOCK_PASSWORD = fd.l30_control_sequence("calibrate")[1][3]
 
 _STATUS_MESSAGES = {
     0x10: "DLC or data length mismatch",
@@ -69,22 +72,26 @@ def encode_u16_vector(values: tuple[RawNumber, ...]) -> bytes:
 def decode_i16_response(data: bytes) -> tuple[int, ...]:
     """Decode a status-checked, padded 17-value signed response."""
 
-    payload = decode_response_payload(data, expected_length=JOINT_COUNT * 2)
-    return tuple(
-        int.from_bytes(payload[offset : offset + 2], "big", signed=True)
-        for offset in range(0, len(payload), 2)
-    )
+    _validate_response(data, JOINT_COUNT * 2)
+    return fd.l30_decode(data, False)
 
 
 def decode_u8_response(data: bytes) -> tuple[int, ...]:
     """Decode a status-checked, padded 17-value byte response."""
 
-    return tuple(decode_response_payload(data, expected_length=JOINT_COUNT))
+    _validate_response(data, JOINT_COUNT)
+    return fd.l30_decode(data, True)
 
 
 def decode_response_payload(data: bytes, *, expected_length: int) -> bytes:
     """Validate a single-frame response and return only declared useful bytes."""
 
+    _validate_response(data, expected_length)
+    return fd.l30_response(data, expected_length)
+
+
+def _validate_response(data: bytes, expected_length: int) -> None:
+    # Retain Python's error types and precedence for malformed frames.
     if not isinstance(data, bytes) or len(data) < 3:
         raise ProtocolError("L30 response is too short for its status header")
     if data[1] != 0:
@@ -102,7 +109,6 @@ def decode_response_payload(data: bytes, *, expected_length: int) -> bytes:
             f"L30 response declares {expected_length} bytes but only "
             f"{max(0, len(data) - 3)} are present"
         )
-    return data[3:end]
 
 
 def decode_ascii_response(data: bytes) -> tuple[str, bytes]:
@@ -162,7 +168,7 @@ def _encode_vector(
     normalized = tuple(int(value) for value in values)
     if any(value < minimum or value > maximum for value in normalized):
         raise ProtocolError(f"L30 vector values must be within {minimum}..{maximum}")
-    return b"".join(value.to_bytes(2, "big", signed=signed) for value in normalized)
+    return fd.l30_i16(normalized) if signed else fd.l30_u16(normalized)
 
 
 def _raise_for_status(status: int) -> None:

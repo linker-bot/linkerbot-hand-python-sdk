@@ -12,6 +12,7 @@ from ...capabilities.types import (
     DeviceCapabilities,
     TelemetrySemantic,
 )
+from .._native import baseline
 from ..base import ProtocolTransaction, SamplePayload
 from .codec import (
     PARENT_CONFIG,
@@ -35,7 +36,7 @@ from .identity import l30_identity_transaction
 from .operations import operation_transaction
 from .telemetry import read_transaction as build_read_transaction
 
-_BASELINE = (TelemetrySemantic.ANGLES, TelemetrySemantic.FAULTS)
+_BASELINE = baseline("L30")
 _READ_ROUTES = (
     (PARENT_CONFIG, SUB_DEVICE_INFO),
     (PARENT_CONFIG, SUB_PRODUCT_CODE),

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from linkerbot_transport import _native
+
 from ...api._readings import RawNumber
 from ...api.enums import DataOrigin, HandSide
 from ...api.errors import ProtocolError, UnsupportedOperationError
 from ...capabilities.types import CommandSemantic, DeviceCapabilities, TelemetrySemantic
+from .._native import fd
 from ..base import ProtocolTransaction, ResponseProgress, SamplePayload
 from .backend import HOPBackend
 from .framing import (
@@ -18,40 +21,8 @@ from .objects import decode_fault_statuses
 from .response import HOPRangeAssembler
 
 # The order here is public API order, independent of logical wire position.
-POSITIONS = (10, 5, 11, 12, 13, 14)
-_READS = {
-    TelemetrySemantic.ANGLES: (0x01, False),
-    TelemetrySemantic.MEASURED_SPEEDS: (0x02, False),
-    TelemetrySemantic.CONFIGURED_SPEEDS: (0x02, True),
-    TelemetrySemantic.CONFIGURED_ACCELERATIONS: (0x03, True),
-    TelemetrySemantic.CURRENTS: (0x04, False),
-    TelemetrySemantic.CURRENT_LIMITS: (0x04, True),
-    TelemetrySemantic.VOLTAGES: (0x05, False),
-    TelemetrySemantic.TORQUES: (0x06, False),
-    TelemetrySemantic.TORQUES_LIMITS: (0x06, True),
-    TelemetrySemantic.TEMPERATURES: (0x07, False),
-    TelemetrySemantic.MOTION_TIMES: (0x08, True),
-    TelemetrySemantic.STALL_DETECTION_TIMES: (0x09, True),
-    TelemetrySemantic.STALL_THRESHOLDS: (0x0A, True),
-    TelemetrySemantic.STALL_HOLD_CURRENTS: (0x0B, True),
-    TelemetrySemantic.FAULTS: (0x0C, False),
-    TelemetrySemantic.POSITION_KP: (0x21, True),
-    TelemetrySemantic.POSITION_KD: (0x23, True),
-}
-_COMMANDS = {
-    CommandSemantic.ANGLES: (0x01, False),
-    CommandSemantic.SPEEDS: (0x02, True),
-    CommandSemantic.ACCELERATIONS: (0x03, True),
-    CommandSemantic.CURRENT_LIMITS: (0x04, True),
-    CommandSemantic.TORQUES: (0x06, False),
-    CommandSemantic.TORQUES_LIMITS: (0x06, True),
-    CommandSemantic.MOTION_TIMES: (0x08, True),
-    CommandSemantic.STALL_DETECTION_TIMES: (0x09, True),
-    CommandSemantic.STALL_THRESHOLDS: (0x0A, True),
-    CommandSemantic.STALL_HOLD_CURRENTS: (0x0B, True),
-    CommandSemantic.POSITION_KP: (0x21, True),
-    CommandSemantic.POSITION_KD: (0x23, True),
-}
+POSITIONS = fd.hop_six_positions
+_COMMANDS, _READS = fd.hop_six_profile()
 
 
 def vector_transaction(
@@ -62,22 +33,36 @@ def vector_transaction(
     *,
     semantic: TelemetrySemantic | None = None,
     values: tuple[RawNumber, ...] | None = None,
-) -> ProtocolTransaction:
+    ranges: list[bytes] | None = None,
+) -> ProtocolTransaction | SamplePayload:
     """Use one FD range, or classic ranges fitting whole values in five bytes."""
-    width = 2 if main_index in (0x21, 0x23) else 1
-    received: dict[int, int] = {}
-    if addressing.can_fd:
-        spans = ((5, 10),)
-    else:
-        per_frame = 5 // width
-        spans = tuple(
-            (offset, min(per_frame, start + count - offset))
-            for start, count in ((5, 1), (10, 5))
-            for offset in range(start, start + count, per_frame)
-        )
+
+    def sample(raw: tuple[int, ...]) -> SamplePayload:
+        return SamplePayload(
+            semantic=semantic,
+            raw=raw,
+            origin=DataOrigin.DEVICE_COMMAND_FEEDBACK
+            if values is not None
+            else DataOrigin.DEVICE_CONFIG_RESPONSE
+            if rts
+            else DataOrigin.DEVICE_RESPONSE,
+            fault_statuses=decode_fault_statuses(raw)
+            if semantic is TelemetrySemantic.FAULTS
+            else (),
+        )._with_checked_range(capabilities)
+
+    if ranges is not None:
+        return sample(fd.hop_six_collect(main_index, rts, addressing.can_fd, ranges))
+    width = fd.hop_six_width(main_index)
+    received = bytearray(10 * width)
+    encoded = b""
+    if values is not None:
+        encoded = fd.hop_six_encode(values, width)
+    spans = fd.hop_six_spans(width, addressing.can_fd)
 
     def stage(index: int) -> ProtocolTransaction:
         start, count = spans[index]
+        offset = (start - 5) * width
         assembler = HOPRangeAssembler(
             main_index,
             sub_index=start * width,
@@ -96,12 +81,7 @@ def vector_transaction(
                 can_fd=addressing.can_fd,
             )
         else:
-            payload = b"".join(
-                int(values[POSITIONS.index(pos)] if pos in POSITIONS else 0).to_bytes(
-                    width, "little"
-                )
-                for pos in range(start, start + count)
-            )
+            payload = encoded[offset : offset + count * width]
             message = build_write_message(
                 main_index,
                 sub_index=start * width,
@@ -116,30 +96,10 @@ def vector_transaction(
             matched, complete = assembler.consume(message)
             if complete is None:
                 return ResponseProgress(matched=matched)
-            received.update(
-                (
-                    start + n,
-                    int.from_bytes(complete[n * width : (n + 1) * width], "little"),
-                )
-                for n in range(count)
-            )
+            received[offset : offset + count * width] = complete
             result = None
             if index == len(spans) - 1 and semantic is not None:
-                raw = tuple(received[pos] for pos in POSITIONS)
-                result = SamplePayload(
-                    semantic=semantic,
-                    raw=raw,
-                    origin=DataOrigin.DEVICE_COMMAND_FEEDBACK
-                    if values is not None
-                    else (
-                        DataOrigin.DEVICE_CONFIG_RESPONSE
-                        if rts
-                        else DataOrigin.DEVICE_RESPONSE
-                    ),
-                    fault_statuses=decode_fault_statuses(raw)
-                    if semantic is TelemetrySemantic.FAULTS
-                    else (),
-                )._with_checked_range(capabilities)
+                result = sample(fd.hop_six_decode(bytes(received), width))
             return ResponseProgress(
                 matched=True,
                 complete=True,
@@ -156,9 +116,7 @@ def vector_transaction(
             response_consumer=consume,
             response_acknowledges_command=values is not None,
             late_response_guard_s=0.01,
-            next_transaction_factory=(lambda: stage(index + 1))
-            if index + 1 < len(spans)
-            else None,
+            next_transaction=stage(index + 1) if index + 1 < len(spans) else None,
         )
 
     return stage(0)
@@ -176,13 +134,19 @@ class HOPSixAxisBackend(HOPBackend):
         brs: bool = False,
         can_fd: bool = True,
     ) -> None:
+        if request_id is None:
+            # Resolve metadata without opening a session or taking over user I/O.
+            request_id = _native.HandRuntimeConfig(
+                model, side.value, "hop", "metadata", can_fd, None
+            ).request_id
         super().__init__(
             side,
-            request_id=1 if request_id is None else request_id,
+            request_id=request_id,
             brs=brs,
             can_fd=can_fd,
         )
         self._model = model
+        self._legacy_hop_ack = _native.hand_profiles[model]["hop_l6"]
 
     def identity_transaction(
         self, capabilities: DeviceCapabilities
@@ -227,8 +191,12 @@ class HOPSixAxisBackend(HOPBackend):
         )
 
     def read_transaction(
-        self, semantic: TelemetrySemantic, capabilities: DeviceCapabilities
-    ) -> ProtocolTransaction:
+        self,
+        semantic: TelemetrySemantic,
+        capabilities: DeviceCapabilities,
+        *,
+        ranges: list[bytes] | None = None,
+    ) -> ProtocolTransaction | SamplePayload:
         if semantic is TelemetrySemantic.FORCE:
             return self.sensor_transaction(capabilities)
         if capabilities.telemetry_channel(semantic) is None or semantic not in _READS:
@@ -237,7 +205,7 @@ class HOPSixAxisBackend(HOPBackend):
             )
         mi, rts = _READS[semantic]
         return vector_transaction(
-            mi, rts, self._addressing, capabilities, semantic=semantic
+            mi, rts, self._addressing, capabilities, semantic=semantic, ranges=ranges
         )
 
     def operation_transaction(
@@ -249,7 +217,7 @@ class HOPSixAxisBackend(HOPBackend):
             )
         from .management import save_transaction
 
-        return save_transaction(self._addressing, legacy_ack=self._model == "L6")
+        return save_transaction(self._addressing, legacy_ack=self._legacy_hop_ack)
 
     def can_configuration_transaction(self) -> ProtocolTransaction:
         from .management import configuration_transaction
@@ -262,7 +230,7 @@ class HOPSixAxisBackend(HOPBackend):
         from .management import configuration_write
 
         return configuration_write(
-            self._addressing, sub_index, payload, legacy_brs=self._model == "L6"
+            self._addressing, sub_index, payload, legacy_brs=self._legacy_hop_ack
         )
 
 

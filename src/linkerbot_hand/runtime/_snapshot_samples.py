@@ -135,14 +135,6 @@ def validate_payload_shape(
                 raise ProtocolError("tactile sensor names do not match capability")
             if not any(sensor.metadata.available for sensor in payload.sensors):
                 raise ProtocolError("tactile payload has no available sensor")
-            if any(
-                sensor.metadata.available
-                and len(sensor.raw_data) != sensor.metadata.total_data_length
-                for sensor in payload.sensors
-            ):
-                raise ProtocolError(
-                    "tactile sensor data length does not match metadata"
-                )
             return
         expected = telemetry.shape
         if telemetry.max_matrix_cells is not None:

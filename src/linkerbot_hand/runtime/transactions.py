@@ -35,6 +35,7 @@ class TransactionWaiter:
     ) -> None:
         self.key = key
         self.start_sequence = start_sequence
+        self.started_at_s = clock.monotonic()
         self.deadline_s = deadline_s
         self._clock = clock
         self._cancel = cancel
@@ -263,6 +264,24 @@ class TransactionCoordinator:
             entry.in_flight = True
             return TransactionClaim(entry.key, entry.requested_by_poll)
 
+    def read_deadline(
+        self, claim: TransactionClaim, limit_s: float, now: float
+    ) -> float:
+        """Bind one round to current demand; later callers may need their own round."""
+        if claim.requested_by_poll:
+            return limit_s
+        with self._lock:
+            entry = self._entries.get(claim.key)
+            if entry is None:
+                return now
+            return min(limit_s, max((w.deadline_s for w in entry.waiters), default=now))
+
+    def is_claimed(self, key: Hashable) -> bool:
+        """Check whether a native completion consumed the actor's pending handoff."""
+        with self._lock:
+            entry = self._entries.get(key)
+            return entry is not None and entry.in_flight
+
     def has_pending(self, key: Hashable) -> bool:
         """Return whether one specific transaction can currently be claimed."""
 
@@ -271,7 +290,14 @@ class TransactionCoordinator:
             entry = self._entries.get(key)
             return entry is not None and not entry.in_flight
 
-    def complete(self, key: Hashable, result: object, *, sequence: int) -> None:
+    def complete(
+        self,
+        key: Hashable,
+        result: object,
+        *,
+        sequence: int,
+        collected_at_s: float | None = None,
+    ) -> None:
         """Complete timely callers predating the sample and retain later callers."""
 
         with self._lock:
@@ -285,7 +311,9 @@ class TransactionCoordinator:
             for waiter in entry.waiters:
                 if waiter.deadline_s <= completed_at:
                     expired.append(waiter)
-                elif waiter.start_sequence < sequence:
+                elif waiter.start_sequence < sequence and (
+                    collected_at_s is None or waiter.started_at_s <= collected_at_s
+                ):
                     completed.append(waiter)
                 else:
                     remaining.append(waiter)
@@ -306,16 +334,45 @@ class TransactionCoordinator:
         for waiter in completed:
             waiter.complete(result, sequence=sequence)
 
-    def fail(self, key: Hashable, error: HandError) -> None:
-        """Fail one coalesced transaction and all of its active callers."""
+    def fail(
+        self,
+        key: Hashable,
+        error: HandError,
+        *,
+        failed_at_s: float | None = None,
+        deadline_through_s: float | None = None,
+    ) -> None:
+        """Exclude newer callers when a native failure was queued for delivery."""
 
         if not isinstance(error, HandError):
             raise ValidationError("error must be HandError")
         with self._lock:
-            entry = self._entries.pop(key, None)
+            entry = self._entries.get(key)
             if entry is None:
                 return
-            waiters = tuple(entry.waiters)
+            # Waiters are timestamped and appended under this same lock.
+            if deadline_through_s is None:
+                end = len(entry.waiters)
+                if failed_at_s is not None:
+                    while end and entry.waiters[end - 1].started_at_s > failed_at_s:
+                        end -= 1
+                waiters, remaining = entry.waiters[:end], entry.waiters[end:]
+            else:
+                waiters, remaining = [], []
+                for waiter in entry.waiters:
+                    group = (
+                        waiters
+                        if waiter.deadline_s <= deadline_through_s
+                        else remaining
+                    )
+                    group.append(waiter)
+            if not remaining:
+                del self._entries[key]
+            else:
+                entry.waiters = remaining
+                entry.requested_by_poll = False
+                entry.in_flight = False
+                self._entries.move_to_end(key)
             self._waiter_count -= len(waiters)
         for waiter in waiters:
             waiter.fail(error)

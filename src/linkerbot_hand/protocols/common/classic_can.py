@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import can
 
@@ -11,11 +11,10 @@ from linkerbot_transport import CANRouteKey
 from ...api._device_info import VersionField
 from ...api.enums import HandSide
 from ...api.errors import IdentityMismatchError, ProtocolError, ValidationError
+from .._native import classic
 
-_LEFT_CAN_ID = 0x28
-_RIGHT_CAN_ID = 0x27
-_SERIAL_FRAGMENT_SIZE = 6
-_SERIAL_OFFSETS = (0, 6, 12, 18)
+_LEFT_CAN_ID = classic.left_can_id
+_RIGHT_CAN_ID = classic.right_can_id
 
 
 class ClassicIdentityConflictError(ProtocolError):
@@ -64,6 +63,13 @@ def matching_data(message: object, route: CANRouteKey) -> bytes | None:
     return bytes(message.data)
 
 
+def vector_request(
+    route: CANRouteKey, opcode: int, raw: tuple[int, ...] = ()
+) -> can.Message:
+    data = classic.frame(route.arbitration_id, opcode, raw)
+    return build_classic_message(route, data)
+
+
 def decode_u8_vector(
     message: object,
     *,
@@ -82,6 +88,14 @@ def decode_u8_vector(
     """
 
     data = matching_data(message, route)
+    if data is not None and 0 <= count <= 7:
+        try:
+            raw = classic.vector(data, opcode, count, strict)
+        except ValueError as error:
+            raise ProtocolError(
+                f"opcode 0x{opcode:02X} response must contain {count + 1} bytes"
+            ) from error
+        return None if raw is None else tuple(raw)
     if data is None or not data or data[0] != opcode:
         return None
     expected = count + 1
@@ -118,103 +132,26 @@ def parse_factory_identity(
 
     if not isinstance(product_code, str):
         raise ProtocolError("factory product code must be text")
-    normalized = product_code.strip().strip("\x00")
-    parts = tuple(part.strip() for part in normalized.split("-"))
-    if len(parts) < 4 or any(not value for value in parts[:4]):
-        raise ProtocolError("factory product code is incomplete")
-    expected_models = (
-        (expected_model,) if isinstance(expected_model, str) else expected_model
-    )
-    if not expected_models or any(
-        not isinstance(value, str) or not value for value in expected_models
+    expected = (expected_model,) if isinstance(expected_model, str) else expected_model
+    if not expected or any(
+        not isinstance(value, str) or not value for value in expected
     ):
         raise ValidationError("expected_model must contain factory model names")
-    normalized_models = tuple(value.upper() for value in expected_models)
-    if parts[0].upper() not in normalized_models:
-        raise IdentityMismatchError(
-            f"expected factory model {' or '.join(expected_models)}, got {parts[0]}"
+    try:
+        normalized, model, version, serial, variant, revision, code = (
+            classic.factory_identity(
+                product_code.strip().strip("\x00"),
+                expected,
+                getattr(configured_side, "value", ""),
+            )
         )
-    side = {"L": HandSide.LEFT, "R": HandSide.RIGHT}.get(parts[3].upper())
-    if side is None:
-        raise ProtocolError("factory product code has an unknown side")
-    if side is not configured_side:
-        raise IdentityMismatchError(
-            "factory product code side does not match the configured endpoint"
-        )
+    except classic.IdentityMismatch as error:
+        raise IdentityMismatchError(str(error)) from error
+    except classic.IdentityProtocol as error:
+        raise ProtocolError(str(error)) from error
     return FactoryIdentity(
-        product_code=normalized,
-        product_model=parts[0],
-        product_version=parts[1],
-        serial_number=parts[2],
-        side=side,
-        sensor_variant=(parts[4].upper() or None) if len(parts) > 4 else None,
-        sensor_revision=(parts[5] or None) if len(parts) > 5 else None,
-        factory_code=(parts[6].upper() or None) if len(parts) > 6 else None,
+        normalized, model, version, serial, configured_side, variant, revision, code
     )
-
-
-@dataclass(slots=True)
-class _SerialFragments:
-    fragments: dict[int, bytes] = field(default_factory=dict)
-    terminal_offset: int | None = None
-
-    def add(self, marker: int, payload: bytes) -> None:
-        offset = _serial_offset(marker)
-        if offset is None:
-            raise ProtocolError(
-                f"serial fragment marker 0x{marker:02X} is outside the "
-                f"{len(_SERIAL_OFFSETS)} fragments this SDK assembles, so factory "
-                f"codes longer than {_SERIAL_OFFSETS[-1] + _SERIAL_FRAGMENT_SIZE} "
-                "bytes are not supported"
-            )
-        if not 1 <= len(payload) <= _SERIAL_FRAGMENT_SIZE:
-            raise ProtocolError("serial fragment must contain 1..6 payload bytes")
-        previous = self.fragments.get(offset)
-        if previous is not None and previous != payload:
-            raise ClassicIdentityConflictError(
-                "serial fragment conflicts with a duplicate"
-            )
-        self.fragments[offset] = payload
-        # The code ends at the earliest terminator, so a later one must not push
-        # the boundary back out.
-        is_terminal = len(payload) < _SERIAL_FRAGMENT_SIZE or b"\x00" in payload
-        if is_terminal and (
-            self.terminal_offset is None or offset < self.terminal_offset
-        ):
-            self.terminal_offset = offset
-
-    @property
-    def complete(self) -> bool:
-        offsets = tuple(
-            offset for offset in _SERIAL_OFFSETS if offset in self.fragments
-        )
-        if offsets == _SERIAL_OFFSETS:
-            return True
-        if self.terminal_offset is None:
-            return False
-        expected = _SERIAL_OFFSETS[: self.terminal_offset // _SERIAL_FRAGMENT_SIZE + 1]
-        return offsets == expected
-
-    @property
-    def legacy_short_complete(self) -> bool:
-        """Return whether three contiguous full frames form an old L6 code."""
-
-        offsets = tuple(
-            offset for offset in _SERIAL_OFFSETS if offset in self.fragments
-        )
-        return offsets == _SERIAL_OFFSETS[:3]
-
-    def result(self, *, allow_legacy_short: bool = False) -> bytes:
-        if not self.complete and not (
-            allow_legacy_short and self.legacy_short_complete
-        ):
-            raise ProtocolError("serial response is incomplete")
-        data = b"".join(
-            self.fragments[offset]
-            for offset in _SERIAL_OFFSETS
-            if offset in self.fragments
-        )
-        return data.rstrip(b"\x00")
 
 
 class ClassicIdentityCollector:
@@ -228,68 +165,38 @@ class ClassicIdentityCollector:
         allow_short_product_code: bool = False,
     ) -> None:
         self._route = route
-        self._l6_pcb_format = l6_pcb_format
-        self._allow_short_product_code = allow_short_product_code
-        self._serial = _SerialFragments()
-        self._versions: dict[int, VersionField] = {}
+        self._native = classic.IdentityCollector(
+            l6_pcb_format, allow_short_product_code
+        )
+
+    def requests(self) -> tuple[bytes, ...]:
+        return self._native.requests()
 
     def offer(self, message: object) -> bool:
-        """Consume one identity frame and return whether it matched this transaction."""
-
         data = matching_data(message, self._route)
-        if data is None or not data:
+        if not data:
             return False
-        opcode = data[0]
-        if opcode == 0xC0:
-            if len(data) < 3:
-                raise ProtocolError("serial response must include marker and payload")
-            self._serial.add(data[1], data[2:])
-            return True
-        if opcode not in {0xC1, 0xC2, 0xC4}:
-            return False
-        self._store_version(opcode, data)
-        return True
+        try:
+            return self._native.offer(data)
+        except classic.SerialConflict as error:
+            raise ClassicIdentityConflictError(str(error)) from error
+        except ValueError as error:
+            raise ProtocolError(str(error)) from error
 
     @property
     def complete(self) -> bool:
-        """Return whether product code and all supported versions are complete."""
-
-        return self.product_code_complete and set(self._versions) == {0xC1, 0xC2, 0xC4}
+        return self._native.complete()
 
     @property
     def product_code_complete(self) -> bool:
-        """Return whether all product-code fragments have arrived."""
-
-        return self._serial.complete or self._short_product_code_complete()
+        return self._native.product_complete()
 
     @property
     def product_code_bytes(self) -> bytes:
-        """Return the exact assembled factory product code bytes."""
-
-        return self._serial.result(
-            allow_legacy_short=self._short_product_code_complete()
-        )
-
-    def _short_product_code_complete(self) -> bool:
-        if not self._serial.legacy_short_complete:
-            return False
-        data = self._serial.result(allow_legacy_short=True)
-        fields = data.split(b"-")
-        if self._l6_pcb_format:
-            # Legacy L6 omits the factory suffix. A newer code cut just after
-            # a separator is incomplete even when three full frames arrived.
-            return len(fields) in (6, 7) and all(field.strip() for field in fields)
-        if not self._allow_short_product_code:
-            return False
-        # LHT10 devices may send exactly 18 ASCII bytes without a terminal
-        # frame. Require all seven factory fields and the one-byte factory
-        # suffix, so a longer code missing its last frame is still incomplete.
-        return (
-            len(data) == 18
-            and len(fields) == 7
-            and all(fields)
-            and len(fields[-1]) == 1
-        )
+        try:
+            return self._native.product()
+        except ValueError as error:
+            raise ProtocolError(str(error)) from error
 
     def product_code(self) -> str:
         """Decode the complete factory product code as strict ASCII."""
@@ -306,46 +213,18 @@ class ClassicIdentityCollector:
         """Return a collected version field by its C1/C2/C4 opcode."""
 
         try:
-            return self._versions[opcode]
-        except KeyError as error:
+            raw = tuple(self._native.version(opcode))
+        except (TypeError, ValueError) as error:
             raise ProtocolError(
                 f"version response 0x{opcode:02X} is missing"
             ) from error
-
-    def _store_version(self, opcode: int, data: bytes) -> None:
-        if opcode == 0xC1 and self._l6_pcb_format:
-            if len(data) != 5 or data[1] != 0x01:
-                raise ProtocolError("L6 PCB version response has an invalid format")
-            raw = tuple(data[2:5])
-        else:
-            if len(data) != 4:
-                raise ProtocolError(
-                    f"version response 0x{opcode:02X} must contain four bytes"
-                )
-            raw = tuple(data[1:4])
-        version = VersionField(
+        return VersionField(
             raw=raw,
             text=".".join(str(value) for value in raw),
             major=raw[0],
             minor=raw[1],
             patch=raw[2],
         )
-        previous = self._versions.get(opcode)
-        if previous is not None and previous != version:
-            raise ProtocolError(
-                f"version response 0x{opcode:02X} conflicts with a duplicate"
-            )
-        self._versions[opcode] = version
-
-
-def _serial_offset(marker: int) -> int | None:
-    if type(marker) is not int:
-        return None
-    if 0 <= marker < len(_SERIAL_OFFSETS):
-        return marker * _SERIAL_FRAGMENT_SIZE
-    if marker in _SERIAL_OFFSETS:
-        return marker
-    return None
 
 
 __all__ = [

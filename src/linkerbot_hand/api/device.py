@@ -15,7 +15,6 @@ from ._force import merge_force_samples
 from ._force_names import FORCE_FIELDS, validate_force_field
 from ._projections import (
     project_force,
-    project_sample,
     project_validated_angles,
     project_validated_temperatures,
     validate_formats,
@@ -24,7 +23,7 @@ from ._projections import (
 from .can_configuration import CANConfiguration, bitrate_code, validate_can_id
 from .commands import CommandHandle
 from .device_info import DeviceInfo
-from .enums import SampleProjection
+from .enums import ProtocolKind
 from .errors import (
     DeviceNotReadyError,
     TimeoutError,
@@ -461,13 +460,46 @@ class HandDevice(_DeviceCore):
         Shared native streams are queried once; only selected fields are returned.
         Descriptor-based sensors also support xyz/xs/ys/zs/t when provided.
         xyz retains triples per point; xs/ys/zs are axis resultants, and t is
-        sensor temperature in degrees C. No Fn/FnS values are synthesized.
-        ``timeout`` covers queueing and all reads; a failed read raises without
-        returning a partial aggregate. A complete round is not a hardware latch.
+        sensor temperature in degrees C. ``fns`` is only supplied by the device
+        and is never calculated from the ``fn`` matrix.
+        ``timeout`` covers queueing and all reads. On L20Lite the default read
+        retains the matrix if the optional FnS query times out or is unsupported.
+        Explicit field requests still require every requested field. A complete
+        round is not a hardware latch.
         """
         deadline = monotonic() + _coerce_timeout(timeout)
         for name in fields:
             validate_force_field(name)
+        reader = getattr(self._runtime, "_read_native_force", None)
+        if reader is None:
+            requested, result = self._read_force_channels(fields, deadline)
+        else:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    "get_force total timeout expired", operation="get_force"
+                )
+            requested, result = reader(fields, remaining)
+        unsupported = set(result.unsupported_fields)
+        unsupported.update(
+            field.name
+            for field in self._get_profile().force_fields
+            if field.supported is False
+        )
+        unsupported.difference_update(field.name for field in result.fields)
+        if not fields and requested == FORCE_FIELDS:
+            requested = tuple(field.name for field in result.fields)
+        unsupported_fields = tuple(name for name in FORCE_FIELDS if name in unsupported)
+        if result.unsupported_fields != unsupported_fields:
+            result = replace(result, unsupported_fields=unsupported_fields)
+        view = project_force(
+            result, selected=requested, capabilities=self._get_profile()
+        )
+        assert view is not None
+        return view
+
+    def _read_force_channels(self, fields, deadline):
+        # Custom protocol backends expose one read() per physical channel.
         capabilities = self._get_profile()
         requested = tuple(dict.fromkeys(fields or default_force_fields(capabilities)))
         available_fields = {field.name: field for field in capabilities.force_fields}
@@ -505,15 +537,31 @@ class HandDevice(_DeviceCore):
         result: cached.ForceSample | None = None
         for semantic in queries:
             remaining = deadline - monotonic()
+            optional_scalar = (
+                not fields
+                and capabilities.model == "L20Lite"
+                and semantic is TelemetrySemantic.FORCE_FNS
+                and result is not None
+                and result.fn is not None
+            )
             if remaining <= 0:
+                if optional_scalar:
+                    break
                 raise TimeoutError(
                     "get_force total timeout expired",
                     operation="get_force",
                     model=capabilities.model,
                 )
-            sample = self._read_cached(
-                semantic, remaining, cached.ForceSample, operation="get_force"
-            )
+            if optional_scalar:
+                remaining = min(remaining, self._config.transaction_timeout_s or 0.1)
+            try:
+                sample = self._read_cached(
+                    semantic, remaining, cached.ForceSample, operation="get_force"
+                )
+            except (TimeoutError, UnsupportedOperationError, UnsupportedFirmwareError):
+                if optional_scalar:
+                    continue
+                raise
             result = merge_force_samples(result, sample)
         assert result is not None
         if (
@@ -537,49 +585,23 @@ class HandDevice(_DeviceCore):
                 operation="get_force",
                 model=capabilities.model,
             )
-        unsupported = set(result.unsupported_fields)
-        unsupported.update(
-            field.name
-            for field in self._get_profile().force_fields
-            if field.supported is False
-        )
-        unsupported.difference_update(field.name for field in result.fields)
-        if not fields and requested == FORCE_FIELDS:
-            requested = tuple(field.name for field in result.fields)
-        unsupported_fields = tuple(name for name in FORCE_FIELDS if name in unsupported)
-        if result.unsupported_fields != unsupported_fields:
-            result = replace(result, unsupported_fields=unsupported_fields)
-        view = project_force(
-            result, selected=requested, capabilities=self._get_profile()
-        )
-        assert view is not None
-        return view
+        return requested, result
 
     def get_normal_force_resultant(
         self,
         timeout: float,
     ) -> NormalForceResultantSample:
-        """Read five descriptor-based fingertips and return raw ``FnS`` values."""
+        """Read one device-reported ``fns`` value per fingertip, where supported."""
 
-        operation = "get_normal_force_resultant"
-        # The resultant comes from the descriptor tactile projection. Ask the
-        # capability rather than the model name: a second model gaining
-        # descriptor tactile must not require editing this method.
-        force = self._get_profile().telemetry_channel(TelemetrySemantic.FORCE)
-        if (
-            force is None
-            or force.payload_projection is not SampleProjection.TACTILE_DESCRIPTOR
-        ):
-            self._raise_unsupported(operation)
-        source = cached.NormalForceResultantSample.from_force_sample(
-            self._read_cached(
-                TelemetrySemantic.FORCE,
-                timeout,
-                cached.ForceSample,
-                operation=operation,
-            )
-        )
-        return project_sample(source, self._get_profile())
+        try:
+            force = self.get_force("fns", timeout=timeout)
+        except UnsupportedOperationError as error:
+            raise UnsupportedOperationError(
+                str(error) + "; the device does not expose FnS",
+                operation="get_normal_force_resultant",
+                model=self._get_profile().model,
+            ) from error
+        return NormalForceResultantSample.from_force_sample(force)
 
     def get_faults(self, timeout: float) -> FaultSample:
         """Read decoded fault_statuses in joint order; raw codes stay private."""
@@ -742,7 +764,9 @@ class HandDevice(_DeviceCore):
         new device with DeviceConfig(hop_request_id=...) to reconnect and verify.
         """
         validate_can_id(request_id)
-        self._write_can_configuration(0, request_id.to_bytes(2, "little"), timeout)
+        from ..protocols._native import fd
+
+        self._write_can_configuration(0, fd.encode_u16(request_id), timeout)
 
     def set_can_brs(self, enabled: bool, timeout: float = 1.0) -> None:
         """Send device-side BRS on/off, then close; stop polling first."""
@@ -760,8 +784,8 @@ class HandDevice(_DeviceCore):
             raise ValidationError("mode must be can or can_fd")
         capabilities = self._get_profile()
         if (
-            capabilities.model not in ("L6", "O6", "O30")
-            or capabilities.protocol.value != "hop"
+            capabilities.protocol is not ProtocolKind.HOP
+            or not capabilities.operations.write_can_configuration
         ):
             self._raise_unsupported("set_can_mode")
         if mode == "can" and self.get_can_configuration(timeout).brs:

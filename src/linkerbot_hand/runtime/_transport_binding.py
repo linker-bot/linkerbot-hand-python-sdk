@@ -10,10 +10,21 @@ from linkerbot_transport import (
     SendReceipt,
     TransportHealth,
     TransportLease,
+    TransportState,
+)
+from linkerbot_transport.can import CANTransport
+from linkerbot_transport.canfd import (
+    CANFDTransport,
+    PythonCANFDTransport,
+    SocketCANFDTransport,
 )
 from linkerbot_transport.errors import DeviceNotReadyError
+from linkerbot_transport.errors import (
+    UnsupportedOperationError as TransportUnsupportedError,
+)
+from linkerbot_transport.modbus import ModbusRTUTransport
 
-from ..api.errors import LifecycleError, ValidationError
+from ..api.errors import LifecycleError, UnsupportedOperationError, ValidationError
 from ._clock import RuntimeClock
 from ._transport_arbiter import (
     ARBITERS,
@@ -21,6 +32,81 @@ from ._transport_arbiter import (
     MessageBatch,
     MessageTransport,
 )
+
+
+def create_transport_binding(
+    transport: object,
+    *,
+    endpoint_id: Hashable,
+    fifo_capacity: int,
+    join_timeout_s: float,
+    clock: RuntimeClock,
+):
+    """Built-in CAN channels share a native runtime. Other protocols own their adapter."""
+    from ..discovery._minican import ClassicMiniCAN
+
+    classic_mini = isinstance(transport, ClassicMiniCAN)
+    descriptor = transport._transport if classic_mini else transport
+    if type(descriptor) in (
+        CANTransport,
+        CANFDTransport,
+        PythonCANFDTransport,
+        SocketCANFDTransport,
+    ):
+        try:
+            from linkerbot_transport.native import native_enabled
+
+            from ._native_binding import NativeBinding, device_descriptor
+
+            descriptor = device_descriptor(descriptor)
+            if native_enabled(descriptor):
+                return NativeBinding(
+                    descriptor,
+                    endpoint_id=endpoint_id,
+                    fifo_capacity=fifo_capacity,
+                    join_timeout_s=join_timeout_s,
+                    clock=clock,
+                    classic_mini=classic_mini,
+                )
+        except ModuleNotFoundError as error:
+            if error.name != "linkerbot_transport.native":
+                raise
+            raise ValidationError(
+                "CAN requires linkerbot-transport with native support"
+            ) from error
+        except TransportUnsupportedError as error:
+            raise UnsupportedOperationError(str(error), cause=error) from error
+    return TransportBinding(
+        transport,
+        endpoint_id=endpoint_id,
+        fifo_capacity=fifo_capacity,
+        join_timeout_s=join_timeout_s,
+        clock=clock,
+    )
+
+
+class _BorrowedModbusTransport:
+    """Give the Hand pool a lease without giving it the caller's serial port."""
+
+    def __init__(self, transport: ModbusRTUTransport) -> None:
+        self.get_health = transport.get_health
+        self.send = transport.send
+        self.subscribe_route = transport.subscribe_route
+        self.subscribe_routes = transport.subscribe_routes
+
+    def open(self) -> None:
+        if not self.get_health().connected:
+            raise DeviceNotReadyError(
+                "the caller must open or recover the borrowed RS485 transport"
+            )
+
+    def close(self) -> None:
+        pass
+
+    def recover(self) -> None:
+        # A logical Hand recovery may validate a healthy line but must not
+        # replace the caller's stream or interrupt other users of that port.
+        self.open()
 
 
 class TransportBinding:
@@ -59,6 +145,15 @@ class TransportBinding:
         self._transport_generation: int | None = None
         self._lock = threading.RLock()
 
+    def _pool_transport(self) -> MessageTransport:
+        transport = self._descriptor
+        if (
+            type(transport) is ModbusRTUTransport
+            and transport.get_health().state is not TransportState.CLOSED
+        ):
+            return cast(MessageTransport, _BorrowedModbusTransport(transport))
+        return transport
+
     def open(self) -> None:
         """Acquire one physical connection and its shared TX arbiter."""
 
@@ -72,7 +167,7 @@ class TransportBinding:
             # Acquire may retain an idle transport without returning a lease.
             # Keep its cleanup reachable even when open/recover raises.
             self._cleanup_pending = True
-            lease = TRANSPORT_POOL.acquire(self._key, lambda: self._descriptor)
+            lease = TRANSPORT_POOL.acquire(self._key, self._pool_transport)
             self._lease = lease
             self._cleanup_pending = False
             transport = lease.transport
@@ -137,6 +232,9 @@ class TransportBinding:
             lease.close()
             self._lease = None
             self._transport_generation = None
+
+    def check_recovery_allowed(self) -> None:
+        """The Python binding has no shared arm reset restrictions."""
 
     def recover(self) -> None:
         """Replace the transport generation and discard all pending batches."""

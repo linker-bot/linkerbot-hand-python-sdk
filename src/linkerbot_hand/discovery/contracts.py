@@ -406,8 +406,14 @@ class DiscoveryIdentity:
                 raise ValidationError("fingerprint must be hashable or None") from error
 
 
+class _NativeCandidateSlot:
+    # Discovery may attach the native endpoint without changing the public
+    # dataclass fields or retaining the pin when dataclasses.replace is used.
+    __slots__ = ("_native_candidate",)
+
+
 @dataclass(frozen=True, slots=True)
-class DiscoveryCandidate:
+class DiscoveryCandidate(_NativeCandidateSlot):
     """One responding endpoint and the evidence needed to open it explicitly."""
 
     channel: DiscoveryChannel
@@ -542,6 +548,9 @@ class DiscoveryCandidate:
         runtime_factory = partial(
             _default_runtime_factory,
             expected_fingerprint=self.identity.fingerprint,
+            native_identity=self.identity,
+            native_candidate=getattr(self, "_native_candidate", None),
+            native_node_id=self.address.node_id if model == "L30" else None,
             identity_context=f"{self.channel.provider}:{self.channel.name} "
             f"({self.address})",
         )
@@ -609,9 +618,6 @@ class DiscoveryCandidate:
                 runtime_factory=runtime_factory,
             )
         if model == "L30":
-            from ..capabilities.registry import get_declared_capabilities
-            from ..protocols.registry import create_protocol_backend
-
             node_id = self.address.node_id
             if node_id is None:
                 raise IncompleteIdentityError(
@@ -624,15 +630,12 @@ class DiscoveryCandidate:
                 if self.address.scheme == "l30_z_node_id"
                 else ProtocolKind.LEGACY
             )
-            capabilities = get_declared_capabilities(model, protocol=protocol)
-            backend = create_protocol_backend(capabilities, l30_node_id=node_id)
             return HandDevice(
                 clock=clock,
                 model=model,
                 protocol=protocol,
                 transport=self.transport.create_transport(),
                 config=config,
-                protocol_backend=backend,
                 runtime_factory=runtime_factory,
             )
         return HandDevice(

@@ -177,10 +177,11 @@ class ForceSampleBuilder:
                 if field.supported is False
             )
         return ForceSample(
-            raw=payload.raw,
-            tactile=payload.tactile,
-            sensors=payload.sensors,
             meta=meta,
+            matrix_shapes=tuple(
+                (matrix.rows, matrix.columns) for matrix in payload.tactile
+            ),
+            sensor_metadata=tuple(sensor.metadata for sensor in payload.sensors),
             fields=tuple(fields),
             unsupported_fields=unsupported,
             query_channel=query,

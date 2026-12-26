@@ -162,12 +162,15 @@ class RS485DiscoveryConfig:
     """Opt-in read-only Modbus discovery at one baudrate and bounded slave IDs.
 
     ``ports=None`` enumerates serial ports only when the rs485 backend is
-    explicitly selected. IDs default to L20=1, right=39, left=40; no broadcast.
+    explicitly selected. With no slave list, scan unicast IDs 1..247,
+    starting with 1, 39 and 40. The discovery time budget still applies.
     """
 
     ports: tuple[str, ...] | None = None
     baudrate: int = 115200
-    slave_ids: tuple[int, ...] = (1, 39, 40)
+    slave_ids: tuple[int, ...] = (1, 39, 40) + tuple(
+        address for address in range(2, 248) if address not in (39, 40)
+    )
 
     def __post_init__(self) -> None:
         if self.ports is not None and (

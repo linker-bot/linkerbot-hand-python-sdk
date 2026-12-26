@@ -19,6 +19,7 @@ from linkerbot_transport import (
     SendOutcome,
     SendResult,
     TransportState,
+    _native,
 )
 from linkerbot_transport import ClosedError as TransportClosedError
 from linkerbot_transport import DeviceNotReadyError as TransportNotReadyError
@@ -46,39 +47,14 @@ from ..protocols.common.classic_can import (
     ClassicIdentityCollector,
     ClassicIdentityConflictError,
     build_classic_message,
-    classic_route,
     matching_data,
-    parse_factory_identity,
 )
-from ..protocols.hop.framing import (
-    HOPAddressing,
-    matching_response_frame,
-)
-from ..protocols.hop.framing import (
-    build_read_message as build_hop_read,
-)
-from ..protocols.hop.framing import (
-    response_route as hop_response_route,
-)
-from ..protocols.hop.identity import identity_transaction as hop_identity_transaction
-from ..protocols.hop.objects import MI_PRODUCT_INFO
-from ..protocols.hop.response import HOPRangeAssembler
+from ..protocols.hop.identity import _identity_result as _hop_identity_result
 from ..protocols.l30.codec import PARENT_CONFIG, SUB_DEVICE_INFO, SUB_PRODUCT_CODE
 from ..protocols.l30.framing import build_request as build_l30_request
 from ..protocols.l30.framing import parse_can_id as parse_l30_can_id
 from ..protocols.l30.framing import response_route as l30_response_route
 from ..protocols.l30_z import framing as z_framing
-from ..protocols.o20.codec import (
-    REG_DEVICE_INFO,
-    device_id_for_side,
-)
-from ..protocols.o20.codec import (
-    build_read_message as build_o20_read,
-)
-from ..protocols.o20.codec import (
-    read_route as o20_read_route,
-)
-from ..protocols.o20.identity import o20_identity_transaction
 from ..protocols.registry import create_protocol_backend
 from . import _budget
 from ._classic_routes import (
@@ -103,19 +79,6 @@ from .errors import DiscoveryError, NoHandFoundError
 from .sources import PlatformDiscoverySource, _minicanfd_fallback, enumerate_source
 
 _CLASSIC_RESPONSE_GUARD_S = 0.02
-
-_CLASSIC_MODELS = {
-    "LHL6": "L6",
-    "LHO6": "O6",
-    "LHT10": "L20Lite",
-    # LHT20 is the current factory prefix. L25/LHL25 and LHG20 occur on
-    # deployed devices; every wire identifier maps to the public L20 profile.
-    "L20": "L20",
-    "LHT20": "L20",
-    "L25": "L20",
-    "LHL25": "L20",
-    "LHG20": "L20",
-}
 
 
 class _NoResponse(Exception):
@@ -280,11 +243,180 @@ def _probe_channel(
             failed = probe_modbus(source, channel, config, candidates, failures)
         elif wire is TransportKind.CAN_FD:
             failed = _probe_can_fd(source, channel, config, candidates, failures)
-        if failed or any(
-            c.channel == channel and c.status is DiscoveryStatus.VERIFIED
-            for c in candidates
-        ):
+        if failed or any(_wire_probe_finished(channel, c) for c in candidates):
             break
+
+
+def _wire_probe_finished(
+    channel: DiscoveryChannel, candidate: DiscoveryCandidate
+) -> bool:
+    if candidate.channel != channel:
+        return False
+    return candidate.status is DiscoveryStatus.VERIFIED or (
+        channel.provider == "socketcan"
+        and candidate.wire_protocol is TransportKind.CAN_FD
+        and candidate.address.scheme in {"hop_endpoint", "o30_hop_endpoint"}
+    )
+
+
+def _native_candidate(native, channel, wire, spec, brs):
+    """Project a verified endpoint; keep the native evidence for the subsequent open."""
+    from ..runtime._cpp_projection import ClockProjection, project_identity
+
+    address = DiscoveryAddress(*native.address)
+    data = native.identity
+    model = data["model"] if data["model"] not in ("", "Unknown", "unknown") else None
+    side = HandSide(data["side"]) if data["side"] in ("left", "right") else None
+    problems = tuple(DiscoveryProblem(*problem) for problem in native.problems)
+    fields = data["hop_fields"]
+    l30 = address.scheme in ("l30_node_id", "l30_z_node_id")
+    reported = None
+    if not native.verified and not fields:
+        candidate = _partial_candidate(
+            channel=channel,
+            wire_protocol=wire,
+            address=address,
+            transport=spec,
+            model=model,
+            side=HandSide.NOT_APPLICABLE if l30 else side,
+            problem=problems[0],
+            product_code=data["product_code"],
+            raw_identity=data["raw"] or None,
+        )
+    else:
+        if fields:
+            declared = get_declared_capabilities(
+                model,
+                side=side or HandSide.LEFT,
+                protocol=ProtocolKind.HOP,
+                transport_kind=wire,
+            )
+            result = _hop_identity_result(
+                declared,
+                {k: v[0] for k, v in fields.items()},
+                {k: v[1] for k, v in fields.items()},
+                data["reported_side"],
+                data["raw"],
+                product_code=data["product_code"],
+            )
+            reported = result.device_info.reported_side
+        elif wire is TransportKind.RS485:
+            from linkerbot_transport.modbus import ModbusRouteKey
+
+            from ..protocols.modbus.identity import identity_from_bytes
+
+            result = identity_from_bytes(
+                model, data["raw"], ModbusRouteKey(address.node_id)
+            )
+            if result is None:
+                raise ProtocolError("missing Modbus identity evidence")
+            reported = result.device_info.side
+        else:
+            torque = address.scheme == "l30_z_node_id"
+            declared = get_declared_capabilities(
+                model,
+                side=None if l30 else side,
+                protocol=ProtocolKind.L30_Z if torque else ProtocolKind.LEGACY,
+            )
+            info, profile = project_identity(data, declared, ClockProjection())
+            fingerprint = info.product_code
+            if l30:
+                reported = info.reported_side
+                fingerprint = (
+                    ("l30_z", address.node_id, reported.value, info.product_code)
+                    if torque
+                    else (0x13, info.serial_number, info.product_code)
+                )
+            result = IdentityResult(profile, info, fingerprint)
+        if native.verified:
+            candidate = _verified_candidate(
+                channel, wire, address, spec, result, reported_side=reported
+            )
+        else:
+            candidate = DiscoveryCandidate(
+                channel,
+                wire,
+                address,
+                DiscoveryStatus.PARTIAL,
+                _identity_from_result(result, side=None),
+                spec,
+                problems=problems,
+            )
+    if brs and wire is TransportKind.CAN_FD and address.scheme.endswith("hop_endpoint"):
+        candidate = replace(candidate, hop_brs=True)
+    object.__setattr__(candidate, "_native_candidate", native)
+    return candidate
+
+
+def _probe_builtin(source, channel, wire, transport, config, candidates, failures):
+    """Return None only for injected I/O. A failed native probe must never send twice."""
+    from linkerbot_transport import _native
+    from linkerbot_transport.native import NativeDevice, native_enabled
+
+    from ..runtime._cpp_projection import call
+    from ..runtime._cpp_runtime import _direct_serial
+    from ..runtime._native_binding import device_descriptor
+    from ._minican import ClassicMiniCAN
+
+    owner = None
+    serial_args = ()
+    if wire is TransportKind.RS485:
+        if not _direct_serial(transport):
+            return None
+        serial_args = (transport.pool_key,)
+    else:
+        if isinstance(transport, ClassicMiniCAN):
+            transport = transport._transport
+        descriptor = device_descriptor(transport)
+        if not native_enabled(descriptor):
+            return None
+        owner = NativeDevice(
+            descriptor,
+            identity="hand:discovery",
+            arm=False,
+            send_period_s=0,
+            fifo_capacity=config.route_queue_capacity,
+            join_timeout_s=1.0,
+        )
+    session = None
+    try:
+        session = owner._open_native_session() if owner is not None else None
+        endpoints, errors = call(
+            _native.discover_hand_endpoints,
+            session,
+            config,
+            channel,
+            wire.value,
+            _budget.remaining(config.total_timeout_s),
+            *serial_args,
+        )
+        spec = _transport_spec(source, channel, wire)
+        for endpoint in endpoints:
+            candidates.append(
+                _native_candidate(endpoint, channel, wire, spec, config.hop_brs)
+            )
+        for error in errors:
+            if _budget.expired() and (
+                error[1] == "scan_timeout" or error[:2] == ("scan", "timeout")
+            ):
+                continue  # _discover reports the shared scan deadline once.
+            failures.append(DiscoveryFailure(*error, channel, wire))
+        failed = bool(errors)
+    finally:
+        if owner is not None:
+            try:
+                owner.close()
+            except Exception as error:  # noqa: BLE001 - retain the failed-close cleanup
+                failed = True
+                _record_failure(
+                    failures,
+                    operation="close_native_probe_transport",
+                    error=error,
+                    channel=channel,
+                    wire_protocol=wire,
+                    cleanup=owner.close,
+                )
+    return failed
 
 
 def _probe_classic(
@@ -301,6 +433,11 @@ def _probe_classic(
     try:
         _budget.remaining(config.total_timeout_s)
         transport = source.create_transport(channel, TransportKind.CAN)
+        native = _probe_builtin(
+            source, channel, TransportKind.CAN, transport, config, candidates, failures
+        )
+        if native is not None:
+            return native
         _open_transport(transport)
         mode_initialization = False
         for attempt, request_route in enumerate(
@@ -344,9 +481,7 @@ def _probe_classic(
             c.channel == channel and c.status is DiscoveryStatus.VERIFIED
             for c in candidates
         ):
-            _probe_hop(
-                source, channel, transport, config, candidates, failures, can_fd=False
-            )
+            _probe_hop(source, channel, transport, config, candidates, can_fd=False)
     except Exception as error:  # noqa: BLE001 - discovery source boundary
         # A mode-specific construction/open failure is isolated from the next
         # explicitly requested wire mode. Once the mode is open, a dead link
@@ -439,46 +574,13 @@ def _classic_product_candidate(
         else:
             raw = collector.product_code_bytes
             product_code = collector.product_code()
-            model = _classic_model(product_code)
-            fields = product_code.split("-")
-            if len(fields) > 3:
-                side = {"L": HandSide.LEFT, "R": HandSide.RIGHT}.get(
-                    fields[3].strip().upper()
+            model, side_name, product_code, code, detail = (
+                _native.hand_classic.classify_product(
+                    product_code, route.arbitration_id
                 )
-            if model is None:
-                problem = DiscoveryProblem(
-                    "unknown_model",
-                    f"unrecognized classic product code {product_code!r}",
-                )
-            elif side is None:
-                problem = DiscoveryProblem(
-                    "malformed_identity", "classic product code has no valid hand side"
-                )
-            else:
-                product_code = parse_factory_identity(
-                    product_code,
-                    expected_model=tuple(
-                        prefix
-                        for prefix, public in _CLASSIC_MODELS.items()
-                        if public == model
-                    ),
-                    configured_side=side,
-                ).product_code
-                if route not in CLASSIC_DEFAULT_ROUTES:
-                    problem = DiscoveryProblem(
-                        "unsupported_address",
-                        "classic control supports only the default 0x27/0x28 addresses",
-                    )
-                elif route != classic_route(side):
-                    problem = DiscoveryProblem(
-                        "identity_mismatch",
-                        "product code side disagrees with the responding CAN address",
-                    )
-                else:
-                    problem = DiscoveryProblem(
-                        "identity_pending",
-                        "complete classic identity needs verification",
-                    )
+            )
+            side = HandSide(side_name) if side_name is not None else None
+            problem = DiscoveryProblem(code, detail)
     except ClassicIdentityConflictError as error:
         problem = DiscoveryProblem("address_collision", str(error))
     except HandError as error:
@@ -560,14 +662,13 @@ def _probe_can_fd(
     candidates: list[DiscoveryCandidate],
     failures: list[DiscoveryFailure],
 ) -> bool:
-    compatible_o20 = _channel_matches_model(channel, "O20", HandSide.LEFT)
     compatible_l30 = _channel_matches_model(channel, "L30", None)
     # HOP device bitrates are configurable; probe at the adapter's already
     # selected timing without retuning it or assuming the factory default.
     compatible_hop = (
         channel.nominal_bitrate is None or channel.nominal_bitrate in NOMINAL_BITRATES
     )
-    if not any((compatible_o20, compatible_l30, compatible_hop)):
+    if not (compatible_l30 or compatible_hop):
         return False
     transport: object | None = None
     failed = False
@@ -575,20 +676,24 @@ def _probe_can_fd(
     try:
         _budget.remaining(config.total_timeout_s)
         transport = source.create_transport(channel, TransportKind.CAN_FD)
+        native = _probe_builtin(
+            source,
+            channel,
+            TransportKind.CAN_FD,
+            transport,
+            config,
+            candidates,
+            failures,
+        )
+        if native is not None:
+            return native
         _open_transport(transport)
         mode_initialization = False
         probes = (
             (
-                "o20",
-                compatible_o20,
-                lambda: _probe_o20(source, channel, transport, config, candidates),
-            ),
-            (
                 "o30",  # Preserve the existing pre-identity diagnostic operation tag.
                 compatible_hop,
-                lambda: _probe_hop(
-                    source, channel, transport, config, candidates, failures
-                ),
+                lambda: _probe_hop(source, channel, transport, config, candidates),
             ),
             (
                 "l30",
@@ -618,10 +723,7 @@ def _probe_can_fd(
                 if _fatal_link_error(error, transport):
                     failed = True
                     break
-            if any(
-                c.channel == channel and c.status is DiscoveryStatus.VERIFIED
-                for c in candidates
-            ):
+            if any(_wire_probe_finished(channel, c) for c in candidates):
                 break
     except Exception as error:  # noqa: BLE001 - discovery source boundary
         failed = _fatal_link_error(error, transport, initializing=mode_initialization)
@@ -701,87 +803,6 @@ def _probe_transport_open(transport: object) -> bool:
     if not callable(get_health):
         return True
     return get_health().state is TransportState.OPEN
-
-
-def _probe_o20(
-    source: DiscoverySource,
-    channel: DiscoveryChannel,
-    transport: object,
-    config: DiscoveryConfig,
-    candidates: list[DiscoveryCandidate],
-) -> None:
-    endpoints = tuple(
-        (
-            side,
-            device_id_for_side(side),
-            o20_read_route(device_id_for_side(side), REG_DEVICE_INFO),
-        )
-        for side in (HandSide.LEFT, HandSide.RIGHT)
-    )
-    messages = _collect(
-        transport,
-        tuple(route for _, _, route in endpoints),
-        tuple(
-            build_o20_read(device_id, REG_DEVICE_INFO) for _, device_id, _ in endpoints
-        ),
-        config,
-    )
-    grouped = _group_by_route(messages)
-    spec = _transport_spec(source, channel, TransportKind.CAN_FD)
-    for side, device_id, route in endpoints:
-        responses = grouped.get(route, ())
-        if not responses:
-            continue
-        address = DiscoveryAddress(
-            scheme="o20_device_id",
-            request_id=route.arbitration_id,
-            response_id=route.arbitration_id,
-            is_extended_id=True,
-            node_id=device_id,
-        )
-        if len(responses) != 1:
-            candidates.append(
-                _partial_candidate(
-                    channel=channel,
-                    wire_protocol=TransportKind.CAN_FD,
-                    address=address,
-                    transport=spec,
-                    model="O20",
-                    side=side,
-                    problem=DiscoveryProblem(
-                        "address_collision",
-                        "multiple O20 DeviceInfo responses used the same device ID",
-                    ),
-                )
-            )
-            continue
-        capabilities = get_declared_capabilities("O20", side=side)
-        transaction = o20_identity_transaction(capabilities)
-        try:
-            progress = transaction.consume(responses[0])
-            result = _require_identity_progress(progress, transaction)
-        except HandError as error:
-            candidates.append(
-                _partial_candidate(
-                    channel=channel,
-                    wire_protocol=TransportKind.CAN_FD,
-                    address=address,
-                    transport=spec,
-                    model="O20",
-                    side=side,
-                    problem=_problem_from_error(error),
-                )
-            )
-        else:
-            candidates.append(
-                _verified_candidate(
-                    channel,
-                    TransportKind.CAN_FD,
-                    address,
-                    spec,
-                    result,
-                )
-            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1065,301 +1086,118 @@ def _probe_hop(
     transport: object,
     config: DiscoveryConfig,
     candidates: list[DiscoveryCandidate],
-    failures: list[DiscoveryFailure],
     *,
     can_fd: bool = True,
 ) -> None:
-    # Preserve existing probe IDs; identity, never the request ID, selects side.
-    for request_id in (
-        config.hop_request_ids
-        if config.hop_request_ids is not None
-        else config.o30_request_ids
-    ):
-        start = len(candidates)
-        _probe_hop_endpoint(
-            HOPAddressing(
+    discover = getattr(_native.hand_fd, "discover_hop", None)
+    if discover is None:
+        raise DiscoveryError(
+            "HOP discovery requires the matching linkerbot-transport native wheel"
+        )
+    from linkerbot_transport.routing import _MaskedCANRoute
+
+    wire = TransportKind.CAN_FD if can_fd else TransportKind.CAN
+    brs = can_fd and config.hop_brs
+
+    def exchange(request_id, response_id, response_mask, payload, consume):
+        broadcast = response_mask != 0x7FF
+        route = (
+            _MaskedCANRoute(response_id, False, response_mask)
+            if broadcast
+            else CANRouteKey(response_id, False)
+        )
+        request = (
+            CANFDMessage(
                 request_id,
-                request_id | 0x400,
-                config.hop_brs if can_fd else False,
-                can_fd,
-            ),
-            source,
-            channel,
-            transport,
-            config,
-            candidates,
-            failures,
+                payload,
+                is_extended_id=False,
+                frame_type=0x0C if brs else 0x04,
+            )
+            if can_fd
+            else can.Message(
+                arbitration_id=request_id,
+                data=payload,
+                is_extended_id=False,
+                check=True,
+            )
         )
 
-        for index in range(start, len(candidates)):
-            candidates[index] = replace(
-                candidates[index], hop_brs=config.hop_brs if can_fd else False
-            )
+        def accept(message):
+            if getattr(message, "is_extended_id", True):
+                return False
+            if can_fd:
+                if not isinstance(message, CANFDMessage):
+                    return False
+            elif (
+                not isinstance(message, can.Message)
+                or message.is_fd
+                or message.is_remote_frame
+                or message.is_error_frame
+            ):
+                return False
+            return consume(message.arbitration_id, bytes(message.data))
 
-
-def _probe_hop_endpoint(
-    addressing: HOPAddressing,
-    source: DiscoverySource,
-    channel: DiscoveryChannel,
-    transport: object,
-    config: DiscoveryConfig,
-    candidates: list[DiscoveryCandidate],
-    failures: list[DiscoveryFailure],
-) -> None:
-    wire = TransportKind.CAN_FD if addressing.can_fd else TransportKind.CAN
-    route = hop_response_route(addressing.response_id)
-    messages: tuple[object, ...] = ()
-    # Avoid burst replies overflowing deployed firmware on a busy classic bus.
-    for start in (0,) if addressing.can_fd else (0, 5, 10, 15):
-        messages += _collect(
+        _collect(
             transport,
             (route,),
-            (
-                build_hop_read(
-                    MI_PRODUCT_INFO,
-                    sub_index=start,
-                    length=0x10 if addressing.can_fd else min(5, 0x10 - start),
-                    request_id=addressing.request_id,
-                    brs=addressing.brs,
-                    can_fd=addressing.can_fd,
-                ),
-            ),
+            (request,),
             config,
+            discard_s=_CLASSIC_RESPONSE_GUARD_S if can_fd else 0,
+            consume=accept,
+            shared_claim=broadcast,
         )
-    matching: list[object] = []
-    fragments: list[object] = []
-    malformed: Exception | None = None
-    for message in messages:
-        try:
-            frame = matching_response_frame(message, addressing.response_id)
-        except HandError as error:
-            malformed = error
-            continue
-        if frame is not None and frame.main_index == MI_PRODUCT_INFO and not frame.rts:
-            fragments.append(message)
-            if frame.sub_index == 0:
-                matching.append(message)
-    if not fragments and malformed is None:
-        return
-    spec = _transport_spec(source, channel, wire)
-    address = DiscoveryAddress(
-        scheme="o30_hop_endpoint",
-        request_id=addressing.request_id,
-        response_id=route.arbitration_id,
-        is_extended_id=False,
-    )
-    if fragments and not matching:
-        candidates.append(
-            _partial_candidate(
-                channel=channel,
-                wire_protocol=wire,
-                address=address,
-                transport=spec,
-                model=None,
-                side=None,
-                problem=DiscoveryProblem(
-                    "product_code_incomplete",
-                    "HOP product response is missing its first fragment",
-                ),
-            )
+
+    def emit(request_id, model, fields, product, code, message):
+        address = DiscoveryAddress(
+            scheme="o30_hop_endpoint" if model == "O30" else "hop_endpoint",
+            request_id=request_id,
+            response_id=request_id | 0x400,
+            is_extended_id=False,
         )
-        return
-    if malformed is not None and not matching:
-        candidates.append(
-            _partial_candidate(
-                channel=channel,
-                wire_protocol=wire,
-                address=address,
-                transport=spec,
-                model=None,
-                side=None,
-                problem=_problem_from_error(malformed),
-            )
-        )
-        return
-    if len(matching) != 1:
-        candidates.append(
-            _partial_candidate(
-                channel=channel,
-                wire_protocol=wire,
-                address=address,
-                transport=spec,
-                model=None,
-                side=None,
-                problem=DiscoveryProblem(
-                    "address_collision",
-                    "multiple product responses used the same HOP endpoint",
-                ),
-            )
-        )
-        return
-    # The product object selects the profile; addresses never encode hand side.
-    model = None
-    try:
-        assembler = HOPRangeAssembler(
-            MI_PRODUCT_INFO,
-            sub_index=0,
-            length=0x10,
-            rts=False,
-            response_id=addressing.response_id,
-        )
-        product_bytes = None
-        for message in fragments:
-            _, complete = assembler.consume(message)
-            if complete is not None:
-                product_bytes = complete
-        if product_bytes is None:
-            raise ProtocolError("incomplete HOP product response")
-        product = product_bytes.split(b"\x00", 1)[0].decode("utf-8").strip().casefold()
-        prefix = product.split("-")[0]
-        model = {
-            "l6": "L6",
-            "lhl6": "L6",
-            "o6": "O6",
-            "lho6": "O6",
-            "o30": "O30",
-            "o30i": "O30",
-            "a30": "A30",
-        }.get(prefix)
-    except (UnicodeDecodeError, ProtocolError):
-        pass  # The identity parser supplies the detailed malformed-product error.
-    if model is None:
-        candidates.append(
-            _partial_candidate(
-                channel=channel,
-                wire_protocol=wire,
-                address=replace(address, scheme="hop_endpoint"),
-                transport=spec,
-                model=None,
-                side=None,
-                problem=DiscoveryProblem(
-                    "unsupported_product", "HOP product response has no supported model"
-                ),
-            )
-        )
-        return
-    if not addressing.can_fd and model not in {"L6", "O6", "O30", "A30"}:
-        return
-    if model != "O30":
-        address = replace(address, scheme="hop_endpoint")
-    provisional = get_declared_capabilities(
-        model, side=HandSide.LEFT, protocol=ProtocolKind.HOP, transport_kind=wire
-    )
-    transaction = hop_identity_transaction(provisional, addressing)
-    try:
-        product_key = transaction.key
-        for message in fragments:
-            progress = transaction.consume(message)
-            if progress.complete:
-                next_transaction = transaction.build_next_transaction()
-                if next_transaction is None:
-                    raise ProtocolError("HOP identity omitted required fields")
-                transaction = next_transaction
-                if transaction.key != product_key:
-                    break
-        if transaction.key == product_key:
-            raise ProtocolError("HOP product-model probe response was incomplete")
-        result = _execute_identity(
-            transport,
-            (route,),
-            transaction,
-            config,
-            **({"discard_s": 0} if not addressing.can_fd else {}),
-        )
-    except _NoResponse:
-        problem = DiscoveryProblem(
-            "identity_timeout",
-            "HOP product model responded but complete identity timed out",
-        )
-        candidates.append(
-            _partial_candidate(
+        spec = _transport_spec(source, channel, wire)
+        if fields is None:
+            candidate = _partial_candidate(
                 channel=channel,
                 wire_protocol=wire,
                 address=address,
                 transport=spec,
                 model=model,
                 side=None,
-                problem=problem,
-            )
-        )
-    except _ResponseError as wrapped:
-        candidates.append(
-            _partial_candidate(
-                channel=channel,
-                wire_protocol=wire,
-                address=address,
-                transport=spec,
-                model=model,
-                side=None,
-                problem=_problem_from_error(wrapped.error),
-            )
-        )
-    except _TransportProbeError as wrapped:
-        if _fatal_link_error(wrapped, transport):
-            raise
-        _record_failure(
-            failures,
-            operation=f"verify_{model.lower()}_identity",
-            error=wrapped.error,
-            channel=channel,
-            wire_protocol=wire,
-        )
-        candidates.append(
-            _partial_candidate(
-                channel=channel,
-                wire_protocol=wire,
-                address=address,
-                transport=spec,
-                model=model,
-                side=None,
-                problem=DiscoveryProblem(
-                    "transport_error",
-                    "transport failed during complete HOP identity verification",
-                ),
-            )
-        )
-    except HandError as error:
-        candidates.append(
-            _partial_candidate(
-                channel=channel,
-                wire_protocol=wire,
-                address=address,
-                transport=spec,
-                model=model,
-                side=None,
-                problem=_problem_from_error(error),
-            )
-        )
-    else:
-        reported_side = result.device_info.reported_side
-        if reported_side is not None:
-            candidates.append(
-                _verified_candidate(
-                    channel,
-                    wire,
-                    address,
-                    spec,
-                    result,
-                    reported_side=reported_side,
-                )
+                problem=DiscoveryProblem(code, message),
             )
         else:
-            candidates.append(
-                DiscoveryCandidate(
+            side = HandSide(fields[2]) if fields[2] is not None else None
+            declared = get_declared_capabilities(
+                model,
+                side=side or HandSide.LEFT,
+                protocol=ProtocolKind.HOP,
+                transport_kind=wire,
+            )
+            result = _hop_identity_result(declared, *fields, product_code=product)
+            if code:
+                candidate = DiscoveryCandidate(
                     channel=channel,
                     wire_protocol=wire,
                     address=address,
                     status=DiscoveryStatus.PARTIAL,
                     identity=_identity_from_result(result, side=None),
                     transport=spec,
-                    problems=(
-                        DiscoveryProblem(
-                            "missing_side",
-                            "HOP identity does not provide a verified hand side",
-                        ),
-                    ),
+                    problems=(DiscoveryProblem(code, message),),
                 )
-            )
+            else:
+                candidate = _verified_candidate(
+                    channel,
+                    wire,
+                    address,
+                    spec,
+                    result,
+                    reported_side=side,
+                )
+        candidates.append(replace(candidate, hop_brs=brs))
+
+    discover(
+        can_fd, brs, config.hop_request_ids, config.o30_request_ids, exchange, emit
+    )
 
 
 def _response_waits(
@@ -1386,6 +1224,8 @@ def _collect(
     *,
     discard_s: float = _CLASSIC_RESPONSE_GUARD_S,
     drain_queued: bool = False,
+    consume: Callable[[object], bool] | None = None,
+    shared_claim: bool = False,
 ) -> tuple[object, ...]:
     subscribe = getattr(transport, "subscribe_routes", None)
     if not callable(subscribe):
@@ -1399,7 +1239,14 @@ def _collect(
         _discard_responses(subscription, discard_s)
         overflows = subscription.get_health().overflows
         results = _send_requests(transport, requests, config)
-        claims = _claim_results(route_keys, requests, results)
+        if shared_claim:
+            if len(results) != 1 or results[0].claimed_at_s is None:
+                raise DiscoveryError(
+                    "broadcast identity probe has no single send claim"
+                )
+            claims = {(route_keys[0], None): results[0]}
+        else:
+            claims = _claim_results(route_keys, requests, results)
         # Compare transport timestamps, not the time the consumer ran. A
         # delayed peer is evidence of ambiguity, not evidence of absence.
         cutoff = (
@@ -1415,7 +1262,7 @@ def _collect(
             except RxTimeout:
                 break
             if _response_after_claim(
-                routed.route_key,
+                route_keys[0] if shared_claim else routed.route_key,
                 routed.message,
                 routed.received_at_s,
                 claims,
@@ -1423,7 +1270,10 @@ def _collect(
             ):
                 if cutoff is not None and routed.received_at_s >= cutoff:
                     raise TimeoutError("late L30 node reply invalidated the scan")
-                messages.append(routed.message)
+                if consume is None:
+                    messages.append(routed.message)
+                elif consume(routed.message):
+                    break
         if subscription.get_health().overflows != overflows:
             raise DiscoveryError("discovery receive queue overflowed")
     finally:
@@ -1625,9 +1475,7 @@ def _response_route_for_request(
             candidates.append(CANRouteKey(request.arbitration_id | 0x400, False))
     elif isinstance(request, CANFDMessage):
         if request.is_extended_id:
-            # O20 keeps its ID. L30 sets the response bit or swaps
-            # source and destination. Only an explicitly subscribed route can match.
-            candidates.append(CANRouteKey(request.arbitration_id, True))
+            # L30 sets the response bit or swaps source and destination.
             candidates.append(
                 CANRouteKey(request.arbitration_id | z_framing.RESPONSE_BIT, True)
             )
@@ -1662,6 +1510,8 @@ def _response_after_claim(
     *,
     received_order: int | None = None,
 ) -> bool:
+    if getattr(message, "is_rx", True) is False:
+        return False
     discriminator = (
         message.data[0] if isinstance(message, can.Message) and message.data else None
     )
@@ -1721,11 +1571,6 @@ def _classic_response_bytes(
             fragments.append(data[2:])
     raw = b"".join(fragments).rstrip(b"\x00")
     return raw or None
-
-
-def _classic_model(product_code: str) -> str | None:
-    prefix = product_code.split("-", 1)[0].strip().upper()
-    return _CLASSIC_MODELS.get(prefix)
 
 
 def _channel_matches_model(
@@ -1898,25 +1743,6 @@ def _record_failure(
             cleanup=cleanup,
         )
     )
-
-
-def _require_identity_progress(
-    progress: object,
-    transaction: ProtocolTransaction,
-) -> IdentityResult:
-    if not getattr(progress, "matched", False) or not getattr(
-        progress, "complete", False
-    ):
-        raise ProtocolError("identity response was incomplete")
-    result = getattr(progress, "result", None)
-    if (
-        transaction.next_transaction is not None
-        or transaction.next_transaction_factory is not None
-    ):
-        raise ProtocolError("identity response unexpectedly requires another stage")
-    if not isinstance(result, IdentityResult):
-        raise ProtocolError("identity response returned no verified result")
-    return result
 
 
 __all__ = ["discover_hands"]

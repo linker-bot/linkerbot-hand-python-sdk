@@ -88,15 +88,25 @@ class SocketCANDiscoverySource:
             linkinfo = item.get("linkinfo")
             flags = item.get("flags")
             name = item.get("ifname")
-            if (
+            if not (
                 isinstance(linkinfo, dict)
                 and linkinfo.get("info_kind") == "can"
-                and isinstance(flags, list)
-                and "UP" not in flags
                 and isinstance(name, str)
-                and name
                 and (config.channels is None or name in config.channels)
             ):
+                continue
+            if _bus_off(linkinfo):
+                failures.append(
+                    DiscoveryFailure(
+                        operation="list_discovery_channels",
+                        code="interface_bus_off",
+                        message="SocketCAN interface is BUS-OFF; restore the link before discovery",
+                        error_type="DiscoveryError",
+                        backend="socketcan",
+                        native_channel=name,
+                    )
+                )
+            elif isinstance(flags, list) and "UP" not in flags:
                 failures.append(
                     DiscoveryFailure(
                         operation="list_discovery_channels",
@@ -196,7 +206,11 @@ def _parse_channel(item: object) -> DiscoveryChannel | None:
     if not isinstance(item, dict):
         return None
     linkinfo = item.get("linkinfo")
-    if not isinstance(linkinfo, dict) or linkinfo.get("info_kind") != "can":
+    if (
+        not isinstance(linkinfo, dict)
+        or linkinfo.get("info_kind") != "can"
+        or _bus_off(linkinfo)
+    ):
         return None
     flags = item.get("flags", ())
     if not isinstance(flags, list) or "UP" not in flags:
@@ -233,7 +247,15 @@ def _parse_channel(item: object) -> DiscoveryChannel | None:
         nominal_bitrate=nominal,
         data_bitrate=data,
         supports_fd=kind is TransportKind.CAN_FD,
+        probe_protocols=(TransportKind.CAN_FD, TransportKind.CAN)
+        if kind is TransportKind.CAN_FD
+        else (TransportKind.CAN,),
     )
+
+
+def _bus_off(linkinfo: dict) -> bool:
+    data = linkinfo.get("info_data")
+    return isinstance(data, dict) and data.get("state") == "BUS-OFF"
 
 
 def _bitrate(value: object) -> int | None:

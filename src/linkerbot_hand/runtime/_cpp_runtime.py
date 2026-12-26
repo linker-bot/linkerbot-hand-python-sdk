@@ -1,0 +1,724 @@
+"""Use the C++ HandDevice for built-in CAN descriptors."""
+
+from dataclasses import replace
+from threading import Lock
+
+from linkerbot_transport import _native
+from linkerbot_transport.can import CANTransport
+from linkerbot_transport.canfd._native import open_args
+from linkerbot_transport.contracts import TransportState
+from linkerbot_transport.modbus import ModbusRTUTransport
+
+from ..api import health
+from ..api._snapshot import HandSnapshot
+from ..api.can_configuration import CANConfiguration
+from ..api.commands import CommandFamily
+from ..api.enums import AngleFeedbackPolicy, DataOrigin, ProtocolKind, TransportKind
+from ..api.errors import ClosedError, HandError, UnsupportedFirmwareError
+from ..api.sensor_info import sensor_info_from_profile
+from ..capabilities.polling import POLL_CHANNELS, requested_force_rates
+from ..capabilities.registry import project_capabilities
+from ..capabilities.types import TelemetrySemantic
+from ..discovery._minican import ClassicMiniCAN
+from ._cpp_projection import (
+    ClockProjection,
+    NativeCommandHandle,
+    call,
+    error_info,
+    project_identity,
+    project_sample,
+    sensor_metadata,
+)
+from ._errors import as_hand_error
+from ._native_binding import device_descriptor
+
+_FAMILIES = dict(
+    zip(
+        (
+            "angle_targets",
+            "speed_targets",
+            "acceleration_targets",
+            "current_limits",
+            "control_gains",
+            "torque_limits",
+            "torque_targets",
+            "motion_times",
+            "stall",
+            "limit_compensation",
+            "discrete_operations",
+            "voltage_limits",
+            "temperature_limits",
+        ),
+        CommandFamily,
+        strict=True,
+    )
+)
+_CHANNELS = {
+    "speeds": "measured_speeds",
+    "configured_speed": "configured_speeds",
+    "acceleration": "configured_accelerations",
+    "current_limit": "current_limits",
+    "torque_limits": "torques_limits",
+    "stall_time": "stall_detection_times",
+    "stall_threshold": "stall_thresholds",
+    "stall_torque": "stall_hold_currents",
+    "temperature": "temperatures",
+    "current": "currents",
+    "voltage": "voltages",
+}
+
+
+def _identity_pin(identity, profile):
+    if identity is None or identity.fingerprint is None:
+        return None
+    pin = {
+        "product_code": identity.product_code,
+        "serial_number": identity.serial_number,
+        "side": identity.side.value
+        if identity.side is not None
+        else profile.side.value,
+    }
+    if (
+        profile.protocol is ProtocolKind.HOP
+        and isinstance(identity.fingerprint, tuple)
+        and len(identity.fingerprint) == 11
+    ):
+        pin["hop_fields"] = {
+            field: value
+            for field, value in zip(
+                (
+                    "device_uid",
+                    "protocol_name",
+                    "protocol_version",
+                    "interface_board_version",
+                    "adapter_board_version",
+                    "control_board_version",
+                    "bootloader_version",
+                    "application_version",
+                    "mechanical_version",
+                ),
+                identity.fingerprint[1:10],
+                strict=True,
+            )
+            if value is not None
+        }
+    return pin
+
+
+def _direct_serial(transport):
+    if type(transport) is not ModbusRTUTransport:
+        return False
+    key = transport.pool_key
+    # An open or injected port and custom half-duplex direction control
+    # belong to the caller. Otherwise use the same C++ RTU line as discovery.
+    mode = key.serial.rs485_mode
+    if mode and (
+        mode.delay_before_tx
+        or mode.delay_before_rx
+        or mode.rts_level_for_rx == mode.rts_level_for_tx
+    ):
+        return False
+    return (
+        key.factory_identity is None
+        and transport.get_health().state is TransportState.CLOSED
+    )
+
+
+def try_cpp_runtime(
+    transport,
+    profile,
+    config,
+    snapshot,
+    initial_health,
+    *,
+    detect_l30=False,
+    native_identity=None,
+    native_candidate=None,
+    node_id=None,
+):
+    """Choose native ownership without taking over externally injected I/O."""
+    if profile.protocol is ProtocolKind.MODBUS_RTU:
+        if (
+            native_identity is not None and native_candidate is None
+        ) or not _direct_serial(transport):
+            return None
+        return CppRuntime(
+            transport,
+            profile,
+            config,
+            snapshot,
+            initial_health,
+            False,
+            native_candidate,
+            None,
+        )
+    if isinstance(transport, ClassicMiniCAN):
+        transport = transport._transport
+    descriptor = device_descriptor(transport)
+    try:
+        from linkerbot_transport.native import native_enabled
+
+        if not native_enabled(descriptor):
+            return None
+    except ModuleNotFoundError as exc:
+        if exc.name == "linkerbot_transport.native":
+            return None
+        raise
+    except Exception as exc:
+        raise as_hand_error(
+            exc, operation="open", model=profile.model, generation=0
+        ) from exc
+    return CppRuntime(
+        descriptor,
+        profile,
+        config,
+        snapshot,
+        initial_health,
+        detect_l30,
+        native_candidate or _identity_pin(native_identity, profile),
+        node_id,
+    )
+
+
+class CppRuntime:
+    """Connection ownership and API projections; no protocol or polling worker."""
+
+    def __init__(
+        self,
+        descriptor,
+        profile,
+        config,
+        initial,
+        initial_health,
+        detect_l30,
+        pin,
+        node_id,
+    ):
+        self._descriptor = descriptor
+        self._serial = profile.protocol is ProtocolKind.MODBUS_RTU
+        self._declared = self._profile = profile
+        self._config = config
+        self._detect_l30 = detect_l30
+        self._node_id = node_id
+        self._pin = pin
+        self._fault_profile = None
+        self._profile_generation = None
+        self._snapshot = initial
+        self._health = initial_health
+        self._clock = ClockProjection()
+        self._snapshot_lock = Lock()
+        self._sample_lock = Lock()
+        self._numeric_samples = {}
+        self._session = self._device = None
+
+    def _options(self):
+        config, profile = self._config, self._declared
+        address = config.hop_request_id
+        if address is None:
+            address = config.o30_request_id if self._node_id is None else self._node_id
+        key = self._descriptor.pool_key
+        if self._serial:
+            channel = key.port
+            address = config.modbus_slave_id
+        elif type(self._descriptor) is CANTransport:
+            channel = key.interface_name
+        else:
+            channel = open_args(key)[1]
+        opts = call(
+            _native.HandRuntimeConfig,
+            profile.model,
+            profile.side.value,
+            profile.protocol.value,
+            channel,
+            profile.transport.kind is TransportKind.CAN_FD,
+            address,
+        )
+        if self._serial:
+            call(opts.serial, key.serial.baudrate, config.modbus_matrix_size)
+            mode = key.serial.rs485_mode
+            call(
+                opts.serial_line,
+                key.serial.parity,
+                key.serial.stopbits,
+                key.inter_frame_s,
+                key.late_response_guard_s,
+                key.bus_acquire_timeout_s,
+                key.serial.write_timeout_s,
+                None if mode is None else mode.rts_level_for_tx,
+            )
+        opts.hop_brs = config.hop_brs
+        opts.o30_tactile_batch_reads = config.o30_tactile_batch_reads
+        opts.command_rate_hz = config.command_rate_hz
+        opts.discrete_queue_capacity = config.discrete_queue_capacity
+        opts.read_waiter_capacity = config.mailbox_capacity
+        opts.route_queue_capacity = config.route_queue_capacity
+        opts.recovery_attempts = config.recovery_max_attempts
+        call(
+            opts.reconnect,
+            config.auto_reconnect,
+            config.reconnect_initial_delay_s,
+            config.reconnect_max_delay_s,
+        )
+        call(
+            opts.timing,
+            config.identity_timeout_s,
+            config.transaction_timeout_s,
+            config.shutdown_timeout_s,
+            config.recovery_timeout_s,
+            config.recovery_retry_delay_s,
+        )
+        return opts
+
+    def open(self):
+        if self._device is not None:
+            call(self._device.open)
+            return
+        self._clock = ClockProjection(self._snapshot.connection_generation)
+        self._revision_offset = self._snapshot.snapshot_sequence
+        options = self._options()
+        address = options.request_id
+        ids = options.standard_tx_ids
+        # Reserve standard TX IDs even against other protocol models. The
+        # identity is used for the logical lease, not to claim a second bus.
+        endpoint = f"hand:cpp:{self._declared.model}:{self._node_id or address}"
+        try:
+            if self._serial:
+                args = (options,) if self._pin is None else (options, self._pin)
+                self._device = call(_native.HandRuntime, *args)
+            else:
+                from linkerbot_transport.native import NativeDevice
+
+                if self._session is not None:
+                    self._session.close()
+                self._session = NativeDevice(
+                    self._descriptor,
+                    identity=endpoint,
+                    standard_tx_ids=ids,
+                    arm=False,
+                    send_period_s=0.0,
+                    fifo_capacity=self._config.mailbox_capacity,
+                    join_timeout_s=self._config.shutdown_timeout_s,
+                )
+                self._device = call(
+                    self._session._open_hand_device,
+                    options,
+                    self._detect_l30,
+                    self._pin,
+                )
+            call(self._device.open)
+            self.get_snapshot()
+        except HandError:
+            raise
+        except Exception as exc:
+            raise as_hand_error(
+                exc, operation="open", model=self._declared.model, generation=0
+            ) from exc
+
+    def close(self):
+        if self._device is not None:
+            call(self._device.close)
+        try:
+            if self._device is not None:
+                self._health = self.get_health()
+                self.get_snapshot()
+        finally:
+            if self._session is not None:
+                self._session.close()
+                self._session = None
+            with self._snapshot_lock:
+                self._device = None
+                self._profile = self._declared
+                self._profile_generation = None
+
+    def _require(self, operation):
+        if self._device is None:
+            raise ClosedError(
+                f"{operation} requires an open device",
+                operation=operation,
+                model=self._declared.model,
+            )
+        return self._device
+
+    def _verified_generation(self):
+        generation = self._device.verified_generation if self._device is not None else 0
+        return generation + self._clock.generation_offset if generation else None
+
+    def _profile_is_current(self, generation):
+        return (
+            generation is not None
+            and generation == self._profile_generation == self._verified_generation()
+        )
+
+    def _refresh_profile(self, generation):
+        """Replace generation-local metadata only after C++ verified the endpoint."""
+        if generation is None or self._verified_generation() != generation:
+            return
+        data = call(self._device.capabilities, True)
+        if data is None:
+            return
+        protocol = self._declared.protocol
+        if self._detect_l30 and self._device.l30_torque:
+            protocol = ProtocolKind.L30_Z
+        profile = project_capabilities(
+            data, self._declared.model, self._declared.side, protocol
+        )
+        if self._profile_generation == generation:
+            profile = replace(
+                profile,
+                identity=self._profile.identity,
+                tactile_sensors=self._profile.tactile_sensors,
+            )
+        if self._verified_generation() != generation:
+            return
+        self._profile = profile
+        self._fault_profile = data["fault"]
+        self._profile_generation = generation
+
+    def _get_profile(self):
+        if self._config.auto_reconnect:
+            generation = self._verified_generation()
+            if generation is not None and generation != self._profile_generation:
+                self.get_snapshot()
+        return self._profile
+
+    def start_polling(self, plan):
+        # The public facade has validated support. Pass requested rates to the
+        # device instead of resolving and then discarding a physical force plan.
+        rates = {
+            POLL_CHANNELS[name].value: hz
+            for name, hz in plan.enabled_rates()
+            if name in POLL_CHANNELS and name != "force"
+        }
+        force = [
+            (name, rate)
+            for name, rate in requested_force_rates(plan, self._profile).items()
+            if rate > 0
+        ]
+        call(
+            self._require("start_polling").start_polling,
+            rates,
+            tuple(AngleFeedbackPolicy).index(plan.angle_feedback),
+            force,
+        )
+
+    def stop_polling(self):
+        if self._device is not None:
+            call(self._device.stop_polling)
+
+    def submit(self, semantic, values):
+        command = call(self._require("submit").submit, semantic.value, values)
+        return NativeCommandHandle(command)
+
+    def operate(self, operation, *, values=()):
+        command = call(self._require(operation).operate, operation, values)
+        return NativeCommandHandle(command)
+
+    def read(self, semantic, timeout):
+        device, projection = self._read_context(f"get_{semantic.value}")
+        try:
+            value = call(device.read, semantic.value, timeout)
+        except UnsupportedFirmwareError:
+            if device is self._device:
+                self._refresh_profile(self._profile_generation)
+            raise
+        return self._sample(semantic, value, projection)
+
+    def _read_native_force(self, fields, timeout):
+        device, projection = self._read_context("get_force")
+        try:
+            value = call(device.read_force, fields, timeout)
+        except UnsupportedFirmwareError:
+            if device is self._device:
+                self._refresh_profile(self._profile_generation)
+            raise
+        sample = self._sample(TelemetrySemantic.FORCE, value, projection)
+        return tuple(field.name for field in sample.fields), sample
+
+    def _projection(self):
+        return self._clock, self._profile, self._fault_profile
+
+    def _read_context(self, operation):
+        # Native I/O releases the GIL. A successful result may return to Python
+        # after close/reopen, when the native generation counter has restarted.
+        device = self._require(operation)
+        projection = self._projection()
+        if device is not self._device:
+            raise ClosedError(f"{operation} interrupted by close", operation=operation)
+        return device, projection
+
+    def _identity(self, value, projection=None):
+        clock, profile, _ = projection or self._projection()
+        info, profile = project_identity(value, profile, clock)
+        if (
+            self._profile_is_current(info.meta.connection_generation)
+            and profile != self._profile
+        ):
+            self._profile = profile
+        return info
+
+    def read_device_info(self, timeout):
+        device, projection = self._read_context("get_device_info")
+        value = call(device.identity, timeout)
+        clock = projection[0]
+        if clock is self._clock:
+            self._refresh_profile(clock.meta(value["meta"]).connection_generation)
+            if clock is self._clock:
+                projection = self._projection()
+        return self._identity(value, projection)
+
+    def read_sensor_info(self, timeout):
+        device = self._require("get_sensor_info")
+        profile = self._get_profile()
+        if profile.protocol is ProtocolKind.HOP or (
+            profile.protocol is ProtocolKind.LEGACY and profile.model == "L20"
+        ):
+            generation = self._profile_generation
+            value = call(device.sensor_info, timeout)
+            sensors = tuple(sensor_metadata(tuple(item)) for item in value)
+            if self._profile_is_current(generation):
+                self._profile = replace(self._profile, tactile_sensors=sensors)
+                profile = self._profile
+            else:
+                profile = replace(profile, tactile_sensors=sensors)
+        return sensor_info_from_profile(profile)
+
+    def read_can_configuration(self, timeout):
+        value = call(self._require("get_can_configuration").can_configuration, timeout)
+        return CANConfiguration(*value)
+
+    def write_can_configuration(self, sub_index, payload, timeout):
+        device = self._require("set_can_configuration")
+        try:
+            call(device.write_can_configuration, sub_index, payload, timeout)
+        finally:
+            if not device.is_open:
+                self.close()
+
+    def recover(self, timeout):
+        call(self._require("recover").recover, timeout)
+        self.get_snapshot()
+
+    def _sample(self, semantic, value, projection=None):
+        clock, profile, fault = projection or self._projection()
+        meta = clock.meta(value["meta"])
+        if not semantic.value.startswith("force"):
+            # An active read and a cache read can project the same native sample.
+            # Keep the immutable object so public views also share its raw tuple.
+            with self._sample_lock:
+                previous = self._numeric_samples.get(semantic)
+                if previous is not None and previous.meta == meta:
+                    return previous
+                sample = project_sample(semantic, value, profile, fault, clock, meta)
+                if clock is self._clock and (
+                    previous is None
+                    or (meta.connection_generation, meta.sequence)
+                    >= (previous.meta.connection_generation, previous.meta.sequence)
+                ):
+                    self._numeric_samples[semantic] = sample
+                return sample
+        # Different field plans can expose different parts of the same tactile evidence.
+        sample = project_sample(semantic, value, profile, fault, clock, meta)
+        if (
+            semantic is TelemetrySemantic.FORCE
+            and sample.meta.valid
+            and self._profile_is_current(sample.meta.connection_generation)
+        ):
+            if (
+                sample.sensor_metadata
+                and sample.sensor_metadata != self._profile.tactile_sensors
+            ):
+                self._profile = replace(
+                    self._profile, tactile_sensors=sample.sensor_metadata
+                )
+            force = self._profile.telemetry_channel(TelemetrySemantic.FORCE)
+            if (
+                sample.matrix_shapes
+                and force is not None
+                and force.max_matrix_cells is not None
+                and force.matrix_shapes != sample.matrix_shapes
+            ):
+                self._profile = replace(
+                    self._profile,
+                    telemetry=tuple(
+                        replace(channel, matrix_shapes=sample.matrix_shapes)
+                        if channel is force
+                        else channel
+                        for channel in self._profile.telemetry
+                    ),
+                )
+        return sample
+
+    def _project_snapshot(self, data, *, filtered=False):
+        revision = data["revision"] + self._revision_offset
+        generation = data["generation"] + self._clock.generation_offset
+        previous = self._snapshot
+        if generation < previous.connection_generation:
+            return previous
+        if generation == previous.connection_generation:
+            if revision == previous.snapshot_sequence:
+                return previous
+            # A filtered wait may legitimately exclude more recent command
+            # feedback, but it must never publish that view as the latest cache.
+            if revision < previous.snapshot_sequence and not (
+                filtered and self._device.is_open
+            ):
+                return previous
+        identity = data.get("device_info")
+        if (
+            identity is not None
+            and self._profile_generation != generation
+            and self._device.is_open
+        ):
+            self._refresh_profile(generation)
+        values = {
+            key: self._sample(TelemetrySemantic(key), value)
+            for key, value in data.items()
+            if key not in {"device_info", "captured", "revision", "generation"}
+        }
+        return HandSnapshot(
+            self._clock.clock_time(data["captured"]),
+            revision,
+            generation,
+            device_info=self._identity(identity) if identity is not None else None,
+            **values,
+        )
+
+    def get_snapshot(self):
+        device = self._device
+        if device is None:
+            return self._snapshot
+        # The native call can release the GIL. Serialize only publication, so a
+        # delayed old result cannot overwrite the state of a reopened device.
+        data = device.snapshot()
+        with self._snapshot_lock:
+            if device is self._device:
+                self._snapshot = self._project_snapshot(data)
+            return self._snapshot
+
+    def wait_for_snapshot(self, previous, timeout, *, wake_on_command_feedback=True):
+        device, (clock, _, _) = self._read_context("wait_for_snapshot")
+        native_generation = previous.connection_generation - clock.generation_offset
+        native_revision = previous.snapshot_sequence - self._revision_offset
+        if native_generation < 0 or native_revision < 0:
+            return self.get_snapshot()
+        data = call(
+            device.wait_snapshot,
+            native_generation,
+            native_revision,
+            timeout,
+            wake_on_command_feedback,
+        )
+        with self._snapshot_lock:
+            if clock is not self._clock or device is not self._device:
+                return self._snapshot
+            return self._project_snapshot(data, filtered=not wake_on_command_feedback)
+
+    def get_health(self):
+        # Both native calls release the GIL. Retry only if the session changed
+        # between them, never project a previous connection onto the new clock.
+        while True:
+            device, clock = self._device, self._clock
+            if device is None:
+                return self._health
+            h = device.health()
+            snapshot = self.get_snapshot()
+            if device is not self._device or clock is not self._clock:
+                continue
+            generation = h["generation"] + clock.generation_offset
+            if generation >= snapshot.connection_generation or not h["connected"]:
+                break
+        families = tuple(
+            health.CommandFamilyMetrics(_FAMILIES[name], *data)
+            for name, *data in h["families"]
+        )
+        channels = []
+        force_sources = (
+            {field.query_channel: field for field in snapshot.force.fields}
+            if snapshot.force is not None
+            else {}
+        )
+        for (
+            name,
+            hz,
+            actual,
+            missed,
+            timeouts,
+            reads,
+            feedback,
+            samples,
+            policy,
+            age,
+            valid,
+            stale,
+            sequence,
+            generation,
+            supported,
+            paused,
+        ) in h["channels"]:
+            if not supported:
+                continue
+            name = _CHANNELS.get(name, name)
+            source = (
+                force_sources.get(name)
+                if name.startswith("force")
+                else getattr(snapshot, name, None)
+            )
+            origin = (
+                source.meta.origin if source is not None and valid else DataOrigin.NONE
+            )
+            channels.append(
+                health.ChannelMetrics(
+                    name,
+                    hz,
+                    actual,
+                    missed,
+                    timeouts,
+                    reads,
+                    feedback,
+                    samples,
+                    AngleFeedbackPolicy(policy) if policy else None,
+                    health.DataAge(
+                        name,
+                        age,
+                        valid,
+                        stale,
+                        sequence,
+                        generation + clock.generation_offset,
+                        origin,
+                        source.meta.within_declared_range
+                        if source is not None and valid
+                        else None,
+                    ),
+                    paused=paused,
+                )
+            )
+        tx, rx, txb, rxb, overflow, misses, pending_tx, pending_rx = h["transport"]
+        return health.HealthStatus(
+            health.LifecycleState(h["lifecycle"]),
+            health.ConnectionState(h["connection"]),
+            h["connected"],
+            h["polling"],
+            h["generation"] + clock.generation_offset,
+            h["verified"],
+            h["recoveries"],
+            clock.clock_time(h["tx"]),
+            clock.clock_time(h["rx"]),
+            clock.clock_time(h["round"]),
+            h["errors"],
+            error_info(h["error"]) if h["error"] else None,
+            families,
+            h["fifo"],
+            tuple(channels),
+            health.LatencyMetrics(*h["latency"]),
+            health.TransportMetrics(
+                tx,
+                rx,
+                txb,
+                rxb,
+                overflow,
+                misses,
+                pending_tx=pending_tx,
+                pending_rx=pending_rx,
+            ),
+            tuple(health.ForceFieldMetrics(*field) for field in h["force"]),
+        )

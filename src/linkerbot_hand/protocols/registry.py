@@ -2,41 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from importlib import import_module
+
+from linkerbot_transport import _native
 
 from ..api.enums import HandSide, ProtocolKind, TransportKind
 from ..api.errors import UnsupportedOperationError, ValidationError
 from ..capabilities.types import DeviceCapabilities
 from .base import ProtocolBackend
-from .l6 import L6ProtocolBackend
-from .l20 import L20ProtocolBackend
-from .l20lite import L20LiteProtocolBackend
-from .l30 import L30ProtocolBackend
-from .o6 import O6ProtocolBackend
-from .o20 import O20ProtocolBackend
-from .o30 import O30ProtocolBackend
-
-ProtocolBackendFactory = Callable[[HandSide], ProtocolBackend]
-
-_BACKEND_FACTORIES: dict[str, ProtocolBackendFactory] = {
-    "L6": L6ProtocolBackend,
-    "O6": O6ProtocolBackend,
-    "L20Lite": L20LiteProtocolBackend,
-    "L20": L20ProtocolBackend,
-    "O20": O20ProtocolBackend,
-    "L30": L30ProtocolBackend,
-    "O30": O30ProtocolBackend,
-}
-
-_TRANSPORT_KINDS = {
-    "L6": TransportKind.CAN,
-    "O6": TransportKind.CAN,
-    "L20Lite": TransportKind.CAN,
-    "L20": TransportKind.CAN,
-    "O20": TransportKind.CAN_FD,
-    "L30": TransportKind.CAN_FD,
-    "O30": TransportKind.CAN_FD,
-}
 
 
 def create_protocol_backend(
@@ -67,12 +40,15 @@ def create_protocol_backend(
 
     if not isinstance(capabilities, DeviceCapabilities):
         raise ValidationError("capabilities must be DeviceCapabilities")
-    if capabilities.model != "L30" and (
+    profile = _native.hand_profiles.get(capabilities.model)
+    families = profile["families"] if profile else {}
+    family = families.get(capabilities.protocol.value)
+    if "l30_z" not in families and (
         l30_node_id is not None or capabilities.protocol is ProtocolKind.L30_Z
     ):
         raise ValidationError("L30 protocol settings require an L30 profile")
-    if capabilities.model == "A30":
-        if capabilities.protocol is not ProtocolKind.HOP:
+    if families.get("hop") == "a30":
+        if family != "a30":
             raise ValidationError("A30 requires protocol='hop'")
         if hop_request_id is None:
             raise ValidationError("A30 requires an explicit hop_request_id")
@@ -91,43 +67,31 @@ def create_protocol_backend(
             can_fd=capabilities.transport.kind is TransportKind.CAN_FD,
         )
     if capabilities.protocol is ProtocolKind.MODBUS_RTU:
-        from .l6.modbus import L6ModbusBackend
-        from .l20.modbus import L20ModbusBackend
-        from .o6.modbus import O6ModbusBackend
+        from ..capabilities.registry import validate_modbus_matrix_size
 
-        if (
-            capabilities.model not in {"L6", "O6", "L20"}
-            or capabilities.transport.kind is not TransportKind.RS485
-        ):
+        if family != "modbus" or capabilities.transport.kind is not TransportKind.RS485:
             raise ValidationError("Modbus RTU requires a supported RS485 profile")
         if o30_request_id is not None or hop_request_id is not None or hop_brs:
             raise ValidationError("HOP endpoint settings cannot be used with Modbus")
-        if capabilities.model in {"L6", "O6"}:
-            if modbus_matrix_size is not None:
-                raise ValidationError(
-                    f"{capabilities.model} Modbus does not support configuring matrix size"
-                )
-            backend = L6ModbusBackend if capabilities.model == "L6" else O6ModbusBackend
-            return backend(
-                slave_id=modbus_slave_id,
-                response_timeout_s=modbus_timeout_s,
-                identity_timeout_s=identity_timeout_s,
-            )
-        return L20ModbusBackend(
+        validate_modbus_matrix_size(capabilities.model, modbus_matrix_size)
+        module = import_module(f".{capabilities.model.lower()}.modbus", __package__)
+        backend = getattr(module, f"{capabilities.model}ModbusBackend")
+        options = (
+            {} if modbus_matrix_size is None else {"matrix_size": modbus_matrix_size}
+        )
+        return backend(
             slave_id=modbus_slave_id,
-            matrix_size=modbus_matrix_size,
             response_timeout_s=modbus_timeout_s,
             identity_timeout_s=identity_timeout_s,
+            **options,
         )
-    try:
-        factory = _BACKEND_FACTORIES[capabilities.model]
-    except KeyError as error:
+    if profile is None:
         raise UnsupportedOperationError(
             f"{capabilities.model} protocol profile is not available",
             operation="open",
             model=capabilities.model,
-        ) from error
-    if capabilities.protocol is ProtocolKind.HOP and capabilities.model in {"L6", "O6"}:
+        )
+    if family == "hop_six":
         from .hop.six_axis import HOPSixAxisBackend
 
         if o30_request_id is not None:
@@ -141,9 +105,10 @@ def create_protocol_backend(
             brs=hop_brs,
             can_fd=capabilities.transport.kind is TransportKind.CAN_FD,
         )
-    expected_transport = _TRANSPORT_KINDS[capabilities.model]
+    expected_transport = TransportKind(profile["transport"])
     classic_o30 = (
-        capabilities.model == "O30" and capabilities.transport.kind is TransportKind.CAN
+        families.get("hop") == "o30"
+        and capabilities.transport.kind is TransportKind.CAN
     )
     if capabilities.transport.kind is not expected_transport and not classic_o30:
         raise ValidationError(
@@ -152,7 +117,7 @@ def create_protocol_backend(
         )
     valid_sides = (
         {HandSide.NOT_APPLICABLE}
-        if capabilities.model == "L30"
+        if not profile["sided"]
         else {HandSide.LEFT, HandSide.RIGHT}
     )
     if capabilities.side not in valid_sides:
@@ -160,11 +125,13 @@ def create_protocol_backend(
             f"{capabilities.model} protocol backend has an invalid side"
         )
     if hop_request_id is not None or hop_brs:
-        if capabilities.model != "O30":
+        if families.get("hop") != "o30":
             raise ValidationError("HOP configuration requires a HOP backend")
         if o30_request_id is not None and hop_request_id not in (None, o30_request_id):
             raise ValidationError("conflicting HOP request IDs")
-    if capabilities.model == "O30":
+    if families.get("hop") == "o30":
+        from .o30 import O30ProtocolBackend
+
         return O30ProtocolBackend(
             capabilities.side,
             request_id=hop_request_id if hop_request_id is not None else o30_request_id,
@@ -174,16 +141,20 @@ def create_protocol_backend(
         )
     if o30_request_id is not None:
         raise ValidationError("o30_request_id is only valid for O30")
-    if capabilities.model == "L30":
+    if "l30_z" in families:
         node_id = 1 if l30_node_id is None else l30_node_id
-        if capabilities.protocol is ProtocolKind.L30_Z:
+        if family == "l30_z":
             from .l30_z import L30ZProtocolBackend
 
             return L30ZProtocolBackend(capabilities.side, node_id=node_id)
         if capabilities.protocol is not ProtocolKind.LEGACY:
             raise ValidationError("unsupported L30 protocol")
+        from .l30 import L30ProtocolBackend
+
         return L30ProtocolBackend(capabilities.side, node_id=node_id)
-    return factory(capabilities.side)
+    module = import_module(f".{capabilities.model.lower()}", __package__)
+    backend = getattr(module, f"{capabilities.model}ProtocolBackend")
+    return backend(capabilities.side)
 
 
 __all__ = ["create_protocol_backend"]

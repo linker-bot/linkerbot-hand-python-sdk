@@ -86,7 +86,7 @@ class ConnectionInitializer:
                     generation=self._state.generation(),
                 )
         runner.raise_if_interrupted()
-        generation = self._state.generation() + 1
+        generation = self._state.next_generation()
         now = self._clock.monotonic()
         self._snapshot_store.begin_generation(
             identity.capabilities,
@@ -151,6 +151,7 @@ class ConnectionInitializer:
         if not isinstance(identity, IdentityResult):
             raise ProtocolError("identity refresh returned invalid data")
         self._state.validate_identity(identity, recovery=True)
+        runner.raise_if_interrupted()
         collected_at, collected_at_ns = collection_time(self._clock)
         published = self._snapshot_store.publish_device_info(
             identity.device_info,

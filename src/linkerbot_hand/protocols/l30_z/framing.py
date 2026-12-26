@@ -6,21 +6,23 @@ from linkerbot_transport import CANRouteKey
 from linkerbot_transport.canfd import CANFDMessage
 
 from ...api.errors import DeviceFaultError, ProtocolError
+from .._native import fd
 
-RESPONSE_BIT = 1 << 26
-_WRITE_BIT = 1 << 25
-
-POSITION = 0x01
-TORQUE = 0x02
-SPEED = 0x05
-ENABLE = 0x08
-TEMPERATURE = 0x33
-FAULT = 0x35
-CURRENT = 0x36
-FINGERS = (0xB1, 0xB2, 0xB3, 0xB4, 0xB5)
-PRODUCT_CODE = 0xC0
-VERSION = 0xC1
-DEVICE_ADDRESS = 0xC3
+(
+    RESPONSE_BIT,
+    _WRITE_BIT,
+    POSITION,
+    TORQUE,
+    SPEED,
+    ENABLE,
+    TEMPERATURE,
+    FAULT,
+    CURRENT,
+    FINGERS,
+    PRODUCT_CODE,
+    VERSION,
+    DEVICE_ADDRESS,
+) = fd.z_commands
 
 _STATUS = {
     0x01: "hand side not configured",
@@ -36,7 +38,7 @@ def _request_id(node_id: int, command: int, write: bool) -> int:
     if type(command) is not int or not 0 <= command <= 0xFF or type(write) is not bool:
         raise ProtocolError("L30 requires a byte command and boolean write flag")
     # Priority and subcommand are zero for every supported object.
-    return (node_id << 20) | (command << 12) | (_WRITE_BIT if write else 0)
+    return fd.z_id(node_id, command, write)
 
 
 def response_route(node_id: int, command: int, *, write: bool = False) -> CANRouteKey:
@@ -62,7 +64,7 @@ def build_request(
         raise ProtocolError("invalid L30 request payload")
     return CANFDMessage(
         arbitration_id=_request_id(node_id, command, write),
-        data=bytes((len(payload), counter << 4)) + payload,
+        data=fd.l30_request(payload, counter),
         is_extended_id=True,
     )
 
@@ -81,21 +83,23 @@ def response_data(
     ):
         return None
     data = message.data
-    # A stale ACK for the same command cannot complete or fail the next write.
-    if (
-        request.arbitration_id & _WRITE_BIT
-        and len(data) >= 2
-        and data[1] >> 4 != request.data[1] >> 4
-    ):
+    try:
+        decoded = fd.z_response(
+            data, request.arbitration_id, request.data[1], fragmented
+        )
+    except ValueError as exc:
+        detail = str(exc).replace("L30-Z", "L30")
+        if detail == "invalid L30 transaction control":
+            raise ProtocolError(f"{detail} 0x{data[1]:02X}") from exc
+        raise ProtocolError(detail) from exc
+    if decoded is None:
         return None
-    if len(data) < 3 or not 1 <= data[0] <= len(data) - 2:
-        raise ProtocolError("L30 response length must include status and fit the frame")
-    if data[2]:
-        reason = _STATUS.get(data[2], "unknown device status")
-        raise DeviceFaultError(f"L30 status 0x{data[2]:02X}: {reason}")
-    # The upper nibble is a running frame count (it may change across fragments).
-    control = data[1] & 0x0F
-    # V6.1.5 uses 4/5 for the two fingertip fragments; the spec shows 8/9.
-    if control not in ((4, 5, 8, 9) if fragmented else (0,)):
-        raise ProtocolError(f"invalid L30 transaction control 0x{data[1]:02X}")
-    return data[1], data[3 : 2 + data[0]]
+    control, status, payload = decoded
+    _check_status(status)
+    return control, payload
+
+
+def _check_status(status: int) -> None:
+    if status:
+        reason = _STATUS.get(status, "unknown device status")
+        raise DeviceFaultError(f"L30 status 0x{status:02X}: {reason}")
