@@ -728,29 +728,22 @@ def test_unknown_or_incomplete_uid_encoding_keeps_configured_identity_unverified
         assert not hand.get_health().identity_verified
 
 
-def test_command_response_timeout_starts_after_request_wire_time():
+def test_command_response_timeout_starts_after_request_wire_time(native_cycle_timer):
     class SlowWireSlave(RegisterSlave):
-        def __init__(self):
-            super().__init__()
-            self.timers = []
+        reply_at = 0.0
 
         def write(self, data):
-            written = super().write(data)
             if data[1] == 0x10:
-                with self.lock:
-                    response = bytes(self.buffer)
-                    self.buffer.clear()
+                # 69 bytes take ~72 ms at 9600 8N1. Release the ACK 20 ms later
+                # without requiring a second timer thread to run before RX.
+                self.reply_at = time.perf_counter() + len(data) * 10 / 9600 + 0.02
+            return super().write(data)
 
-                def reply():
-                    with self.lock:
-                        self.buffer.extend(response)
-
-                # 69 bytes take about 72ms at 9600 8N1. Reply 20ms after
-                # transmission, within the configured 50ms response window.
-                timer = threading.Timer(len(data) * 10 / 9600 + 0.02, reply)
-                self.timers.append(timer)
-                timer.start()
-            return written
+        @property
+        def in_waiting(self):
+            if time.perf_counter() < self.reply_at:
+                return 0
+            return super().in_waiting
 
     slave = SlowWireSlave()
     hand = HandDevice(
@@ -765,13 +758,11 @@ def test_command_response_timeout_starts_after_request_wire_time():
     try:
         hand.open()
         previous = hand.get_snapshot().angles
-        assert hand.set_angles((100,) * 16).wait(1) is CommandStage.ACKNOWLEDGED
+        handle = hand.set_angles((100,) * 16)
+        assert handle.wait(1) is CommandStage.ACKNOWLEDGED, handle.error
         assert hand.get_snapshot().angles.meta.sequence == previous.meta.sequence
     finally:
         hand.close()
-        for timer in slave.timers:
-            timer.cancel()
-            timer.join(1)
 
 
 def test_configured_matrix_size_reduces_registers_transferred():
