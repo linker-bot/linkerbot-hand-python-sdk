@@ -28,10 +28,10 @@ If activation is blocked, use `.\.venv\Scripts\python.exe` instead of `python` i
 
 ## 2. Install Hand for development
 
-For Python-only changes, use the 2.0.0 sources of `linkerbot-hand-python` and place the full `linkerbot-transport` wheel for your Python version, operating system and CPU architecture in `./wheels`. A 1.x Transport installation cannot be reused. From the parent directory in Bash or PowerShell:
+For Python-only changes, use the 2.0.0 sources of `linkerbot-hand-python-sdk` and place the full `linkerbot-transport` wheel for your Python version, operating system and CPU architecture in `./wheels`. A 1.x Transport installation cannot be reused. From the parent directory in Bash or PowerShell:
 
 ```bash
-python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.0.0" -e ./linkerbot-hand-python
+python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.0.0" -e ./linkerbot-hand-python-sdk
 python -m pip check
 python -m pip show linkerbot-hand linkerbot-transport
 ```
@@ -39,7 +39,7 @@ python -m pip show linkerbot-hand linkerbot-transport
 **Only if you are changing native code:** follow the source build instructions in the matching Transport checkout. Use matching 2.0.0 sources or a verified set of revisions for the Python and C++ repositories. You need a C++17 compiler, Python development headers, Eigen3 and the matching Transport, Hand and Arm C++ sources. Once the build prerequisites are ready, use these commands **instead of** the wheel install above:
 
 ```bash
-python -m pip install -e "./linkerbot-transport[all]" -e ./linkerbot-hand-python
+python -m pip install -e "./linkerbot-transport[all]" -e ./linkerbot-hand-python-sdk
 python -m pip check
 ```
 
@@ -56,7 +56,7 @@ Install adapter drivers and the MiniCANFD vendor library separately. See [Interf
 Stop programs using the environment and activate it. From the parent directory:
 
 ```bash
-git -C linkerbot-hand-python pull --ff-only
+git -C linkerbot-hand-python-sdk pull --ff-only
 ```
 
 For a pinned checkout, select the matching revision instead. Resolve any local changes or diverging history before updating. Rerun the installation commands from step 2 if dependencies changed. When updating native sources, update the matching repositories together and rebuild the Transport extension: editable installs do not recompile C++ on import. Restart your programs.

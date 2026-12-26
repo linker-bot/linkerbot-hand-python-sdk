@@ -28,10 +28,10 @@ python -m pip install --upgrade pip
 
 ## 2. 安装 Hand 开发环境
 
-仅修改 Python 代码时，使用 `linkerbot-hand-python` 2.0.0 的源码，并将与 Python 版本、操作系统和 CPU 架构匹配的完整 `linkerbot-transport` wheel 放入 `./wheels`。不能沿用 1.x 的 Transport。在源码目录的上一级用 Bash 或 PowerShell 执行：
+仅修改 Python 代码时，使用 `linkerbot-hand-python-sdk` 2.0.0 的源码，并将与 Python 版本、操作系统和 CPU 架构匹配的完整 `linkerbot-transport` wheel 放入 `./wheels`。不能沿用 1.x 的 Transport。在源码目录的上一级用 Bash 或 PowerShell 执行：
 
 ```bash
-python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.0.0" -e ./linkerbot-hand-python
+python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.0.0" -e ./linkerbot-hand-python-sdk
 python -m pip check
 python -m pip show linkerbot-hand linkerbot-transport
 ```
@@ -39,7 +39,7 @@ python -m pip show linkerbot-hand linkerbot-transport
 **仅在修改原生代码时**，按配套 Transport 仓库的源码构建说明准备环境。Python 和 C++ 各仓库应使用配套的 2.0.0 源码或配套的已验证提交。需准备 C++17 编译器、Python 开发头文件、Eigen3 和配套的 Transport、Hand、Arm C++ 源码。准备好后，用以下命令**替代**上面的 wheel 安装：
 
 ```bash
-python -m pip install -e "./linkerbot-transport[all]" -e ./linkerbot-hand-python
+python -m pip install -e "./linkerbot-transport[all]" -e ./linkerbot-hand-python-sdk
 python -m pip check
 ```
 
@@ -56,7 +56,7 @@ python -c "from linkerbot_hand import HandDevice, discover_hands; from linkerbot
 停止使用该环境的程序，激活原来的环境。在源码目录的上一级执行：
 
 ```bash
-git -C linkerbot-hand-python pull --ff-only
+git -C linkerbot-hand-python-sdk pull --ff-only
 ```
 
 固定版本的安装应切换到配套提交。若有本地修改或分支分歧，先处理仓库状态。依赖变动后，重新执行第 2 步对应的安装命令。若修改了原生源码，需同步更新配套仓库并重新构建 Transport 扩展；可编辑安装不会在导入时自动编译 C++。更新后重启程序。
