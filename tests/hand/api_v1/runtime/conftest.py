@@ -1,6 +1,27 @@
 """Fixtures for the native HandDevice and custom transport compatibility."""
 
+import sys
+
 import pytest
+
+
+@pytest.fixture
+def native_cycle_timer():
+    """Keep the Windows timer tick below the virtual CAN polling intervals."""
+    if sys.platform != "win32":
+        yield
+        return
+
+    import ctypes
+
+    winmm = ctypes.WinDLL("winmm.dll")
+    if winmm.timeBeginPeriod(1) != 0:
+        pytest.fail("Could not request a 1 ms Windows timer for virtual CAN")
+    try:
+        yield
+    finally:
+        if winmm.timeEndPeriod(1) != 0:
+            pytest.fail("Could not release the virtual CAN timer request")
 
 
 @pytest.fixture

@@ -40,7 +40,7 @@ from .o30_classic_fake import ClassicO30Transport
 
 
 @pytest.fixture
-def native_channel(monkeypatch):
+def native_channel(monkeypatch, native_cycle_timer):
     monkeypatch.setenv("LINKERBOT_TRANSPORT_BACKEND", "native")
     return f"native-hand-{uuid.uuid4().hex}"
 

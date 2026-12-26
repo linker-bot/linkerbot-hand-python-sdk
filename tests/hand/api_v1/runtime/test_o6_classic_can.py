@@ -149,7 +149,9 @@ def test_classic_discovery_preserves_mode_and_endpoint(model, side):
         _classic_channel(),
         {TransportKind.CAN: lambda: ClassicSixTransport(script)},
     )
-    report = discover_hands(replace(_FAST, hop_request_ids=(0x123,)), source=source)
+    # This checks discovery metadata, not a sub-tick response deadline.
+    config = replace(_FAST, hop_request_ids=(0x123,), response_timeout_s=0.05)
+    report = discover_hands(config, source=source)
     candidate = report.require_one()
     assert candidate.model == model and candidate.side is side
     assert candidate.wire_protocol is TransportKind.CAN
