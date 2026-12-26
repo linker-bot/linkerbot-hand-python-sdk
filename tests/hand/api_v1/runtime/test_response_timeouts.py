@@ -19,17 +19,15 @@ from linkerbot_hand.api import (
     ValidationError,
 )
 from linkerbot_hand.protocols.l30.framing import parse_can_id as parse_l30_id
-from linkerbot_hand.protocols.o20.codec import parse_can_id as parse_o20_id
 from linkerbot_transport.canfd import CANFDMessage
 from linkerbot_transport.testing import FakeTransport
 from tests.hand.api_v1.sample_contract import native_sample
 
 from .classic_can_fake import ScriptedClassicCANTransport, make_script, wait_until
 from .l30_canfd_fake import L30DeviceScript, ScriptedL30Transport
-from .o20_canfd_fake import O20DeviceScript, ScriptedO20Transport
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 
-_MODELS = ("L6", "O6", "L20Lite", "L20", "O20", "L30", "O30")
+_MODELS = ("L6", "O6", "L20Lite", "L20", "L30", "O30")
 
 
 class DelayedReplies:
@@ -73,8 +71,6 @@ def devices(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable]:
         transport: FakeTransport
         if model in _MODELS[:4]:
             transport = ScriptedClassicCANTransport(make_script(model, side))
-        elif model == "O20":
-            transport = ScriptedO20Transport(O20DeviceScript(side))
         elif model == "L30":
             transport = ScriptedL30Transport(L30DeviceScript())
         else:
@@ -102,9 +98,6 @@ def devices(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable]:
 def _last_identity_reply(model: str, message: can.Message | CANFDMessage) -> bool:
     if model in _MODELS[:4]:
         return bytes(message.data[:1]) == b"\xc4"
-    if model == "O20":
-        _, register, write = parse_o20_id(message.arbitration_id)
-        return register == 0 and not write
     if model == "L30":
         frame = parse_l30_id(message.arbitration_id)
         return frame.parent == 3 and frame.subcommand == 3
@@ -201,9 +194,6 @@ def _angle_reply(model: str, message: can.Message | CANFDMessage) -> bool:
     if model in _MODELS[:4]:
         opcode = {"L6": 0x01, "O6": 0x01, "L20Lite": 0x04, "L20": 0x45}[model]
         return message.data[0] == opcode
-    if model == "O20":
-        _, register, write = parse_o20_id(message.arbitration_id)
-        return register == 3 and not write
     if model == "L30":
         frame = parse_l30_id(message.arbitration_id)
         return frame.parent == 5 and frame.subcommand == 1
@@ -298,11 +288,8 @@ def test_ordinary_override_applies_to_configuration_acknowledgement(
         release_ack.set()
 
 
-@pytest.mark.parametrize("model", ("O20", "L30"))
-def test_dispatch_only_commands_do_not_gain_a_response_wait(
-    devices: Callable, model: str
-) -> None:
-    hand, _ = devices(model, config=DeviceConfig(transaction_timeout_s=1.0))
+def test_dispatch_only_commands_do_not_gain_a_response_wait(devices: Callable) -> None:
+    hand, _ = devices("L30", config=DeviceConfig(transaction_timeout_s=1.0))
     hand.open()
 
     handle = hand.set_angles((0,) * len(hand._get_profile().joints))
@@ -338,7 +325,7 @@ def test_tactile_final_stage_keeps_default_or_uses_override(
     sample = hand.get_force("fn", timeout=2)
 
     assert sample is not None
-    assert len(sample.tactile) == 5
+    assert len(sample.fn.raw) == 5
 
 
 def test_explicit_ordinary_window_can_shorten_protocol_default(

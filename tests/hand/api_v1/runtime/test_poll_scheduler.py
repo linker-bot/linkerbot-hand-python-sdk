@@ -483,7 +483,7 @@ def test_feedback_only_rejects_profile_without_current_state_responses() -> None
 
 
 def test_adaptive_no_feedback_profile_never_uses_commands_as_feedback() -> None:
-    capabilities = get_declared_capabilities("o20", side="left")
+    capabilities = get_declared_capabilities("l30")
     scheduler = PollScheduler(capabilities)
     scheduler.replace(PollingPlan(angles_hz=10), now=0.0)
 
@@ -572,7 +572,10 @@ def test_stop_prevents_new_poll_claims_and_idle_tracks_started_work() -> None:
     assert scheduler.wait_idle(clock=clock, timeout_s=0)
 
 
-def test_single_inflight_producer_gets_one_bounded_handoff_after_ack(monkeypatch):
+@pytest.mark.parametrize("allow,arrived", [(True, True), (True, False), (False, False)])
+def test_single_inflight_producer_gets_one_bounded_handoff_after_ack(
+    monkeypatch, allow, arrived
+):
     actor = object.__new__(DeviceActor)
     actor._commands = SimpleNamespace(can_take_latest=lambda _: True)
     actor._polling = SimpleNamespace(angle_command_can_fulfill_feedback=True)
@@ -590,14 +593,20 @@ def test_single_inflight_producer_gets_one_bounded_handoff_after_ack(monkeypatch
 
     def handoff(_runner, **kwargs):
         waits.append(kwargs)
-        return True
+        return arrived
 
     monkeypatch.setattr(actor, "_dispatch_one_interstage_angle_transaction", dispatch)
     monkeypatch.setattr(actor, "_raise_if_generation_ended", lambda: None)
     monkeypatch.setattr(actor, "_wait_for_imminent_interstage_angle_command", handoff)
-    assert actor._dispatch_interstage_angle_work(None, next_stage_duration_s=0.001)
-    assert len(dispatched) == 2
-    assert waits == [{"next_stage_duration_s": 0.001, "handoff_s": 0.00015}]
+    reserved = actor._dispatch_interstage_angle_work(
+        None, next_stage_duration_s=0.001, allow_handoff=allow
+    )
+    # A timed-out handoff consumes its allowance too; a spent budget never waits.
+    assert reserved is allow
+    assert len(dispatched) == (2 if arrived else 1)
+    assert waits == (
+        [{"next_stage_duration_s": 0.001, "handoff_s": 0.00015}] if allow else []
+    )
 
 
 @pytest.mark.parametrize("mode", ["arrival", "timeout", "stop", "close"])

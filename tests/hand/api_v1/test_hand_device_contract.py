@@ -23,6 +23,7 @@ from linkerbot_hand.api import (
     UnsupportedOperationError,
     ValidationError,
 )
+from linkerbot_hand.api._force import merge_force_samples
 from linkerbot_hand.api._readings import ForceFieldSample, ForceSample, SampleMeta
 from linkerbot_hand.api._snapshot import HandSnapshot as CachedSnapshot
 from linkerbot_hand.api.enums import DataOrigin, SampleProjection
@@ -37,7 +38,6 @@ _MODEL_CONFIGS = (
     ("o6", "right"),
     ("l20lite", "left"),
     ("l20", "right"),
-    ("o20", "left"),
     ("l30", None),
     ("o30", "right"),
 )
@@ -307,8 +307,6 @@ class FakeRuntime:
         ):
             meta = self.snapshot.angles.meta
             sample = ForceSample(
-                raw=(0,) * 5,
-                tactile=(),
                 meta=meta,
                 fields=(
                     ForceFieldSample(
@@ -328,7 +326,7 @@ class FakeRuntime:
             )
             self.snapshot = replace(
                 self.snapshot,
-                force=sample,
+                force=merge_force_samples(self.snapshot.force, sample),
                 snapshot_sequence=self.snapshot.snapshot_sequence + 1,
             )
             return sample
@@ -453,7 +451,7 @@ def test_initial_snapshot_and_health_are_shaped_from_capabilities(
     assert all(item.pending == 0 for item in health.command_families)
 
 
-@pytest.mark.parametrize("model", ("O30i", "o30i", "L25", "l25"))
+@pytest.mark.parametrize("model", ("O30i", "o30i", "L25", "l25", "O20", "o20"))
 def test_historical_model_configuration_is_rejected_before_io(model: str) -> None:
     transport = SpyDependency()
     factory = RuntimeFactory()
@@ -665,7 +663,7 @@ def test_every_declared_telemetry_channel_has_one_typed_facade_route(
         )
         if telemetry.semantic is TelemetrySemantic.FORCE:
             assert sample.meta == cached.meta
-            assert sample.tactile is cached.tactile
+            assert sample.fields == cached.fields
             if telemetry.payload_projection is SampleProjection.TACTILE_DESCRIPTOR:
                 assert sample.requested_fields == tuple(f.name for f in sample.fields)
             else:

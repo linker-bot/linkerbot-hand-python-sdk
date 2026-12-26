@@ -39,6 +39,7 @@ class ClassicCANDeviceScript:
     bad_command_echoes: dict[int, tuple[int, ...]] = field(default_factory=dict)
     dropped_command_responses: set[int] = field(default_factory=set)
     sensor_type: int = 2
+    l20_fns: tuple[int, int, int, int, int] = (0, 0x0102, 0x1001, 0x2345, 0x0100)
 
     def __post_init__(self) -> None:
         if self.model not in {"L6", "O6", "L20Lite", "L20"}:
@@ -177,7 +178,8 @@ class ClassicCANDeviceScript:
             for row in reversed(range(rows))
         )
         if self.model == "L20" and self.sensor_type == 2:
-            resultant = sum(sum(frame.data[2:]) for frame in frames)
+            # The device reports FnS independently of the matrix rows.
+            resultant = self.l20_fns[finger]
             frames += (
                 self._frame(bytes((opcode, 0xFF)) + resultant.to_bytes(2, "little")),
             )

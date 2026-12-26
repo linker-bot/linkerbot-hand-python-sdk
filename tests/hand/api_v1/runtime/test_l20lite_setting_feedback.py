@@ -151,6 +151,8 @@ def test_failed_setting_quarantines_late_groups_before_same_opcode_read(
         assert failed.error.code is (
             ErrorCode.TIMEOUT if failure == "missing" else ErrorCode.PROTOCOL
         )
+        if failure == "missing":
+            assert failed.error.error_type == "ResponseTimeoutError"
         feedback = getattr(hand, "get_" + cached)(timeout=1)
         assert feedback.raw == old_cache.raw
         assert feedback.meta.sequence == old_cache.meta.sequence

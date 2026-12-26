@@ -15,6 +15,7 @@ from linkerbot_hand import (
     ValidationError,
 )
 from linkerbot_hand.protocols.o30.codec import MI_FAULT, MI_POSITION, encode_v25
+from tests.hand.api_v1.sample_contract import native_sample
 
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 
@@ -175,7 +176,7 @@ def test_tactile_read_can_finish_with_a_target_behind_a_force_operation():
             normal = hand.set_angles([33] * 20)
             for reply in held:
                 transport.emit(reply)
-            assert len(tactile.result(timeout=3).sensors) == 5
+            assert len(native_sample(tactile.result(timeout=3)).sensor_metadata) == 5
         assert forced.wait(timeout=1) is CommandStage.ACKNOWLEDGED
         assert normal.wait(timeout=1) is CommandStage.ACKNOWLEDGED
         assert [m.data for m in script.sent_messages[-3:]] == [

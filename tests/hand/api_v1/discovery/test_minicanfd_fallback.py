@@ -328,12 +328,12 @@ def test_legacy_library_reports_unsupported_channel_one(minicanfd_library):
 
 
 def test_windows_does_not_apply_linux_channel_fallback(minicanfd_library, monkeypatch):
-    from linkerbot_transport.canfd import ctypes_backend
+    import platform
 
     lib = minicanfd_library
     lib.CAN_ScanDevice.return_value = 1
     lib.CAN_GetDevType = Mock(return_value=1)
-    monkeypatch.setattr(ctypes_backend.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
     source = MiniPeers({})
 
     report = discover_hands(_FAST, source=source)

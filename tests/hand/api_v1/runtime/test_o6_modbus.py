@@ -297,13 +297,13 @@ def test_force_queries_actual_per_finger_geometry_and_never_uses_fc03_or_fc06():
     slave.geometry = {1: 0xA4, 2: 0xC6, 3: 0x23, 4: 0x11, 5: 0x64}
     with closing(hand.open()):
         sample = hand.get_force(timeout=2)
-        assert len(sample.tactile) == 5
-        for sensor, matrix in enumerate(sample.tactile, 1):
+        assert len(sample.fn.raw) == 5
+        for sensor, (shape, points) in enumerate(
+            zip(native_sample(sample).matrix_shapes, sample.fn.raw, strict=True), 1
+        ):
             rows, columns = slave.geometry[sensor] >> 4, slave.geometry[sensor] & 15
-            assert (matrix.rows, matrix.columns) == (rows, columns)
-            assert sum(matrix.raw, ()) == tuple(
-                (sensor + i) % 256 for i in range(rows * columns)
-            )
+            assert shape == (rows, columns)
+            assert points == tuple((sensor + i) % 256 for i in range(rows * columns))
         assert all(fc in (4, 16) for _, fc, _, _ in slave.requests)
         assert [r[3] for r in slave.requests if r[1:3] == (4, 47)] == [40, 72, 6, 1, 24]
         assert [r for r in slave.requests if r[1] == 16] == [(40, 16, 18, 1)] * 5
@@ -314,9 +314,11 @@ def test_large_matrix_is_split_at_modbus_read_limit_and_assembled_in_order():
     slave.geometry = dict.fromkeys(range(1, 6), 0xFF)
     with closing(hand.open()):
         sample = hand.get_force(timeout=2)
-        for sensor, matrix in enumerate(sample.tactile, 1):
-            assert (matrix.rows, matrix.columns) == (15, 15)
-            assert sum(matrix.raw, ()) == tuple((sensor + i) % 256 for i in range(225))
+        for sensor, (shape, points) in enumerate(
+            zip(native_sample(sample).matrix_shapes, sample.fn.raw, strict=True), 1
+        ):
+            assert shape == (15, 15)
+            assert points == tuple((sensor + i) % 256 for i in range(225))
         assert [r[2:] for r in slave.requests if r[1] == 4 and r[2] >= 47] == [
             (47, 125),
             (172, 100),
@@ -351,7 +353,7 @@ def test_partial_force_failure_preserves_previous_batch_and_next_read_starts_fre
         slave.wrong_sensor = slave.fail_data_sensor = slave.drop = None
         slave.geometry[5] = 0xA4
         slave.bad_cell = False
-        assert hand.get_force(timeout=2).tactile == previous.tactile
+        assert hand.get_force(timeout=2).fn.raw == previous.fn.raw
 
 
 def test_second_chunk_failure_cannot_publish_a_short_or_partial_matrix():

@@ -9,6 +9,7 @@ from linkerbot_hand import (
     CommandStage,
     DataOrigin,
     PollingPlan,
+    ProtocolError,
     StallHoldTorqueSample,
     UnsupportedOperationError,
     ValidationError,
@@ -127,7 +128,7 @@ def test_l20_scalar_tactile_uses_own_queries_and_does_not_apply_other_models_sen
         assert sample.fns.raw == ((1,), (2,), (3,), (4,), (5,))
         assert sample.fds.raw == ((127,), (128,), (254,), (255,), (0,))
         assert sample.fds.valid_values is None
-        assert not sample.tactile
+        assert sample.fn is None
         assert sample.px.raw[-1] == (15,)
         assert (
             sample.meta.sequence > 0
@@ -186,3 +187,34 @@ def test_baudrate_changes_are_unsupported_without_traffic_or_connection_changes(
         assert transport.get_health().connected and not slave.closed
         hand.stop_polling()
         assert hand.get_angles(timeout=1).meta.sequence > 0
+
+
+def test_custom_register_backend_keeps_original_constructor_and_addresses():
+    from linkerbot_hand.protocols.modbus import (
+        JointRegisterLayout,
+        MatrixRegisterLayout,
+        ModbusRegisterBackend,
+    )
+
+    backend = ModbusRegisterBackend(
+        slave_id=7,
+        layout=JointRegisterLayout(3, (2, 0)),
+        command_addresses={},
+        telemetry_addresses={},
+        response_timeout_s=0.4,
+    )
+    tx = backend.matrix_transaction(MatrixRegisterLayout(501, 504, 10))
+    (select,) = tx.request_messages
+    assert (select.slave_id, select.address, select.values) == (7, 501, (1,))
+    (read,) = tx.next_transaction.request_messages
+    assert (read.function, read.address, read.count) == (4, 504, 12)
+
+
+def test_l20_modbus_fault_mask_rejects_invalid_active_slot_before_publication():
+    hand, slave, _ = l20_hand()
+    with closing(hand.open()):
+        previous = hand.get_faults(timeout=1)
+        slave.inputs[1][90 + L20_LAYOUT.offsets[0]] = 256
+        with pytest.raises(ProtocolError, match="byte mask"):
+            hand.get_faults(timeout=1)
+        assert hand.get_snapshot().fault_statuses == previous

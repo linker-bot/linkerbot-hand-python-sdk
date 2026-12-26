@@ -1,10 +1,8 @@
 """Read-only register profile recognition, using actual serial frame parsing."""
 
-import ntpath
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from functools import partial
-from types import SimpleNamespace
 
 import pytest
 
@@ -22,17 +20,22 @@ from linkerbot_hand import (
     discover_hands,
 )
 from linkerbot_transport.modbus import ModbusRTUTransport, crc16
-from linkerbot_transport.rs485 import serial as serial_backend
 
 from ..runtime.test_l6_modbus import L6Slave
 from ..runtime.test_l20_modbus import RegisterSlave
 from ..runtime.test_o6_modbus import O6Slave
+
+# These peers stage serial bytes in write(), but the RTU worker publishes
+# their responses asynchronously. The logical fixture's immediate queue
+# read can time out before that worker has had a chance to publish.
+pytestmark = pytest.mark.parametrize("discovery_clock", ("real",), indirect=True)
 
 CONFIG = DiscoveryConfig(
     backends=("rs485",),
     response_timeout_s=0.1,
     send_timeout_s=0.1,
     inter_request_delay_s=0,
+    rs485=RS485DiscoveryConfig(slave_ids=(1, 39, 40)),
 )
 
 
@@ -143,6 +146,31 @@ def test_three_hands_are_discovered_at_their_ids_then_open_with_the_same_api():
     assert all(s.closed for s in source.sessions)
 
 
+def test_automatic_scan_reaches_last_valid_slave_without_an_address_list(monkeypatch):
+    from linkerbot_hand.discovery import _modbus
+    from linkerbot_transport import TimeoutError as TransportTimeout
+
+    slave = L6Slave()
+    reads = []
+
+    def read(_transport, address, start, count, _config):
+        reads.append((address, start))
+        if address != 247 or start != 154:
+            raise TransportTimeout("no response")
+        return tuple(slave.inputs[40][start : start + count])
+
+    monkeypatch.setattr(_modbus, "_read", read)
+    report = discover_hands(
+        replace(CONFIG, rs485=RS485DiscoveryConfig()),
+        source=Source({"serial0": L6Slave}),
+    )
+    assert report.require_one().address.node_id == 247
+    assert {address for address, _ in reads} == set(range(1, 248))
+    assert list(dict.fromkeys(address for address, _ in reads))[:3] == [1, 39, 40]
+    assert all(start in (30, 154, 200) for _, start in reads)
+    assert not report.failures
+
+
 def test_wrong_direction_values_and_259_do_not_identify_a_six_axis_hand():
     def malformed():
         slave = RegisterSlave()
@@ -200,24 +228,6 @@ def test_rs485_recipe_preserves_settings_and_deduplicates_port_aliases(tmp_path)
     assert transport.serial_config.baudrate == 921600
     assert transport.pool_key == recipe.connection_key
     assert not transport.get_health().connected
-
-
-def test_rs485_discovery_deduplicates_windows_com_names(monkeypatch):
-    monkeypatch.setattr(serial_backend, "os", SimpleNamespace(name="nt", path=ntpath))
-    config = DiscoveryConfig(
-        rs485=RS485DiscoveryConfig(
-            ports=("COM7", "com7", r"\\.\COM7", r"\\.\com7", "COM8"), baudrate=921600
-        )
-    )
-    channels = RS485DiscoverySource().list_channels(config)
-    assert len(channels) == 2
-    assert [channel.name for channel in channels] == ["rs485:COM7", "rs485:COM8"]
-    for channel in channels:
-        (recipe,) = channel.transport_specs
-        transport = recipe.create_transport()
-        assert transport.serial_config.baudrate == 921600
-        assert transport.pool_key == recipe.connection_key
-        assert not transport.get_health().connected
 
 
 def test_discovered_identity_is_rechecked_before_baseline_on_device_replacement():

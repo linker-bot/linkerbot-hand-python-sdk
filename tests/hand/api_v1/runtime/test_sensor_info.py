@@ -61,7 +61,7 @@ def test_hop_info_never_reads_data_and_force_reuses_the_same_discovery(
         assert len(script.sent_messages) == before
 
 
-@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L30", "O20"])
+@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L30"])
 def test_fixed_classic_info_uses_documented_shape_without_inventing_sensor_type(model):
     profile = get_declared_capabilities(model, side=None if model == "L30" else "left")
     info = sensor_info_from_profile(profile)

@@ -1,5 +1,6 @@
 """Hand bindings retry released lease cleanup without reopening transports."""
 
+import threading
 from unittest.mock import Mock
 
 import pytest
@@ -10,7 +11,8 @@ from linkerbot_hand.runtime._transport_arbiter import ARBITERS, TRANSPORT_POOL
 from linkerbot_hand.runtime._transport_binding import TransportBinding
 from linkerbot_transport import TransportState
 from linkerbot_transport.canfd import CANFDTransport
-from linkerbot_transport.canfd import ctypes_backend as native
+from linkerbot_transport.canfd.dispatcher import CANFDMessageDispatcher
+from linkerbot_transport.canfd.python_can_backend import PythonCANFDBackend
 from linkerbot_transport.errors import TransportError
 from linkerbot_transport.testing import FakeTransport
 
@@ -74,74 +76,52 @@ def test_binding_close_retries_after_final_transport_release_failure():
         binding.close()
 
 
-class NativeFunction:
-    def __init__(self, result=0):
-        self.result = result
-        self.calls = 0
-        self.restype = None
-        self.argtypes = None
+def test_hand_retries_dispatcher_cleanup_after_pool_acquire_failure(monkeypatch):
+    # Fail after the C++ loopback opens, then block the real rollback path.
+    backend = PythonCANFDBackend("hand-rollback", "fake")
+    handle = Mock(wraps=backend)
+    handle.close.side_effect = TransportError("native close failed")
+    original_start = threading.Thread.start
 
-    def __call__(self, *args):
-        self.calls += 1
-        return self.result
+    def fail_receiver_start(thread):
+        if thread.name == "CANFDMessageDispatcher.recv_loop":
+            raise TransportError("receiver startup failed")
+        original_start(thread)
 
-
-class FailingNativeLibrary:
-    """Keep the real CANFD backend; fail only vendor initialization/close."""
-
-    def __init__(self, name):
-        self._name = name
-        for method in (
-            "LibCANbus_Init",
-            "LibCANbus_Exit",
-            "CAN_OpenDevice",
-            "CAN_CloseDevice",
-            "CAN_ReadDevInfo",
-            "CANFD_Init",
-            "CANFD_Receive",
-        ):
-            setattr(self, method, NativeFunction())
-        self.CAN_ScanDevice = NativeFunction(1)
-        self.CANFD_Transmit = NativeFunction(1)
-        self.CANFD_Init.result = 1
-        self.CAN_CloseDevice.result = 1
-
-
-def test_hand_close_retries_native_cleanup_after_pool_acquire_failure(
-    monkeypatch, tmp_path
-):
-    library = FailingNativeLibrary(str(tmp_path / "failed-open.so"))
-    monkeypatch.setattr(native, "_load_library", lambda path: library)
-    transport = CANFDTransport()
+    monkeypatch.setattr(threading.Thread, "start", fail_receiver_start)
+    factory = Mock(
+        side_effect=lambda callback: CANFDMessageDispatcher(
+            interface=handle, on_bus_error=callback, start_send_worker=False
+        )
+    )
+    transport = CANFDTransport(dispatcher_factory=factory)
     hand = HandDevice(model="O6", side="left", transport=transport)
     key = (type(transport), transport.pool_key)
-    library_key = native._library_key(library)
     try:
         with pytest.raises(LifecycleError, match="cleanup did not complete"):
             hand.open()
         assert hand._runtime is not None
         assert TRANSPORT_POOL.lease_count(key) == 0
         assert key in TRANSPORT_POOL.active_keys()
-        assert native._open_channel_counts[library_key] == 1
-        close_calls = library.CAN_CloseDevice.calls
+        close_calls = handle.close.call_count
         with pytest.raises(LifecycleError):
             hand.close()
-        assert library.CAN_CloseDevice.calls > close_calls
-        assert library.CAN_OpenDevice.calls == 1
+        assert handle.close.call_count > close_calls
+        assert factory.call_count == 1
 
-        library.CAN_CloseDevice.result = 0
+        handle.close.side_effect = None
         hand.close()
         assert key not in TRANSPORT_POOL.active_keys()
-        assert native._open_channel_counts.get(library_key, 0) == 0
-        assert library.CAN_OpenDevice.calls == 1
-        close_calls = library.CAN_CloseDevice.calls
+        assert factory.call_count == 1
+        close_calls = handle.close.call_count
         hand.close()
-        assert library.CAN_CloseDevice.calls == close_calls
+        assert handle.close.call_count == close_calls
         assert hand.get_health().lifecycle_state.value == "closed"
     finally:
-        library.CAN_CloseDevice.result = 0
+        handle.close.side_effect = None
         hand.close()
         TRANSPORT_POOL.close_idle(key)
+        backend.close()
 
 
 def test_binding_retains_lease_when_arbiter_setup_and_cleanup_fail(monkeypatch):

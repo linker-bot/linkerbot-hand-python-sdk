@@ -77,7 +77,7 @@ def test_explicit_joint_projection_keeps_age_fresh_and_invalidates_on_generation
     assert all(joint.angle_raw == 60 for joint in projected_joints(current, store))
 
 
-@pytest.mark.parametrize("model", ["l6", "o6", "l20", "l20lite", "l30", "o20", "o30"])
+@pytest.mark.parametrize("model", ["l6", "o6", "l20", "l20lite", "l30", "o30"])
 def test_channel_samples_match_full_view_and_projection_after_each_publication(
     model: str,
 ) -> None:

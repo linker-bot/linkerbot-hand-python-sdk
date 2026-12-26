@@ -7,6 +7,10 @@ import pytest
 from linkerbot_hand import DeviceConfig, HandDevice, TimeoutError, TransportKind
 from linkerbot_hand.api.errors import ProtocolError, ValidationError
 from linkerbot_hand.protocols.hop.sensors import sensor_data_chunks
+from tests.hand.api_v1.sample_contract import (
+    assert_force_matches_payloads,
+    native_sample,
+)
 
 from .o30_canfd_fake import ScriptedO30Transport
 from .o30_classic_fake import ClassicO30Transport
@@ -30,18 +34,18 @@ def make_hand(script, *, batch=True, classic=False):
 @pytest.mark.parametrize("batch", [True, False])
 @pytest.mark.parametrize("classic", [True, False])
 def test_first_and_cached_reads_preserve_data_with_expected_wire_requests(
-    batch, classic
+    native_o30_hand, batch, classic
 ):
     script = YuanChuScript()
-    with closing(make_hand(script, batch=batch, classic=classic).open()) as hand:
+    with closing(native_o30_hand(script, batch=batch, classic=classic).open()) as hand:
         previous_sequence = 0
         for _ in range(2):
             script.sent_messages.clear()
             sample = hand.get_force("xyz", timeout=2)
             assert sample.meta.sequence > previous_sequence
             previous_sequence = sample.meta.sequence
-            assert tuple(s.raw_data for s in sample.sensors) == tuple(
-                script._sensor_finger(i).data for i in range(1, 6)
+            assert_force_matches_payloads(
+                sample, (script._sensor_finger(i).data for i in range(1, 6))
             )
             reads = [tuple(m.data) for m in script.sent_messages if m.data[0] == 0x32]
             if classic:
@@ -66,8 +70,31 @@ def test_first_and_cached_reads_preserve_data_with_expected_wire_requests(
                 selects = [
                     m for m in script.sent_messages if m.data[:3] == b"\x31\x6e\x01"
                 ]
-                assert len(selects) == 5
-                assert len(script.sent_messages) == 5 + len(expected) * 5
+                assert [len(m.data) for m in selects] == [4, 3] * 5
+                assert len(script.sent_messages) == 10 + len(expected) * 5
+
+
+def test_selector_change_after_data_forces_new_discovery(native_o30_hand):
+    class ChangedSelector(YuanChuScript):
+        drift = False
+
+        def respond(self, request):
+            replies = super().respond(request)
+            if self.drift and bytes(request.data) == b"\x31\x6e\x01":
+                return (self._response(0x31, 0x6E, b"\x02"),)
+            return replies
+
+    script = ChangedSelector()
+    with closing(native_o30_hand(script).open()) as hand:
+        good = hand.get_force(timeout=2)
+        script.drift = True
+        with pytest.raises(ProtocolError, match="identity changed"):
+            hand.get_force(timeout=2)
+        assert hand.get_snapshot().force.meta.sequence == good.meta.sequence
+        script.drift = False
+        script.sent_messages.clear()
+        assert hand.get_force(timeout=2).meta.sequence == good.meta.sequence + 1
+        assert any(m.data == b"\x31\x00\x2c" for m in script.sent_messages)
 
 
 class FragmentScript(YuanChuScript):
@@ -75,6 +102,8 @@ class FragmentScript(YuanChuScript):
 
     def respond(self, request):
         replies = super().respond(request)
+        if self.mode == "late" and bytes(request.data) == b"\x01\x00\x19":
+            return (self.late_fragment, *replies)
         if bytes(request.data) != b"\x32\x00\xf1":
             return replies
         assert [r.data[2] for r in replies] == [61, 61, 61, 58]
@@ -94,7 +123,9 @@ class FragmentScript(YuanChuScript):
 
 
 @pytest.mark.parametrize("mode", ["missing", "wrong"])
-def test_selector_failure_never_sends_data_or_publishes_partial_sample(mode):
+def test_selector_failure_never_sends_data_or_publishes_partial_sample(
+    native_o30_hand, mode
+):
     class EchoScript(YuanChuScript):
         enabled = False
 
@@ -107,7 +138,7 @@ def test_selector_failure_never_sends_data_or_publishes_partial_sample(mode):
             return replies
 
     script = EchoScript()
-    with closing(make_hand(script).open()) as hand:
+    with closing(native_o30_hand(script).open()) as hand:
         good = hand.get_force(timeout=2)
         script.sent_messages.clear()
         script.enabled = True
@@ -121,13 +152,15 @@ def test_selector_failure_never_sends_data_or_publishes_partial_sample(mode):
         assert hand.get_force(timeout=2).meta.sequence == good.meta.sequence + 1
 
 
-def test_reordered_and_identical_duplicate_fragments_assemble_exact_sensor_data():
+def test_reordered_and_identical_duplicate_fragments_assemble_exact_sensor_data(
+    native_o30_hand,
+):
     script = FragmentScript()
     script.mode = "reordered"
-    with closing(make_hand(script).open()) as hand:
+    with closing(native_o30_hand(script).open()) as hand:
         sample = hand.get_force("xyz", timeout=2)
-        assert tuple(s.raw_data for s in sample.sensors) == tuple(
-            script._sensor_finger(i).data for i in range(1, 6)
+        assert_force_matches_payloads(
+            sample, (script._sensor_finger(i).data for i in range(1, 6))
         )
 
 
@@ -135,10 +168,10 @@ def test_reordered_and_identical_duplicate_fragments_assemble_exact_sensor_data(
     "mode,error", [("missing", TimeoutError), ("conflict", ProtocolError)]
 )
 def test_incomplete_or_conflicting_round_never_publishes_partial_five_finger_data(
-    mode, error
+    native_o30_hand, mode, error
 ):
     script = FragmentScript()
-    with closing(make_hand(script).open()) as hand:
+    with closing(native_o30_hand(script).open()) as hand:
         good = hand.get_force("xyz", timeout=2)
         script.mode = mode
         with pytest.raises(error):
@@ -149,7 +182,9 @@ def test_incomplete_or_conflicting_round_never_publishes_partial_five_finger_dat
         # Deliver a missing fragment after the failed round. It must not turn
         # the old partial transaction into a newly published sample.
         if mode == "missing":
-            hand._transport.emit(script.late_fragment)
+            script.mode = "late"
+            hand.get_angles(timeout=1)
+            assert hand.get_snapshot().force.meta.sequence == good.meta.sequence
         script.mode = "normal"
         recovered = hand.get_force("xyz", timeout=2)
         assert recovered.meta.sequence == good.meta.sequence + 1
@@ -199,7 +234,10 @@ def test_angle_reservations_are_bounded_per_complete_tactile_read(monkeypatch):
             reservations.clear()
             sample = hand.get_force(timeout=2)
             assert len(reservations) == 2
-            assert all(len(sensor.raw_data) == 241 for sensor in sample.sensors)
+            assert all(
+                info.total_data_length == 241
+                for info in native_sample(sample).sensor_metadata
+            )
 
 
 def test_ack_handoffs_share_the_complete_tactile_reads_reservation_budget(monkeypatch):
@@ -224,7 +262,7 @@ def test_ack_handoffs_share_the_complete_tactile_reads_reservation_budget(monkey
         for _ in range(2):
             permitted.clear()
             query_considerations.clear()
-            assert len(hand.get_force(timeout=2).sensors) == 5
+            assert len(native_sample(hand.get_force(timeout=2)).sensor_metadata) == 5
             assert permitted[:2] == [True, True]
             assert permitted[2:] and not any(permitted[2:])
             assert len(query_considerations) == 1

@@ -52,7 +52,7 @@ def test_tashan_selectors_return_all_captured_fields_in_one_five_finger_read(fie
         }
         assert {field.name for field in first.fields} == set(fields or expected)
         first = native_sample(first)
-        assert first.raw == first.tactile == ()
+        assert not any(hasattr(first, name) for name in ("raw", "tactile", "sensors"))
         for name, values in expected.items():
             field = first.field(name)
             assert field.raw == tuple((value,) for value in values)
@@ -77,17 +77,20 @@ def test_tashan_selectors_return_all_captured_fields_in_one_five_finger_read(fie
         )
         assert native_sample(first.fd).encodings == ("U16",) * 5
         assert native_sample(first.px).encodings == ("U32",) * 5
-        for sensor in first.sensors:
-            metadata = sensor.metadata
+        for metadata in native_sample(first).sensor_metadata:
             assert metadata.sensor_type == "TASHAN_GATHER"
             assert metadata.available
             assert metadata.maximum_rows == metadata.maximum_columns == 0
             assert metadata.requested_rows == metadata.requested_columns == 0
             assert not metadata.rectangle_fill
             assert metadata.descriptor_length == 35
-            assert metadata.total_data_length == len(sensor.raw_data) == 14
-            assert tuple(field.byte_offset for field in sensor.fields) == (0, 4, 8, 10)
-        assert first.sensors[0].raw_data == bytes(14)
+            assert metadata.total_data_length == 14
+            assert tuple(field.byte_offset for field in metadata.field_descriptors) == (
+                0,
+                4,
+                8,
+                10,
+            )
         assert first.fn.raw[0] == (0.0,)
         assert first.fn.valid_values is None
         assert native_sample(first).status("fn") == "available"
@@ -98,12 +101,16 @@ def test_tashan_selectors_return_all_captured_fields_in_one_five_finger_read(fie
         assert [message.data for message in script.sent_messages[sent:]] == [
             request
             for sensor_id in range(1, 6)
-            for request in (bytes((0x31, 0x6E, 1, sensor_id)), b"\x32\x00\x0e")
+            for request in (
+                bytes((0x31, 0x6E, 1, sensor_id)),
+                b"\x32\x00\x0e",
+                b"\x31\x6e\x01",
+            )
         ]
         assert {field.name for field in second.fields} == set(fields or expected)
-        assert [sensor.raw_data for sensor in second.sensors] == [
-            sensor.raw_data for sensor in first.sensors
-        ]
+        assert tuple(f.raw for f in second.fields) == tuple(
+            first.field(field.name).raw for field in second.fields
+        )
 
         sent = len(script.sent_messages)
         for name, values in expected.items():
@@ -142,7 +149,8 @@ def test_tashan_separate_sequential_getters_each_read_a_new_native_stream():
         samples = [hand.get_force(name, timeout=1) for name in ("fn", "ft", "fd", "px")]
         assert len({sample.meta.sequence for sample in samples}) == 4
         requests = script.sent_messages[sent:]
-        assert len(requests) == 40
+        assert len(requests) == 60
+        assert sum(message.data == b"\x31\x6e\x01" for message in requests) == 20
         assert sum(message.data == b"\x32\x00\x0e" for message in requests) == 20
 
 
@@ -161,11 +169,10 @@ def test_tashan_observed_direction_special_value_is_preserved_without_conversion
     hand = HandDevice(model="O30", side="right", transport=ScriptedO30Transport(script))
     with closing(hand.open()):
         sample = hand.get_force(timeout=1)
-        assert (sample is not None) and sample.sensors[1].metadata.available
+        assert (sample is not None) and native_sample(sample).sensor_metadata[
+            1
+        ].available
         assert sample.fn.raw[1] == sample.ft.raw[1] == (0.0,)
         assert sample.fd.raw[1] == (65535,)
         assert native_sample(sample.fd).units[1] is None
-        assert sample.sensors[1].raw_data == bytes.fromhex(
-            "0000000000000000ffff00000000"
-        )
         # Deliberately make no assertion about physical direction validity.

@@ -496,7 +496,7 @@ def test_adaptive_feedback_uses_queries_only_for_command_gaps() -> None:
 
 def test_adaptive_no_feedback_profile_keeps_querying_during_commands() -> None:
     hand, state, _transport = make_hand(
-        capabilities=get_declared_capabilities("o20", side="left"),
+        capabilities=get_declared_capabilities("l30"),
         config=DeviceConfig(command_rate_hz=500),
     )
     hand.open()
@@ -507,7 +507,7 @@ def test_adaptive_no_feedback_profile_keeps_querying_during_commands() -> None:
 
         deadline = time.monotonic() + 0.2
         while time.monotonic() < deadline:
-            hand.set_angles((0,) * 16)
+            hand.set_angles((0,) * len(hand.joint_names))
             time.sleep(0.01)
 
         wait_until(

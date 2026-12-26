@@ -243,7 +243,7 @@ def test_tactile_selected_fields_omit_duplicate_static_and_native_payloads():
     )
     b = replace(a, name="fns", raw=((5,), None), valid_values=((True,), None))
     c = replace(b, name="px", meta=second_meta, query_channel="force_px")
-    source = native.ForceSample(raw=(), tactile=(), meta=second_meta, fields=(a, b, c))
+    source = native.ForceSample(meta=second_meta, fields=(a, b, c))
     result = project_force(source)
     assert result.fn.meta is result.fns.meta
     assert result.px.meta != result.fn.meta
@@ -292,9 +292,7 @@ def test_angle_update_reuses_unchanged_tactile_and_preserves_new_identical_reply
         valid_values=((True,),),
         meta=force_meta,
     )
-    force = native.ForceSample(
-        raw=(), tactile=(), meta=force_meta, fields=(force_field,)
-    )
+    force = native.ForceSample(meta=force_meta, fields=(force_field,))
     angle = native.AngleSample(raw=(0,) * 20, meta=meta())
     source = replace(make_initial_snapshot(caps), force=force, angles=angle)
     first = project_snapshot(source, caps)
@@ -342,7 +340,6 @@ _ANGLE_CONVERTER_PROFILES = (
     ("O6", "legacy"),
     ("L20Lite", "legacy"),
     ("L20", "legacy"),
-    ("O20", "legacy"),
     ("L30", "legacy"),
     ("O30", "hop"),
     ("L6", "hop"),

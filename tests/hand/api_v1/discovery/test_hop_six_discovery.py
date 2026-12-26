@@ -2,7 +2,9 @@
 
 from contextlib import closing
 from dataclasses import replace
+from unittest.mock import patch
 
+import can
 import pytest
 
 from linkerbot_hand import (
@@ -16,9 +18,10 @@ from linkerbot_hand import (
     ValidationError,
     discover_hands,
 )
+from linkerbot_transport.canfd import CANFDMessage
 from tests.hand.api_v1.runtime.hop_six_fake import HOPSixScript
 from tests.hand.api_v1.runtime.o30_canfd_fake import ScriptedO30Transport
-from tests.hand.api_v1.runtime.test_o6_classic_can import ClassicSixTransport
+from tests.hand.api_v1.runtime.o30_classic_fake import ClassicO30Transport
 
 from .test_discovery import (
     _FAST,
@@ -29,20 +32,39 @@ from .test_discovery import (
 )
 
 
-@pytest.mark.parametrize("model", ["L6", "O6"])
-@pytest.mark.parametrize("side", [HandSide.LEFT, HandSide.RIGHT])
-def test_classic_discovery_preserves_mode_and_endpoint(model, side):
-    script = HOPSixScript(model, side, 0x123)
-    script.configuration[6] = 1
+@pytest.mark.parametrize("fd", [False, True])
+def test_o6_discovery_reads_uid_from_hop_payload(fd):
+    product = "LHO6"
+    uid = "LHO6-03.3-632-R-B-1-D"
+    script = HOPSixScript(product, side=HandSide.RIGHT, request_id=0x123)
+    script.device_uid = uid
+    wire = TransportKind.CAN_FD if fd else TransportKind.CAN
+    transport_class = ScriptedO30Transport if fd else ClassicO30Transport
     source = _Source(
-        _classic_channel(),
-        {TransportKind.CAN: lambda: ClassicSixTransport(script)},
+        _fd_channel() if fd else _classic_channel(),
+        {TransportKind.CAN: _empty_transport, wire: lambda: transport_class(script)},
     )
     report = discover_hands(replace(_FAST, hop_request_ids=(0x123,)), source=source)
     candidate = report.require_one()
-    assert candidate.model == model and candidate.side is side
-    assert candidate.wire_protocol is TransportKind.CAN
-    with closing(candidate.create_hand_device().open()) as hand:
+    assert candidate.model == "O6"
+    assert candidate.side is HandSide.RIGHT
+    assert candidate.wire_protocol is wire
+    assert candidate.identity.product_code == product
+    assert candidate.identity.serial_number == uid
+    assert candidate.identity.raw_identity[0x39:0x59] == uid.encode().ljust(32, b"\0")
+    identity_request = b"\x41\x39\x20" if fd else b"\x41\x39\x05"
+    assert any(message.data == identity_request for message in script.sent_messages)
+    assert script.identity_queries == 1
+    assert not script.command_messages
+    with patch.object(
+        type(candidate.transport),
+        "create_transport",
+        return_value=transport_class(script),
+    ):
+        hand = report.create_hand_devices()["o6r"]
+    with closing(hand.open()):
+        info = hand.get_device_info(timeout=1)
+        assert (info.product_code, info.serial_number) == (product, uid)
         assert hand.get_angles(timeout=1).raw == (10, 5, 11, 12, 13, 14)
 
 
@@ -71,8 +93,6 @@ def test_discovery_preserves_hop_protocol_and_endpoint(model, side, request_id, 
     assert not hasattr(candidate, "capabilities")
     assert candidate.hop_brs is brs
     assert not script.command_messages
-    from unittest.mock import patch
-
     with patch.object(
         type(candidate.transport),
         "create_transport",
@@ -112,8 +132,6 @@ def test_missing_reported_side_is_partial_not_guessed_from_id(model):
     assert candidate.side is None
     assert candidate.problems[0].code == "missing_side"
     # Explicit side remains the documented manual override for missing-side candidates.
-    from unittest.mock import patch
-
     with patch.object(
         type(candidate.transport),
         "create_transport",
@@ -147,8 +165,6 @@ def test_hop_options_reject_conflicting_discovered_id():
 
 
 def test_configured_nominal_bitrate_is_discoverable_without_retuning():
-    from unittest.mock import patch
-
     script = HOPSixScript()
     script.configuration[8] = 3
     source = _Source(
@@ -187,3 +203,83 @@ def test_unknown_hop_product_is_partial_with_unknown_model():
     assert candidate.status is DiscoveryStatus.PARTIAL
     assert candidate.problems[0].code == "unsupported_product"
     assert report.create_hand_devices() == {}
+
+
+@pytest.mark.parametrize("fd", (False, True))
+@pytest.mark.parametrize("broadcast", ("silent", "two_hands", "collision"))
+def test_shared_discovery_broadcast_and_fallback(fd, broadcast):
+    wire = TransportKind.CAN_FD if fd else TransportKind.CAN
+    transport_class = ScriptedO30Transport if fd else ClassicO30Transport
+    uses_fallback = broadcast == "silent"
+    primary = HOPSixScript("O6", HandSide.RIGHT, 0x028 if uses_fallback else 0x173)
+    secondary = HOPSixScript("L6", HandSide.LEFT, 0x174)
+    requests = []
+
+    class Bus(transport_class):
+        def send(self, message):
+            data = bytes(message.data)
+            addr = message.arbitration_id
+            if addr == 0x7FF or data[0] == 0x41 and data[1] == 0:
+                requests.append(addr)
+            if addr == secondary.request_id:
+                self.script = secondary
+            else:
+                self.script = primary
+            receipt = super().send(message)
+            if addr == 0x7FF and not uses_fallback:
+                assert data == bytes((0x41, 0x59, 8 if fd else 3))
+                endpoints = (
+                    (primary, secondary)
+                    if broadcast == "two_hands"
+                    else (primary, primary)
+                )
+                for endpoint in endpoints:
+                    reply = data + b"HOP".ljust(data[2], b"\0")
+                    if fd:
+                        self.emit(
+                            CANFDMessage(
+                                endpoint.request_id | 0x400,
+                                reply,
+                                is_extended_id=False,
+                                frame_type=4,
+                            )
+                        )
+                    else:
+                        self.emit(
+                            can.Message(
+                                arbitration_id=endpoint.request_id | 0x400,
+                                is_extended_id=False,
+                                data=reply,
+                            )
+                        )
+            return receipt
+
+    channel = (
+        replace(
+            _fd_channel(),
+            provider="socketcan",
+            probe_protocols=(TransportKind.CAN_FD, TransportKind.CAN),
+        )
+        if fd
+        else _classic_channel()
+    )
+    source = _Source(
+        channel, {TransportKind.CAN: _empty_transport, wire: lambda: Bus(primary)}
+    )
+    report = discover_hands(replace(_FAST, response_timeout_s=0.015), source=source)
+    assert [opened for opened, _ in source.created] == [wire]
+    assert not [failure for failure in report.failures if failure.code != "no_response"]
+    if broadcast == "silent":
+        assert requests == [0x7FF, 0x027, 0x028, 0x001, 0x002]
+        candidate = report.require_one()
+        assert (candidate.model, candidate.side) == ("O6", HandSide.RIGHT)
+    elif broadcast == "collision":
+        assert requests == [0x7FF]
+        candidate = report.require_one(allow_partial=True)
+        assert candidate.problems[0].code == "address_collision"
+        assert not report.verified_candidates
+    else:
+        assert requests == [0x7FF, 0x173, 0x174]
+        assert [
+            (c.model, c.address.request_id) for c in report.verified_candidates
+        ] == [("O6", 0x173), ("L6", 0x174)]

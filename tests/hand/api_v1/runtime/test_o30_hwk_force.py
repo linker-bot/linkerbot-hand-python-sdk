@@ -16,7 +16,10 @@ from linkerbot_hand import (
 )
 from linkerbot_hand.api.errors import ProtocolError
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
-from tests.hand.api_v1.sample_contract import native_sample
+from tests.hand.api_v1.sample_contract import (
+    assert_force_matches_payloads,
+    native_sample,
+)
 
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 from .test_o30_yuanchu_batch_reads import make_hand as make_wire_hand
@@ -55,15 +58,14 @@ def test_hwk_decodes_five_fingers_and_shares_one_native_read(selectors, batch):
         assert {f.name for f in selected.fields} == set(selectors or FIELDS)
         first = hand.get_force(*FIELDS, timeout=2)
         assert tuple(f.name for f in first.fields) == FIELDS
-        for index, sensor in enumerate(first.sensors, 1):
-            assert sensor.metadata.sensor_type == "TSSP_HWK"
-            assert (sensor.metadata.maximum_rows, sensor.metadata.maximum_columns) == (
+        for index, info in enumerate(native_sample(first).sensor_metadata, 1):
+            assert info.sensor_type == "TSSP_HWK"
+            assert (info.maximum_rows, info.maximum_columns) == (
                 12,
                 6,
             )
-            assert sensor.metadata.total_data_length == len(sensor.raw_data) == 78
-            assert sensor.raw_data == script._sensor_finger(index).data
-            assert tuple(f.byte_offset for f in sensor.fields) == (0, 2, 4, 6)
+            assert info.total_data_length == 78
+            assert tuple(f.byte_offset for f in info.field_descriptors) == (0, 2, 4, 6)
             assert first.fn.raw[index - 1] == tuple(
                 (index * 40 + i) % 256 for i in range(72)
             )
@@ -102,6 +104,7 @@ def test_hwk_decodes_five_fingers_and_shares_one_native_read(selectors, batch):
             for finger in range(1, 6)
             for request in (bytes((0x31, 0x6E, 1, finger)),)
             + ((b"\x32\x00\x4e",) if batch else (b"\x32\x00\x3d", b"\x32\x3d\x11"))
+            + (b"\x31\x6e\x01",)
         ]
         sent = len(script.sent_messages)
         with pytest.raises(UnsupportedOperationError):
@@ -128,7 +131,10 @@ def test_hwk_point_count_is_read_from_descriptor(rows, columns):
     with closing(make_hand(script).open()) as hand:
         sample = hand.get_force(*FIELDS, timeout=2)
         assert all(len(values) == count for values in sample.fn.raw)
-        assert all(len(sensor.raw_data) == 6 + count for sensor in sample.sensors)
+        assert all(
+            info.total_data_length == 6 + count
+            for info in native_sample(sample).sensor_metadata
+        )
         # Unverified HWK layouts retain the old <=61-byte request sequence.
         reads = [tuple(m.data) for m in script.sent_messages if m.data[0] == 0x32]
         expected = [
@@ -198,8 +204,8 @@ def test_hwk_classic_can_keeps_segmented_requests(batch):
         hand.get_force(*FIELDS, timeout=2)
         script.sent_messages.clear()
         sample = hand.get_force(*FIELDS, timeout=2)
-        assert tuple(s.raw_data for s in sample.sensors) == tuple(
-            script._sensor_finger(i).data for i in range(1, 6)
+        assert_force_matches_payloads(
+            sample, (script._sensor_finger(i).data for i in range(1, 6))
         )
         reads = [tuple(m.data) for m in script.sent_messages if m.data[0] == 0x32]
         expected = [
@@ -237,6 +243,6 @@ def test_hwk_batch_handles_reordering_duplicates_and_conflicts(conflict):
             script.alter = False
         sample = hand.get_force(*FIELDS, timeout=2)
         assert sample.meta.sequence == first.meta.sequence + 1
-        assert tuple(s.raw_data for s in sample.sensors) == tuple(
-            script._sensor_finger(i).data for i in range(1, 6)
+        assert_force_matches_payloads(
+            sample, (script._sensor_finger(i).data for i in range(1, 6))
         )

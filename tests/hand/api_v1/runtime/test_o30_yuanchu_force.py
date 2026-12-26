@@ -54,7 +54,9 @@ class YuanChuScript(O30DeviceScript):
         )
 
 
-def test_projection_preserves_duplicate_descriptor_fields_in_source_order():
+def test_projection_preserves_duplicate_descriptor_fields_in_source_order(
+    native_o30_hand,
+):
     class RepeatedFieldsScript(YuanChuScript):
         def _sensor_finger(self, selected_sensor):
             return replace(
@@ -63,12 +65,16 @@ def test_projection_preserves_duplicate_descriptor_fields_in_source_order():
                 data=struct.pack("<4BH", selected_sensor, 2, 3, 99, 4097),
             )
 
-    with closing(make_hand(RepeatedFieldsScript()).open()) as hand:
+    with closing(native_o30_hand(RepeatedFieldsScript()).open()) as hand:
         sample = hand.get_force("fn", "fns", timeout=3)
         assert sample.fn.raw == tuple((i, 2, 3) for i in range(1, 6))
         assert sample.fns.raw == ((4097,),) * 5
         assert tuple(field.name for field in sample.fields) == ("fn", "fns")
-        assert all(sensor.fields[2].values == (99,) for sensor in sample.sensors)
+        assert all(
+            tuple(field.semantic for field in info.field_descriptors)
+            == ("Fn", "Fn", "Rsv", "FnS")
+            for info in native_sample(sample).sensor_metadata
+        )
 
 
 def make_hand(script, classic=False, side=HandSide.RIGHT):
@@ -86,22 +92,21 @@ def make_hand(script, classic=False, side=HandSide.RIGHT):
 
 @pytest.mark.parametrize("classic", [False, True])
 @pytest.mark.parametrize("side", [HandSide.LEFT, HandSide.RIGHT])
-def test_yuanchu_fields_repeated_reads_and_control(classic, side):
+def test_yuanchu_fields_repeated_reads_and_control(native_o30_hand, classic, side):
     request_id = 2 if side is HandSide.LEFT else 1
     script = YuanChuScript(
         reported_side=side, request_id=request_id, response_id=request_id | 0x400
     )
-    hand = make_hand(script, classic, side)
+    hand = native_o30_hand(script, classic, side)
     with closing(hand.open()):
         sample = hand.get_force(*SELECTORS, timeout=3)
         assert tuple(f.name for f in sample.fields) == SELECTORS
         assert sample.requested_fields == SELECTORS
         assert sample.fn is sample.fns is None
-        for index, sensor in enumerate(sample.sensors, 1):
-            assert sensor.metadata.sensor_type == "TSSP_YC"
-            assert sensor.raw_data == script._sensor_finger(index).data
-            assert len(sensor.raw_data) == 241
-            assert tuple(f.byte_offset for f in sensor.fields) == (
+        for index, info in enumerate(native_sample(sample).sensor_metadata, 1):
+            assert info.sensor_type == "TSSP_YC"
+            assert info.total_data_length == 241
+            assert tuple(f.byte_offset for f in info.field_descriptors) == (
                 0,
                 228,
                 232,
@@ -173,9 +178,11 @@ def test_yuanchu_fields_repeated_reads_and_control(classic, side):
 
 @pytest.mark.parametrize("variant", ["TASHAN_GATHER", "TSSP_JZG"])
 @pytest.mark.parametrize("classic", [False, True])
-def test_legacy_force_fields_and_defaults_are_unchanged(variant, classic):
+def test_legacy_force_fields_and_defaults_are_unchanged(
+    native_o30_hand, variant, classic
+):
     script = O30DeviceScript(sensor_variant=variant)
-    with closing(make_hand(script, classic).open()) as hand:
+    with closing(native_o30_hand(script, classic).open()) as hand:
         sample = hand.get_force(timeout=3)
         expected = (
             ("fn", "ft", "fd", "px") if variant == "TASHAN_GATHER" else ("fn", "fns")
@@ -193,7 +200,7 @@ def test_legacy_force_fields_and_defaults_are_unchanged(variant, classic):
         assert hand.get_force(timeout=3).fn.raw == sample.fn.raw
 
 
-def test_mixed_sensors_preserve_absence_and_per_sensor_units():
+def test_mixed_sensors_preserve_absence_and_per_sensor_units(native_o30_hand):
     class Mixed(YuanChuScript):
         def _sensor_finger(self, selected_sensor):
             if selected_sensor == 2:
@@ -202,7 +209,7 @@ def test_mixed_sensors_preserve_absence_and_per_sensor_units():
                 return O30DeviceScript()._sensor_finger(3)
             return super()._sensor_finger(selected_sensor)
 
-    with closing(make_hand(Mixed()).open()) as hand:
+    with closing(native_o30_hand(Mixed()).open()) as hand:
         sample = hand.get_force("xyz", "fn", "t", timeout=3)
         assert sample.xyz.raw[1:3] == (None, None)
         assert sample.xyz.valid_values is None
@@ -211,29 +218,29 @@ def test_mixed_sensors_preserve_absence_and_per_sensor_units():
         assert native_sample(sample.fn).units[1] == "g"
 
 
-def test_length_error_does_not_publish_partial_sample():
+def test_length_error_does_not_publish_partial_sample(native_o30_hand):
     class BadLength(YuanChuScript):
         def _sensor_finger(self, selected_sensor):
             finger = super()._sensor_finger(selected_sensor)
             return replace(finger, data=finger.data[:-1])
 
-    with closing(make_hand(BadLength()).open()) as hand:
+    with closing(native_o30_hand(BadLength()).open()) as hand:
         with pytest.raises(ProtocolError, match="device reports"):
             hand.get_force("xyz", timeout=1)
         assert hand.get_snapshot().force is None
         assert hand.get_angles(timeout=1) is not None
 
 
-def test_no_sensor_is_still_unsupported():
+def test_no_sensor_is_still_unsupported(native_o30_hand):
     with (
-        closing(make_hand(O30DeviceScript()).open()) as hand,
+        closing(native_o30_hand(O30DeviceScript()).open()) as hand,
         pytest.raises(UnsupportedFirmwareError),
     ):
         hand.get_force("xyz", timeout=1)
 
 
-def test_rates_share_one_physical_query_including_automatic_force_rate():
-    with closing(make_hand(YuanChuScript()).open()) as hand:
+def test_rates_share_one_physical_query_including_automatic_force_rate(native_o30_hand):
+    with closing(native_o30_hand(YuanChuScript()).open()) as hand:
         hand.get_force("xyz", timeout=1)
         caps = hand._get_profile()
         plan = PollingPlan(force_xyz_hz=10, force_xs_hz=20, force_t_hz=5)
@@ -245,7 +252,7 @@ def test_rates_share_one_physical_query_including_automatic_force_rate():
 
 @pytest.mark.parametrize("name", SELECTORS)
 def test_new_fields_are_not_enabled_on_non_descriptor_models(name):
-    hand = HandDevice(model="O20", side="left", transport=object())
+    hand = HandDevice(model="L30", transport=object())
     with pytest.raises(UnsupportedOperationError):
         hand.get_force(name)
 
@@ -259,7 +266,7 @@ def test_descriptor_validation_remains_strict():
         make_hand(YuanChuScript()).get_force("xS")  # public selectors stay lowercase
 
 
-def test_captured_left_hand_press_decodes_through_public_api():
+def test_captured_left_hand_press_decodes_through_public_api(native_o30_hand):
     # Actual index-finger stream captured on 2026-11-17, not a live-test dependency.
     captured = bytes.fromhex(
         "0000000000000000000000000000000000000000f8ffffff00000000000000000000000000000000"
@@ -275,9 +282,8 @@ def test_captured_left_hand_press_decodes_through_public_api():
         def _sensor_finger(self, selected_sensor):
             return replace(super()._sensor_finger(selected_sensor), data=captured)
 
-    with closing(make_hand(Captured()).open()) as hand:
+    with closing(native_o30_hand(Captured()).open()) as hand:
         sample = hand.get_force(*SELECTORS, timeout=1)
-        assert sample.sensors[0].raw_data == captured
         assert sample.xyz.raw[0][1] == (0, 0, -8)
         assert sample.xs.raw[0] == (52,)
         assert sample.ys.raw[0] == sample.zs.raw[0] == (0,)
@@ -285,7 +291,9 @@ def test_captured_left_hand_press_decodes_through_public_api():
 
 
 @pytest.mark.parametrize("classic", [False, True])
-def test_independent_xyz_axes_keep_native_fields_and_share_the_query(classic):
+def test_independent_xyz_axes_keep_native_fields_and_share_the_query(
+    native_o30_hand, classic
+):
     class SeparateAxes(YuanChuScript):
         def _sensor_finger(self, selected_sensor):
             return replace(
@@ -294,7 +302,7 @@ def test_independent_xyz_axes_keep_native_fields_and_share_the_query(classic):
                 data=struct.pack("<57h", *range(-28, 29)),
             )
 
-    with closing(make_hand(SeparateAxes(), classic).open()) as hand:
+    with closing(native_o30_hand(SeparateAxes(), classic).open()) as hand:
         info = hand.get_sensor_info()["thumb"]
         assert info.fields == ("x", "y", "z")
         assert info.units == ("0.01N",) * 3

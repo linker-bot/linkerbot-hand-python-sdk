@@ -31,10 +31,16 @@ def test_transport_dependencies_request_backends_on_compatible_versions() -> Non
         assert requirement.name == "linkerbot-transport"
         assert requirement.extras == extras
         assert requirement.marker is None
-        assert "1.0.0" not in requirement.specifier
-        assert "1.0.1" in requirement.specifier
-        assert "1.1.0" in requirement.specifier
-        assert "2.0.0" not in requirement.specifier
+        assert "1.0.2" not in requirement.specifier
+        assert "2.0.0a1" not in requirement.specifier
+        assert "2.0.0a2" not in requirement.specifier
+        assert "2.0.0a3" not in requirement.specifier
+        assert "2.0.0a4" not in requirement.specifier
+        assert "2.0.0a5" not in requirement.specifier
+        assert "2.0.0rc1" not in requirement.specifier
+        assert "2.0.0" in requirement.specifier
+        assert "2.1.0" in requirement.specifier
+        assert "3.0.0" not in requirement.specifier
 
 
 def test_distribution_discovers_only_the_linkerbot_hand_namespace() -> None:

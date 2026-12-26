@@ -98,8 +98,8 @@ def test_tactile_yields_to_complete_angle_write_and_query(
         assert delayed
     assert len(snapshots) == 5
     assert all(sample is None for sample in snapshots)
-    assert len(force.tactile) == 5
-    assert all((m.rows, m.columns) == (12, 6) for m in force.tactile)
+    assert len(force.fn.raw) == 5
+    assert all(len(points) == 72 for points in force.fn.raw)
     assert force.meta.sequence == 1
     hand.stop_polling()
 
@@ -128,7 +128,7 @@ def test_missing_row_stops_next_finger_and_keeps_previous_atomic_sample(
     cached = hand.get_snapshot().force
     assert cached is not None
     assert cached.meta.sequence == first.meta.sequence
-    assert cached.tactile == first.tactile
+    assert cached.fn.raw == first.fn.raw
     assert not hand._get_profile().firmware_unsupported_telemetry
     assert hand.get_angles(timeout=1) is not None
 
@@ -155,8 +155,8 @@ def test_l20_hardware_trailers_do_not_break_tactile_or_next_angle_read(monkeypat
         for sequence in (1, 2):
             force = hand.get_force(timeout=1)
             assert force.meta.sequence == sequence
-            assert len(force.tactile) == 5
-            assert all((m.rows, m.columns) == (12, 6) for m in force.tactile)
+            assert len(force.fn.raw) == 5
+            assert all(len(points) == 72 for points in force.fn.raw)
             assert force.fns.raw == ((0x1234,),) * 5
             assert hand.get_angles(timeout=1) is not None
     finally:

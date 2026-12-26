@@ -115,6 +115,20 @@ def make_hand(slave=None, *, side="left", slave_id=40):
     return hand, slave, transport
 
 
+def test_hand_releases_borrowed_rtu_without_closing_or_replacing_it():
+    hand, slave, transport = make_hand()
+    with closing(transport):
+        transport.open()
+        generation = transport.get_health().generation
+        with closing(hand.open()):
+            assert hand.get_angles(timeout=0.2).raw
+            hand.recover(timeout=1)
+            assert transport.get_health().generation == generation
+        assert transport.get_health().connected
+        assert not slave.closed
+    assert slave.closed
+
+
 def test_l6_profile_keeps_rs485_units_fault_codes_and_stall_rules_separate_from_can():
     caps = get_declared_capabilities("L6", side="left", protocol="modbus_rtu")
     assert caps.joint_names == (
@@ -271,10 +285,12 @@ def test_force_reads_all_72_cells_including_registers_beyond_the_sheet_end():
     hand, slave, _ = make_hand()
     with closing(hand.open()):
         sample = hand.get_force(timeout=2)
-        assert len(sample.tactile) == 5
-        for sensor, matrix in enumerate(sample.tactile, 1):
-            assert (matrix.rows, matrix.columns) == (12, 6)
-            flat = sum(matrix.raw, ())
+        assert len(sample.fn.raw) == 5
+        for sensor, (shape, points) in enumerate(
+            zip(native_sample(sample).matrix_shapes, sample.fn.raw, strict=True), 1
+        ):
+            assert shape == (12, 6)
+            flat = points
             assert flat == (sensor,) * 70 + (254, 255)
         assert [r for r in slave.requests if r[1:3] == (4, 56)] == [(40, 4, 56, 74)] * 5
         assert all(address == 36 for _, fc, address, _ in slave.requests if fc == 6)

@@ -21,14 +21,10 @@ from linkerbot_hand.protocols import IdentityResult, SamplePayload
 from linkerbot_hand.protocols.o30 import O30ProtocolBackend
 from linkerbot_hand.protocols.o30.codec import (
     JOINT_SLOT_INDICES,
-    LOGICAL_JOINT_IDS,
-    LOGICAL_SLOT_COUNT,
     MI_POSITION,
     MI_SPEED,
-    PUBLIC_JOINT_LOGICAL_IDS,
     WIRE_SLOT_COUNT,
     decode_fault_statuses,
-    decode_logical_v36,
     decode_v25,
     encode_v25,
 )
@@ -219,35 +215,6 @@ def test_o30_v25_mapping_keeps_every_uninstalled_slot_zero() -> None:
     assert tuple(encoded[index] for index in JOINT_SLOT_INDICES) == values
 
 
-def test_o30_logical_joint_ids_are_distinct_from_v25_wire_slots() -> None:
-    logical_object = bytes(range(LOGICAL_SLOT_COUNT))
-
-    assert LOGICAL_JOINT_IDS == (
-        0,
-        1,
-        2,
-        4,
-        6,
-        7,
-        8,
-        9,
-        11,
-        12,
-        13,
-        14,
-        16,
-        17,
-        18,
-        19,
-        21,
-        22,
-        23,
-        24,
-    )
-    assert PUBLIC_JOINT_LOGICAL_IDS != JOINT_SLOT_INDICES
-    assert decode_logical_v36(logical_object) == PUBLIC_JOINT_LOGICAL_IDS
-
-
 def test_o30_fault_decoder_preserves_raw_and_names_every_documented_bit() -> None:
     raw = (0xFF, 0x05, *(0 for _ in range(18)))
 
@@ -351,7 +318,7 @@ def test_o30_identity_accepts_product_model_prefix(product_model: str) -> None:
 
 def test_o30_identity_rejects_wrong_model_and_protocol_name_only() -> None:
     with pytest.raises(IdentityMismatchError, match="expected O30"):
-        _consume_identity(product_model="O20")
+        _consume_identity(product_model="L30")
     with pytest.raises(UnsupportedFirmwareError, match="protocol"):
         _consume_identity(protocol_name="OTHER")
 

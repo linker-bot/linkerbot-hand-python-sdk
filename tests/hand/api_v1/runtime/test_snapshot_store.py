@@ -542,7 +542,7 @@ def test_complete_tactile_transaction_is_published_atomically() -> None:
     )
 
     assert isinstance(force, ForceSample)
-    assert force.tactile == tactile
+    assert force.fn.raw == tuple(sum(matrix.raw, ()) for matrix in tactile)
     assert force.meta.sequence == 1
 
 
@@ -671,6 +671,23 @@ def test_angle_reuse_does_not_keep_a_previous_range_flag():
     )
     assert not first.meta.within_declared_range
     assert second.meta.within_declared_range
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_late_feedback_cannot_revive_an_invalidated_generation(reset):
+    store, capabilities = make_store()
+    payload = SamplePayload(TelemetrySemantic.ANGLES, raw=(5,) * 6)
+    if reset:
+        store.reset_invalid(capabilities, generation=1, captured_at=2)
+    else:
+        store.invalidate(generation=1, captured_at=2)
+    store.begin_generation(capabilities, generation=2, captured_at=3)
+    with pytest.raises(ProtocolError, match="stale connection generation"):
+        store.publish(payload, generation=1, collected_at=4, collected_monotonic=4)
+    store.publish(payload, generation=2, collected_at=4, collected_monotonic=4)
+    assert store.view(captured_at=4, monotonic_now=4).angles is None
+    store.commit_generation(generation=2)
+    assert store.view(captured_at=4, monotonic_now=4).angles.raw == payload.raw
 
 
 @pytest.mark.parametrize("wake_on_command_feedback", [False, True])

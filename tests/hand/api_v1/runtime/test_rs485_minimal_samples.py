@@ -131,10 +131,10 @@ def test_selected_tactile_payload_omits_duplicate_matrices_and_valid_masks(facto
         assert set(payload["fields"][0]) == {"name", "raw", "meta", "units"}
         assert payload["fields"][0]["units"] == ["count"] * 5
         assert sample.fn.valid_values is None
-        for values, matrix in zip(sample.fn.raw, sample.tactile, strict=True):
-            assert values == sum(matrix.raw, ())
-            assert len(values) == matrix.rows * matrix.columns
-            assert set(asdict(matrix)) == {"name", "rows", "columns", "raw"}
+        for values, (rows, columns) in zip(
+            sample.fn.raw, native_sample(sample).matrix_shapes, strict=True
+        ):
+            assert len(values) == rows * columns
         assert sample.fn.units == native_sample(sample).fn.units
         before = hand.get_snapshot()
         hand.get_angles(timeout=1)
@@ -216,12 +216,12 @@ def test_sensor_info_caches_reported_geometry_without_force_io(factory):
         before = len(requests(slave))
         info = hand.get_sensor_info(timeout=1)
         assert len(requests(slave)) == before
-        for matrix in sample.tactile:
-            assert info[matrix.name].sensor_type is None
-            assert info[matrix.name].layout == ((1,) * matrix.columns,) * matrix.rows
-            assert (
-                info[matrix.name].units[info[matrix.name].fields.index("fn")] == "count"
-            )
+        for name, (rows, columns) in zip(
+            info, native_sample(sample).matrix_shapes, strict=True
+        ):
+            assert info[name].sensor_type is None
+            assert info[name].layout == ((1,) * columns,) * rows
+            assert info[name].units[info[name].fields.index("fn")] == "count"
     with closing(hand.open()):
         assert all(item.layout is None for item in hand.get_sensor_info().values())
 

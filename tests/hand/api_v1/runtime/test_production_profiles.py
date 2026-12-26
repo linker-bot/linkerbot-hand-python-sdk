@@ -39,7 +39,6 @@ from .classic_can_fake import (
     wait_until,
 )
 from .l30_canfd_fake import L30DeviceScript, ScriptedL30Transport
-from .o20_canfd_fake import O20DeviceScript, ScriptedO20Transport
 from .o30_canfd_fake import O30DeviceScript, ScriptedO30Transport
 
 
@@ -59,15 +58,6 @@ def _make_hand(
         config=config,
         clock=clock,
     )
-    return hand, transport
-
-
-def _make_o20_hand(
-    side: HandSide,
-) -> tuple[HandDevice, ScriptedO20Transport]:
-    script = O20DeviceScript(side)
-    transport = ScriptedO20Transport(script)
-    hand = HandDevice(model="O20", side=side.value, transport=transport)
     return hand, transport
 
 
@@ -375,7 +365,7 @@ def test_verified_optional_read_is_not_later_downgraded_to_unsupported() -> None
     hand, transport = _make_hand("O6", HandSide.RIGHT)
     hand.open()
     try:
-        assert len(hand.get_force(timeout=0.3).tactile) == 5
+        assert len(hand.get_force(timeout=0.3).fn.raw) == 5
 
         transport.script.unsupported_queries.add(0xA4)
         for _ in range(3):
@@ -385,7 +375,7 @@ def test_verified_optional_read_is_not_later_downgraded_to_unsupported() -> None
         assert not hand._get_profile().firmware_unsupported_telemetry
 
         transport.script.unsupported_queries.clear()
-        assert len(hand.get_force(timeout=0.3).tactile) == 5
+        assert len(hand.get_force(timeout=0.3).fn.raw) == 5
         assert transport.script.read_counts[0xA4] == 13
     finally:
         hand.close()
@@ -796,18 +786,16 @@ def test_angle_and_full_tactile_polling_publish_complete_samples(
 
         snapshot = hand.get_snapshot()
         assert snapshot.force is not None
-        assert len(snapshot.force.tactile) == 5
+        assert len(snapshot.force.fn.raw) == 5
+        info = hand.get_sensor_info()
         assert all(
-            (matrix.rows, matrix.columns) == (rows, columns)
-            for matrix in snapshot.force.tactile
+            sensor.layout == ((1,) * columns,) * rows for sensor in info.values()
         )
-        assert snapshot.force.tactile[0].raw[0] == tuple(range(columns))
-        assert tuple(matrix.raw for matrix in snapshot.force.tactile) == tuple(
+        assert snapshot.force.fn.raw == tuple(
             tuple(
-                tuple(
-                    (finger * rows + row + column) & 0xFF for column in range(columns)
-                )
+                (finger * rows + row + column) & 0xFF
                 for row in range(rows)
+                for column in range(columns)
             )
             for finger in range(5)
         )
@@ -847,7 +835,7 @@ def test_l6_tactile_yields_between_complete_fingers_for_one_angle_target() -> No
         second_finger = payloads.index(b"\xb2\xc6", first_finger + 1)
         angle_command = payloads.index(bytes((0x01, 42, 42, 42, 42, 42, 42)))
         assert first_finger < angle_command < second_finger
-        assert len(force.tactile) == 5
+        assert len(force.fn.raw) == 5
     finally:
         transport.send = original_send  # ty: ignore[invalid-assignment]
         hand.close()
@@ -886,7 +874,7 @@ def test_o6_tactile_yields_for_due_angle_command_and_poll_between_fingers() -> N
         assert angle_handle.wait(timeout=1) is CommandStage.DISPATCHED
         assert first_finger < angle_command < second_finger
         assert first_finger < angle_query < second_finger
-        assert len(force.tactile) == 5
+        assert len(force.fn.raw) == 5
     finally:
         if polling_started:
             hand.stop_polling()
@@ -925,7 +913,7 @@ def test_o6_tactile_waits_at_boundary_for_imminent_rate_limited_target() -> None
         second_finger = payloads.index(b"\xb2\xa4", first_finger + 1)
         second_angle = payloads.index(bytes((0x01, 45, 45, 45, 45, 45, 45)))
         assert first_finger < second_angle < second_finger
-        assert len(force.tactile) == 5
+        assert len(force.fn.raw) == 5
     finally:
         transport.send = original_send  # ty: ignore[invalid-assignment]
         hand.close()
@@ -1015,128 +1003,6 @@ def test_extended_classic_profiles_open_and_control_multi_frame_objects(
         hand.close()
 
 
-def test_o20_profile_exposes_complete_raw_control_and_telemetry() -> None:
-    hand, transport = _make_o20_hand(HandSide.RIGHT)
-    assert transport.dispatchers == []
-
-    hand.open()
-    try:
-        capabilities = hand._get_profile()
-        snapshot = hand.get_snapshot()
-        assert capabilities.identity.verified
-        assert capabilities.identity.hardware_revision == "H1.3"
-        assert snapshot.device_info is not None
-        assert snapshot.device_info.serial_number == "SN-O20-0001"
-        assert snapshot.angles is not None
-        assert snapshot.angles.raw == tuple(range(10, 26))
-        assert snapshot.fault_statuses is not None and (
-            snapshot.fault_statuses is not None
-        )
-        assert snapshot.current_limits is not None
-        assert snapshot.current_limits.raw == (400,) * 16
-
-        angles = hand.set_angles((0,) * 16)
-        assert angles.wait(timeout=1) is CommandStage.DISPATCHED
-        speeds = hand.set_speeds((70,) * 16)
-        assert speeds.wait(timeout=1) is CommandStage.DISPATCHED
-        current_limit = hand.set_current_limits((500,) * 16)
-        assert current_limit.wait(timeout=1) is CommandStage.DISPATCHED
-
-        assert hand.get_speeds(timeout=0.2).raw == tuple(range(-8, 8))
-        configured = hand.get_configured_speeds(timeout=0.2)
-        assert configured.raw == (70,) * 16
-        assert (
-            native_sample(configured).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
-        )
-        limits = hand.get_current_limits(timeout=0.2)
-        assert limits.raw == (500,) * 16
-        assert native_sample(limits).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
-        assert hand.get_currents(timeout=0.2).raw == tuple(range(100, 116))
-        assert hand.get_temperatures(timeout=0.2).raw == tuple(range(30, 46))
-
-        force = hand.get_force(timeout=0.2)
-        assert len(force.tactile) == 5
-        assert all(not hasattr(matrix, "online") for matrix in force.tactile)
-        assert force.fn.valid_values is None
-        assert force.tactile[0].raw[0] == tuple(range(6))
-
-        clear = hand.clear_faults()
-        assert clear.wait(timeout=1) is CommandStage.DISPATCHED
-        assert transport.script.read_counts[0x09] == 1
-        assert transport.script.read_counts[0x12] == 1
-        assert all(
-            message.data[-2:] == b"\x00\x00"
-            for message in transport.script.command_messages
-            if len(message.data) == 34
-        )
-    finally:
-        hand.close()
-
-
-@pytest.mark.parametrize("leading_byte", [0, 1])
-def test_o20_tactile_zero_values_do_not_depend_on_leading_byte(leading_byte) -> None:
-    from linkerbot_hand.protocols.o20.codec import REG_TACTILE_FIRST
-
-    hand, transport = _make_o20_hand(HandSide.RIGHT)
-    for finger in range(5):
-        register = REG_TACTILE_FIRST + finger * 2
-        transport.script.readings[register] = bytes((leading_byte,)) + bytes(63)
-        transport.script.readings[register + 1] = bytes(9)
-    hand.open()
-    try:
-        sample = hand.get_force(timeout=1)
-        assert sample.fn.raw == ((0,) * 72,) * 5
-        assert sample.fn.valid_values is None
-        assert "online" not in str(sample.to_dict())
-        assert all(not hasattr(matrix, "online") for matrix in sample.tactile)
-    finally:
-        hand.close()
-
-
-def test_o20_polling_is_atomic_and_stops_without_trailing_queries() -> None:
-    hand, transport = _make_o20_hand(HandSide.LEFT)
-    hand.open()
-    try:
-        initial = hand.get_snapshot().angles
-        assert initial is not None
-        hand.start_polling(PollingPlan(angles_hz=50, force_hz=20))
-
-        def polling_ready() -> bool:
-            snapshot = hand.get_snapshot()
-            angles = snapshot.angles
-            force = snapshot.force
-            return (
-                angles is not None
-                and angles.meta.sequence > initial.meta.sequence
-                and force is not None
-                and (force is not None)
-            )
-
-        wait_until(polling_ready, timeout_s=1)
-        hand.stop_polling()
-        counts_after_stop = transport.script.read_counts.copy()
-        time.sleep(0.05)
-        assert transport.script.read_counts == counts_after_stop
-    finally:
-        hand.close()
-
-
-def test_o20_recovery_rejects_a_replacement_serial_number() -> None:
-    hand, transport = _make_o20_hand(HandSide.RIGHT)
-    hand.open()
-    try:
-        transport.current_dispatcher.disconnect()
-        wait_until(lambda: not hand.get_health().connected)
-        transport.script.serial_number = "SN-O20-REPLACED"
-
-        with pytest.raises(IdentityMismatchError, match="fingerprint changed"):
-            hand.recover(timeout=1)
-
-        assert not hand.get_health().connected
-    finally:
-        hand.close()
-
-
 def test_l30_profile_exposes_side_neutral_raw_control_and_telemetry() -> None:
     hand, transport = _make_l30_hand()
     assert transport.dispatchers == []
@@ -1185,9 +1051,9 @@ def test_l30_profile_exposes_side_neutral_raw_control_and_telemetry() -> None:
         assert hand.get_temperatures(timeout=0.2).raw == tuple(range(35, 52))
 
         force = hand.get_force(timeout=0.5)
-        assert len(force.tactile) == 5
-        assert all(not hasattr(matrix, "online") for matrix in force.tactile)
-        assert force.tactile[0].raw[0] == tuple(range(6))
+        assert len(force.fn.raw) == 5
+        assert not hasattr(force, "tactile")
+        assert force.fn.raw[0][:6] == tuple(range(6))
         assert all(
             transport.script.read_counts[(0x2, finger)] == 1 for finger in range(1, 6)
         )
@@ -1437,28 +1303,26 @@ def test_o30_get_force_reads_all_five_descriptor_tactile_sensors() -> None:
     try:
         force = hand.get_force(timeout=1)
 
-        assert force.tactile == ()
-        assert len(force.sensors) == 5
-        assert tuple(sensor.metadata.sensor_name for sensor in force.sensors) == (
+        assert len(native_sample(force).sensor_metadata) == 5
+        assert tuple(
+            sensor.sensor_name for sensor in native_sample(force).sensor_metadata
+        ) == (
             "thumb",
             "index",
             "middle",
             "ring",
             "pinky",
         )
-        for finger, sensor in enumerate(force.sensors, start=1):
-            metadata = sensor.metadata
+        for finger, metadata in enumerate(
+            native_sample(force).sensor_metadata, start=1
+        ):
             assert metadata.selected_sensor == finger
             assert metadata.sensor_type == "TSSP_JZG"
             assert metadata.data_unit == "g"
             assert metadata.descriptor_text == "FnS_U16_1;Fn_U8_70"
             assert metadata.total_data_length == 72
-            assert len(sensor.raw_data) == 72
-            resultant, normal_force = sensor.fields
-            assert resultant.semantic == "FnS"
-            assert resultant.values == (1000 + finger,)
-            assert normal_force.semantic == "Fn"
-            assert normal_force.values == tuple(
+            assert force.fns.raw[finger - 1] == (1000 + finger,)
+            assert force.fn.raw[finger - 1] == tuple(
                 (finger * 10 + index) & 0xFF for index in range(70)
             )
     finally:

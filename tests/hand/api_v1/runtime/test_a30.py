@@ -1,7 +1,9 @@
 """A30 preview runtime contract, exercised without a physical hand."""
 
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Event
 
 import pytest
 
@@ -22,7 +24,10 @@ from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.a30 import A30ProtocolBackend, codec
 from linkerbot_hand.protocols.base import SamplePayload
 from linkerbot_transport.canfd import CANFDMessage
-from tests.hand.api_v1.sample_contract import native_sample
+from tests.hand.api_v1.sample_contract import (
+    assert_force_matches_payloads,
+    native_sample,
+)
 
 from .a30_fake import A30DeviceScript, ClassicA30Transport, ScriptedA30Transport
 from .classic_can_fake import wait_until
@@ -66,9 +71,13 @@ _COMMANDS = (
 )
 
 
-def make_hand(script=None, *, classic=False, side=HandSide.RIGHT):
+def make_hand(script=None, *, classic=False, side=HandSide.RIGHT, link=None):
     script = script or A30DeviceScript(reported_side=side)
-    transport = ClassicA30Transport(script) if classic else ScriptedA30Transport(script)
+    peer = ClassicA30Transport(script) if classic else None
+    if link is None:
+        transport = peer if classic else ScriptedA30Transport(script)
+    else:
+        transport = link(script, classic_peer=peer)
     hand = HandDevice(
         model="A30",
         side=side,
@@ -78,7 +87,7 @@ def make_hand(script=None, *, classic=False, side=HandSide.RIGHT):
             hop_transport=TransportKind.CAN if classic else TransportKind.CAN_FD,
         ),
     )
-    return script, transport, hand
+    return script, peer if classic else transport, hand
 
 
 def installed_values(hand, source):
@@ -88,8 +97,10 @@ def installed_values(hand, source):
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
 @pytest.mark.parametrize("side", [HandSide.LEFT, HandSide.RIGHT])
-def test_open_uses_documented_identity_and_fixed_installed_slots(classic, side):
-    script, _, hand = make_hand(classic=classic, side=side)
+def test_open_uses_documented_identity_and_fixed_installed_slots(
+    native_hand_link, classic, side
+):
+    script, _, hand = make_hand(link=native_hand_link, classic=classic, side=side)
     assert not script.sent_messages
     try:
         hand.open()
@@ -132,9 +143,9 @@ def test_open_uses_documented_identity_and_fixed_installed_slots(classic, side):
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
 @pytest.mark.parametrize("name,main_index,rts,snapshot_name", _READS)
 def test_all_queries_select_actual_or_configured_view(
-    classic, name, main_index, rts, snapshot_name
+    native_hand_link, classic, name, main_index, rts, snapshot_name
 ):
-    script, _, hand = make_hand(classic=classic)
+    script, _, hand = make_hand(link=native_hand_link, classic=classic)
     with closing(hand.open()):
         before = len(script.sent_messages)
         sample = getattr(hand, f"get_{name}")(timeout=2)
@@ -161,8 +172,10 @@ def test_all_queries_select_actual_or_configured_view(
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
-def test_configured_angles_are_independent_of_angle_feedback_and_polling(classic):
-    script, _, hand = make_hand(classic=classic)
+def test_configured_angles_are_independent_of_angle_feedback_and_polling(
+    native_hand_link, classic
+):
+    script, _, hand = make_hand(link=native_hand_link, classic=classic)
     # A captured 81 00 24 target has non-zero values only at SI 6 through 9.
     script.targets[1] = bytes(6) + b"\x90" * 4 + bytes(26)
     with closing(hand.open()):
@@ -190,9 +203,10 @@ def test_configured_angles_are_independent_of_angle_feedback_and_polling(classic
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
 def test_temperature_conversion_reuses_reply_and_keeps_limits_and_cache_separate(
+    native_hand_link,
     classic,
 ):
-    script, _, hand = make_hand(classic=classic)
+    script, _, hand = make_hand(link=native_hand_link, classic=classic)
     script.actual[7] = bytes((0, 10, 25, 37, 100, 255) * 6)
     script.targets[7] = bytes([80] * 36)
     with closing(hand.open()):
@@ -226,9 +240,9 @@ def test_temperature_conversion_reuses_reply_and_keeps_limits_and_cache_separate
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
 @pytest.mark.parametrize("name,query,main_index", _COMMANDS)
 def test_all_commands_zero_fill_physical_holes_and_preserve_actual_feedback(
-    classic, name, query, main_index
+    native_hand_link, classic, name, query, main_index
 ):
-    script, transport, hand = make_hand(classic=classic)
+    script, transport, hand = make_hand(link=native_hand_link, classic=classic)
     with closing(hand.open()):
         capabilities = hand._get_profile()
         slots = codec.wire_slots(capabilities.joint_names)
@@ -251,6 +265,7 @@ def test_all_commands_zero_fill_physical_holes_and_preserve_actual_feedback(
         assert [bytes(message.data) for message in messages] == [
             bytes((control, start, len(expected[start : start + size])))
             + expected[start : start + size]
+            + (b"" if classic else b"\x00" * 9)
             for start in range(0, 36, size)
         ]
         assert handle.sent_frames == len(messages) == (8 if classic else 1)
@@ -260,7 +275,7 @@ def test_all_commands_zero_fill_physical_holes_and_preserve_actual_feedback(
                 for message in transport.requests
             )
         else:
-            assert len(messages[0].data) == 39
+            assert len(messages[0].data) == 48
         cached = hand.get_snapshot()
         if name == "angles":
             assert cached.angles.raw == installed_values(hand, actual)
@@ -289,8 +304,10 @@ def test_all_commands_zero_fill_physical_holes_and_preserve_actual_feedback(
         (0x84, ("over_current", "actuator_offline")),
     ],
 )
-def test_faults_use_a30_bits_and_installed_joint_count(classic, raw, codes):
-    script, _, hand = make_hand(classic=classic)
+def test_faults_use_a30_bits_and_installed_joint_count(
+    native_hand_link, classic, raw, codes
+):
+    script, _, hand = make_hand(link=native_hand_link, classic=classic)
     with closing(hand.open()):
         # Holes contain unrelated fault bits and must never leak to the API.
         faults = bytearray([0xFF] * 36)
@@ -311,9 +328,11 @@ def test_faults_use_a30_bits_and_installed_joint_count(classic, raw, codes):
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
-def test_enabled_mapping_blocks_open_before_baseline_or_writes(classic):
+def test_enabled_mapping_blocks_open_before_baseline_or_writes(
+    native_hand_link, classic
+):
     script = A30DeviceScript(mapping_enabled=True)
-    _, _, hand = make_hand(script, classic=classic)
+    _, _, hand = make_hand(script, link=native_hand_link, classic=classic)
     try:
         with pytest.raises(UnsupportedOperationError, match="mapping disabled"):
             hand.open()
@@ -342,9 +361,30 @@ def test_recovery_rechecks_mapping_without_replaying_targets(classic):
         assert not hand.get_health().connected
 
 
+def test_native_recovery_cannot_reuse_previous_generation_mapping(native_hand_link):
+    # The Classic peer stays on the wire as the SDK recovers its own session.
+    script, _, hand = make_hand(link=native_hand_link, classic=True)
+    with closing(hand.open()):
+        assert hand.set_angles((123,) * len(hand.joint_names)).wait(timeout=2) is (
+            CommandStage.ACKNOWLEDGED
+        )
+        script.mapping_enabled = True
+        before = len(script.sent_messages)
+        commands = len(script.command_messages)
+        with pytest.raises(UnsupportedOperationError, match="mapping disabled"):
+            hand.recover(timeout=2)
+        assert {
+            message.data[0] & 0x7F for message in script.sent_messages[before:]
+        } == {0, 0x41}
+        assert len(script.command_messages) == commands
+        assert not hand.get_health().connected
+
+
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
-def test_identity_refresh_invalidates_mapping_and_blocks_numeric_reads(classic):
-    script, _, hand = make_hand(classic=classic)
+def test_identity_refresh_invalidates_mapping_and_blocks_numeric_reads(
+    native_hand_link, classic
+):
+    script, _, hand = make_hand(link=native_hand_link, classic=classic)
     with closing(hand.open()):
         before = hand.get_snapshot().angles
         script.actual[1] = bytes([77] * codec.WIRE_SLOT_COUNT)
@@ -368,35 +408,46 @@ def test_identity_refresh_invalidates_mapping_and_blocks_numeric_reads(classic):
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
 @pytest.mark.parametrize(
-    "identity_field,new_value",
-    [("device_uid", "REPLACED-A30"), ("application_version", "9.9.9")],
-    ids=["replacement-device", "changed-firmware"],
+    "identity_field,new_value,dropped_object",
+    [
+        ("device_uid", "REPLACED-A30", (0, 0x25)),
+        ("application_version", "9.9.9", (0, 0x25)),
+        ("device_uid", "REPLACED-A30", (0x41, 0x59)),
+    ],
+    ids=["replacement-device", "changed-firmware", "partial-replacement-identity"],
 )
-def test_changed_identity_and_mapping_timeout_block_numeric_io_until_reverified(
-    classic, identity_field, new_value
+def test_changed_identity_and_timeout_block_numeric_io_until_reverified(
+    native_hand_link,
+    classic,
+    identity_field,
+    new_value,
+    dropped_object,
 ):
-    class DroppedMapping(A30DeviceScript):
-        drop_mapping = False
+    class DroppedIdentity(A30DeviceScript):
+        drop_response = False
 
         def _read(self, main_index, sub_index, length, *, rts):
-            if self.drop_mapping and main_index == 0 and sub_index == 0x25:
+            if self.drop_response and (main_index, sub_index) == dropped_object:
                 return ()
             return super()._read(main_index, sub_index, length, rts=rts)
 
-    script = DroppedMapping()
-    _, _, hand = make_hand(script, classic=classic)
+    script = DroppedIdentity()
+    _, _, hand = make_hand(script, link=native_hand_link, classic=classic)
     with closing(hand.open()):
         before = hand.get_snapshot()
         old_value = getattr(script, identity_field)
         setattr(script, identity_field, new_value)
         script.mapping_enabled = True
-        script.drop_mapping = True
+        script.drop_response = True
         identity_start = len(script.sent_messages)
         with pytest.raises(TimeoutError):
             hand.get_device_info(timeout=2)
-        assert bytes((0x80, 0x25, 1)) in [
-            bytes(message.data) for message in script.sent_messages[identity_start:]
-        ]
+        identity_requests = script.sent_messages[identity_start:]
+        assert identity_requests
+        assert (
+            identity_requests[-1].data[0] & 0x7F,
+            identity_requests[-1].data[1],
+        ) == dropped_object
 
         numeric_start = len(script.sent_messages)
         for query in (hand.get_angles, hand.get_temperature_limits):
@@ -419,7 +470,7 @@ def test_changed_identity_and_mapping_timeout_block_numeric_io_until_reverified(
         # Return the original identity and verify its mapping before resuming.
         setattr(script, identity_field, old_value)
         script.mapping_enabled = False
-        script.drop_mapping = False
+        script.drop_response = False
         assert hand.get_device_info(timeout=2).serial_number == script.device_uid
         script.actual[1] = bytes([77] * codec.WIRE_SLOT_COUNT)
         assert hand.get_angles(timeout=2).raw == (77,) * len(hand.joint_names)
@@ -432,7 +483,7 @@ def test_changed_identity_and_mapping_timeout_block_numeric_io_until_reverified(
     "dropped_main_index", [0x41, 0x00], ids=["identity", "mapping"]
 )
 def test_transient_identity_timeout_preserves_previously_verified_mapping(
-    classic, dropped_main_index
+    native_hand_link, classic, dropped_main_index
 ):
     class DroppedIdentity(A30DeviceScript):
         drop_identity = False
@@ -443,7 +494,7 @@ def test_transient_identity_timeout_preserves_previously_verified_mapping(
             return super()._read(main_index, sub_index, length, rts=rts)
 
     script = DroppedIdentity()
-    _, _, hand = make_hand(script, classic=classic)
+    _, _, hand = make_hand(script, link=native_hand_link, classic=classic)
     with closing(hand.open()):
         before = hand.get_snapshot().angles
         script.drop_identity = True
@@ -471,6 +522,42 @@ def test_transient_identity_timeout_preserves_previously_verified_mapping(
         assert all(
             message.data[0] == 0x01 for message in script.sent_messages[numeric_start:]
         )
+
+
+def test_late_replacement_identity_faults_the_device_after_the_caller_times_out(
+    native_hand_link,
+):
+    received_field = Event()
+    release_field = Event()
+
+    class SlowIdentity(A30DeviceScript):
+        hold_field = False
+
+        def _read(self, main_index, sub_index, length, *, rts):
+            if self.hold_field and (main_index, sub_index) == (0x41, 0xF1):
+                received_field.set()
+                assert release_field.wait(1)
+            return super()._read(main_index, sub_index, length, rts=rts)
+
+    script = SlowIdentity()
+    _, _, hand = make_hand(script, link=native_hand_link)
+    with closing(hand.open()), ThreadPoolExecutor(max_workers=1) as callers:
+        script.device_uid = "REPLACED-A30"
+        script.hold_field = True
+        refreshing = callers.submit(hand.get_device_info, timeout=0.08)
+        try:
+            assert received_field.wait(1)
+            with pytest.raises(TimeoutError):
+                refreshing.result(1)
+            handle = hand.set_angles((123,) * len(hand.joint_names))
+        finally:
+            release_field.set()
+        assert handle.wait(timeout=2) is CommandStage.FAILED
+        assert handle.sent_frames == 0
+        assert not script.command_messages
+        wait_until(lambda: not hand.get_health().connected)
+        assert hand.get_health().recent_error.code is ErrorCode.IDENTITY_MISMATCH
+        assert hand.get_snapshot().angles is None
 
 
 class MissingRepliesScript(A30DeviceScript):
@@ -509,9 +596,11 @@ class MissingRepliesScript(A30DeviceScript):
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
 @pytest.mark.parametrize("command", [False, True], ids=["read", "command"])
-def test_missing_joint_replies_never_replace_a_complete_sample(classic, command):
+def test_missing_joint_replies_never_replace_a_complete_sample(
+    native_hand_link, classic, command
+):
     script = MissingRepliesScript()
-    _, _, hand = make_hand(script, classic=classic)
+    _, _, hand = make_hand(script, link=native_hand_link, classic=classic)
     with closing(hand.open()):
         before = hand.get_snapshot().angles
         script.actual[1] = bytes([77] * 36)
@@ -533,10 +622,10 @@ def test_missing_joint_replies_never_replace_a_complete_sample(classic, command)
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
-def test_missing_baseline_reply_never_opens_a_ready_device(classic):
+def test_missing_baseline_reply_never_opens_a_ready_device(native_hand_link, classic):
     script = MissingRepliesScript()
     script.drop_reads = True
-    _, _, hand = make_hand(script, classic=classic)
+    _, _, hand = make_hand(script, link=native_hand_link, classic=classic)
     try:
         with pytest.raises(TimeoutError):
             hand.open()
@@ -588,6 +677,20 @@ def test_query_ignores_wrong_rts_and_publishes_only_complete_v36(
     )
 
 
+def test_late_mapping_response_does_not_authorize_numeric_io():
+    capabilities = get_declared_capabilities("A30", side="right")
+    backend = A30ProtocolBackend(HandSide.RIGHT, request_id=1)
+    script = A30DeviceScript()
+    mapping = backend._mapping_transaction()
+    late = script.respond(mapping.request_messages[0])[0]
+    progress = mapping.late_response_consumer(late)
+    assert progress.matched and progress.complete
+    with pytest.raises(
+        UnsupportedOperationError, match="mapping has not been verified"
+    ):
+        backend.read_transaction(TelemetrySemantic.ANGLES, capabilities)
+
+
 class DescriptorScript(A30DeviceScript):
     """Every canonical generic HOP force field, independent of sensor branding."""
 
@@ -621,9 +724,9 @@ class DescriptorScript(A30DeviceScript):
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
-def test_generic_sensor_fields_and_metadata_cache_reuse(classic):
+def test_generic_sensor_fields_and_metadata_cache_reuse(native_hand_link, classic):
     script = DescriptorScript()
-    _, _, hand = make_hand(script, classic=classic)
+    _, _, hand = make_hand(script, link=native_hand_link, classic=classic)
     with closing(hand.open()):
         info = hand.get_sensor_info(timeout=3)
         assert tuple(info) == _SENSOR_NAMES
@@ -675,8 +778,8 @@ def test_generic_sensor_fields_and_metadata_cache_reuse(classic):
         assert sample.y.raw == (None, None, None, (-12, 13), None)
         assert sample.z.raw == (None, None, None, (-14, 15), None)
         assert all(field.meta is sample.meta for field in sample.fields)
-        assert tuple(sensor.raw_data for sensor in sample.sensors) == tuple(
-            script._sensor_finger(i).data for i in range(1, 6)
+        assert_force_matches_payloads(
+            sample, (script._sensor_finger(i).data for i in range(1, 6))
         )
         # Force sampling may select each finger, but must not rediscover MI31 metadata.
         assert all(
@@ -697,9 +800,9 @@ def test_generic_sensor_fields_and_metadata_cache_reuse(classic):
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
-def test_fns_compatibility_uses_descriptor_resultant(classic):
+def test_fns_compatibility_uses_descriptor_resultant(native_hand_link, classic):
     script = A30DeviceScript(sensor_variant="TSSP_JZG")
-    _, _, hand = make_hand(script, classic=classic)
+    _, _, hand = make_hand(script, link=native_hand_link, classic=classic)
     with closing(hand.open()):
         info = hand.get_sensor_info(timeout=3)
         assert all(
@@ -732,9 +835,11 @@ class MissingSensorTail(A30DeviceScript):
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])
-def test_missing_sensor_tail_preserves_the_entire_complete_force_sample(classic):
+def test_missing_sensor_tail_preserves_the_entire_complete_force_sample(
+    native_hand_link, classic
+):
     script = MissingSensorTail(sensor_variant="TSSP_JZG")
-    _, _, hand = make_hand(script, classic=classic)
+    _, _, hand = make_hand(script, link=native_hand_link, classic=classic)
     with closing(hand.open()):
         first = hand.get_force("fn", "fns", timeout=3)
         script.drop = True
@@ -744,8 +849,9 @@ def test_missing_sensor_tail_preserves_the_entire_complete_force_sample(classic)
         assert cached.meta == first.meta
         assert cached.fn.raw == first.fn.raw
         assert cached.fns.raw == first.fns.raw
-        assert tuple(sensor.raw_data for sensor in cached.sensors) == tuple(
-            sensor.raw_data for sensor in first.sensors
+        assert (
+            native_sample(cached).sensor_metadata
+            == native_sample(first).sensor_metadata
         )
         script.drop = False
         fresh = hand.get_force("fn", "fns", timeout=3)
@@ -766,9 +872,9 @@ def test_missing_sensor_tail_preserves_the_entire_complete_force_sample(classic)
     ],
 )
 def test_unsupported_can_configuration_and_save_emit_no_wire(
-    classic, name, args, kwargs
+    native_hand_link, classic, name, args, kwargs
 ):
-    script, _, hand = make_hand(classic=classic)
+    script, _, hand = make_hand(link=native_hand_link, classic=classic)
     with closing(hand.open()):
         before = len(script.sent_messages)
         with pytest.raises(UnsupportedOperationError):

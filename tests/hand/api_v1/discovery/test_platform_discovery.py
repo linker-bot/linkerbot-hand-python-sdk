@@ -26,7 +26,6 @@ from tests.hand.api_v1.runtime.classic_can_fake import (
     make_script,
 )
 from tests.hand.api_v1.runtime.l30_canfd_fake import L30DeviceScript
-from tests.hand.api_v1.runtime.o20_canfd_fake import O20DeviceScript
 from tests.hand.api_v1.runtime.o30_canfd_fake import O30DeviceScript
 
 from .test_discovery import _FAST, _empty_transport, _fd_channel, _Source
@@ -103,7 +102,7 @@ def test_all_classic_models_discover_and_reconstruct_through_pcan(monkeypatch, m
         hand.close()
 
 
-@pytest.mark.parametrize("model", ["O20", "O30", "L30"])
+@pytest.mark.parametrize("model", ["O30", "L30"])
 @pytest.mark.parametrize(
     "source_type", [SLCANDiscoverySource, MiniCANFDDiscoverySource]
 )
@@ -112,7 +111,6 @@ def test_all_fd_models_discover_and_reconstruct_through_usb_sources(
     monkeypatch, model, source_type
 ):
     script = {
-        "O20": lambda: O20DeviceScript(HandSide.LEFT),
         "O30": O30DeviceScript,
         "L30": L30DeviceScript,
     }[model]()
@@ -186,7 +184,7 @@ def test_default_entry_keeps_one_backend_failure_and_probes_another(monkeypatch)
 def test_socketcan_identity_discovery_without_minicanfd_library(monkeypatch, selection):
     from unittest.mock import Mock
 
-    from linkerbot_transport.canfd import ctypes_backend
+    from linkerbot_transport import _native
     from linkerbot_transport.errors import TransportError
 
     monkeypatch.delenv("LINKERBOT_CANFD_LIB", raising=False)
@@ -209,7 +207,7 @@ def test_socketcan_identity_discovery_without_minicanfd_library(monkeypatch, sel
         sources.SocketCANDiscoverySource, "create_transport", create_transport
     )
     loader = Mock(side_effect=TransportError("libcanbus.so unavailable"))
-    monkeypatch.setattr(ctypes_backend, "_load_library", loader)
+    monkeypatch.setattr(_native, "enumerate_minicanfd", loader)
     config = replace(
         _FAST,
         channels=("can0",) if selection == "channel" else None,
@@ -225,7 +223,7 @@ def test_socketcan_identity_discovery_without_minicanfd_library(monkeypatch, sel
         for transport in transports
     )
     if selection == "default":
-        loader.assert_called_once_with(None)
+        loader.assert_called_once_with(None, None)
         assert report.failures[0].code == "library"
     else:
         loader.assert_not_called()

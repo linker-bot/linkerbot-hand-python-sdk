@@ -220,7 +220,7 @@ def test_platform_channel_filter_does_not_load_unselected_drivers(
 
 def test_socketcan_selection_does_not_attempt_vendor_library_loading(monkeypatch):
     from linkerbot_hand import DiscoveryChannel
-    from linkerbot_transport.canfd import ctypes_backend
+    from linkerbot_transport import _native
 
     monkeypatch.delenv("LINKERBOT_CANFD_LIB", raising=False)
     monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
@@ -231,7 +231,7 @@ def test_socketcan_selection_does_not_attempt_vendor_library_loading(monkeypatch
         lambda self, config: DiscoveryEnumeration((channel,)),
     )
     loader = Mock(side_effect=AssertionError("unselected MiniCANFD library loaded"))
-    monkeypatch.setattr(ctypes_backend, "_load_library", loader)
+    monkeypatch.setattr(_native, "enumerate_minicanfd", loader)
     result = PlatformDiscoverySource().enumerate_channels(
         DiscoveryConfig(channels=("can0",))
     )
@@ -268,7 +268,7 @@ def test_missing_vendor_library_keeps_diagnostics_without_discarding_socketcan(
     monkeypatch, explicit
 ):
     from linkerbot_hand import DiscoveryChannel
-    from linkerbot_transport.canfd import ctypes_backend
+    from linkerbot_transport import _native
 
     monkeypatch.delenv("LINKERBOT_CANFD_LIB", raising=False)
     monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
@@ -279,11 +279,11 @@ def test_missing_vendor_library_keeps_diagnostics_without_discarding_socketcan(
         lambda self, config: DiscoveryEnumeration((channel,)),
     )
     loader = Mock(side_effect=TransportError("libcanbus.so unavailable"))
-    monkeypatch.setattr(ctypes_backend, "_load_library", loader)
+    monkeypatch.setattr(_native, "enumerate_minicanfd", loader)
     result = PlatformDiscoverySource().enumerate_channels(
         DiscoveryConfig(backends=("minicanfd",) if explicit else None)
     )
-    loader.assert_called_once_with(None)
+    loader.assert_called_once_with(None, None)
     assert result.channels == (() if explicit else (channel,))
     assert len(result.failures) == 1
     assert result.failures[0].backend == "minicanfd"
@@ -342,7 +342,7 @@ def test_mini_layout_is_snapshotted():
 
 @pytest.fixture
 def minicanfd_library(monkeypatch, tmp_path):
-    from linkerbot_transport.canfd import ctypes_backend
+    from linkerbot_transport import _native
 
     lib = SimpleNamespace(
         _name=str(tmp_path / "libcanbus.so"),
@@ -360,14 +360,59 @@ def minicanfd_library(monkeypatch, tmp_path):
         "CANFD_Receive",
     ):
         setattr(lib, name, Mock(side_effect=AssertionError("unexpected channel I/O")))
-    monkeypatch.setattr(ctypes_backend.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(ctypes_backend, "_load_library", lambda path: lib)
-    for name in ("_lifecycle_refcount", "_lifecycle_references"):
-        if hasattr(ctypes_backend, name):
-            monkeypatch.setattr(ctypes_backend, name, {})
-    monkeypatch.setattr(ctypes_backend, "_lifecycle_lib", {})
-    monkeypatch.setattr(ctypes_backend, "_open_channel_counts", {})
-    monkeypatch.setattr(ctypes_backend, "_scanned_device_counts", {})
+    monkeypatch.setattr(sources.platform, "system", lambda: "Linux")
+
+    def enumerate_mini(path, layouts):
+        # Synthetic C++ adapter results. Keep the channel queries visible to
+        # discovery tests to check when fallback happens relative to probing.
+        windows = sources.platform.system() == "Windows"
+        lifecycle = not windows and hasattr(lib, "LibCANbus_Init")
+        if lifecycle:
+            lib.LibCANbus_Init()
+        channels, failures = [], []
+        for device in range(lib.CAN_ScanDevice()):
+            selected = (0, 1) if layouts is None else layouts.get(device, ())
+            for channel in selected:
+                if windows or not hasattr(lib, "CAN_GetCHType"):
+                    if channel:
+                        failures.append(
+                            (
+                                "layout",
+                                "",
+                                "only confirmed channel 0",
+                                device,
+                                channel,
+                                None,
+                            )
+                        )
+                        continue
+                    kind = lib.CAN_GetDevType(device)
+                else:
+                    kind = lib.CAN_GetCHType(device, channel)
+                if kind == 1:
+                    channels.append((device, channel, lib._name))
+                    if layouts is None:
+                        break
+                elif layouts is None and channel == 1:
+                    failures.append(
+                        (
+                            "type",
+                            "",
+                            "channels 0 and 1 are unavailable",
+                            device,
+                            None,
+                            kind,
+                        )
+                    )
+                elif layouts is not None and kind < 0:
+                    failures.append(
+                        ("type", "", "channel type unavailable", device, channel, kind)
+                    )
+        if lifecycle:
+            lib.LibCANbus_Exit()
+        return channels, failures
+
+    monkeypatch.setattr(_native, "enumerate_minicanfd", enumerate_mini)
     return lib
 
 
@@ -382,8 +427,6 @@ def minicanfd_library(monkeypatch, tmp_path):
 def test_linux_mini_native_enumeration_preserves_defaults_and_explicit_selection(
     minicanfd_library, layouts, channel_filter, expected_devices
 ):
-    from linkerbot_transport.canfd import ctypes_backend
-
     lib = minicanfd_library
 
     result = MiniCANFDDiscoverySource().enumerate_channels(
@@ -400,7 +443,6 @@ def test_linux_mini_native_enumeration_preserves_defaults_and_explicit_selection
     lib.CAN_ScanDevice.assert_called_once_with()
     lib.LibCANbus_Init.assert_called_once_with()
     lib.LibCANbus_Exit.assert_called_once_with()
-    assert ctypes_backend._lifecycle_snapshot() == {}
     expected_queries = (0, 1, 2) if layouts is None else (1,)
     assert [call.args for call in lib.CAN_GetCHType.call_args_list] == [
         (device, 0) for device in expected_queries

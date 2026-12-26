@@ -57,6 +57,7 @@ def test_source_lists_only_active_can_links_and_preserves_bitrates() -> None:
     assert channels[0].data_bitrate is None
     assert channels[1].kind is TransportKind.CAN_FD
     assert channels[1].data_bitrate == 5_000_000
+    assert channels[1].probe_protocols == (TransportKind.CAN_FD, TransportKind.CAN)
 
 
 def test_source_channel_filter_rejects_missing_or_down_links() -> None:
@@ -96,6 +97,20 @@ def test_down_interface_is_reported_without_opening_transport(
     assert failure.native_channel == "can0"
     assert failure.code == "interface_down"
     assert "DOWN" in failure.message and "UP" in failure.message
+
+
+def test_bus_off_interface_is_not_probed(monkeypatch):
+    item = _link("can3", mtu=72, data_bitrate=2_000_000)
+    item["linkinfo"]["info_data"]["state"] = "BUS-OFF"
+    source = SocketCANDiscoverySource(command_runner=lambda command: json.dumps([item]))
+
+    def unexpected_transport(*args):
+        pytest.fail("BUS-OFF interface must never be probed")
+
+    monkeypatch.setattr(source, "create_transport", unexpected_transport)
+    report = discover_hands(DiscoveryConfig(channels=("can3",)), source=source)
+    assert not report.candidates
+    assert [failure.code for failure in report.failures] == ["interface_bus_off"]
 
 
 def test_selected_interface_omits_unrelated_down_interface(monkeypatch) -> None:
