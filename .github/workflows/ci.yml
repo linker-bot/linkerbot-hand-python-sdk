@@ -126,6 +126,7 @@ jobs:
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-transport
           path: .ci/transport
           ref: ${{ inputs.transport_ref || inputs.dependency_ref || (github.event_name == 'schedule' && 'main') || fromJSON(needs.dependencies.outputs.refs).transport }}
+      - uses: ./.ci/transport/.github/actions/native-sources
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -147,6 +148,7 @@ jobs:
         run: |
           python -m pip install .
           python -m pip check
+          python -I ./.ci/transport/tools/check_installed.py
       - name: Offline tests
         run: >-
           python -m pytest -p pytest_timeout -p pytest_cov.plugin --timeout=60
@@ -175,6 +177,7 @@ jobs:
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-transport
           path: .ci/transport
           ref: ${{ inputs.transport_ref || inputs.dependency_ref || (github.event_name == 'schedule' && 'main') || fromJSON(needs.dependencies.outputs.refs).transport }}
+      - uses: ./.ci/transport/.github/actions/native-sources
       - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
@@ -195,6 +198,7 @@ jobs:
           test "${#wheels[@]}" -eq 1
           python -m pip install "${wheels[0]}"
           python -m pip check
+          python -I ./.ci/transport/tools/check_installed.py
       - name: Verify installed package and resources outside checkout
         working-directory: ${{ runner.temp }}
         run: python "$GITHUB_WORKSPACE/tools/check_installed.py"
@@ -262,6 +266,7 @@ jobs:
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-python-sdk
           path: .ci/arm
           ref: ${{ needs.resolve-integration.outputs.arm_sha }}
+      - uses: ./.ci/transport/.github/actions/native-sources
       - uses: ./.ci/transport/.github/actions/four-devices
         with:
           python-version: ${{ matrix.python }}
@@ -272,6 +277,7 @@ jobs:
 
   ros-consumer:
     name: Latest ROS compatibility (${{ matrix.ros }})
+    needs: dependencies
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -288,13 +294,14 @@ jobs:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-transport
           path: .ci/transport
-          ref: ${{ inputs.transport_ref || env.CI_DEPENDENCY_REF }}
+          ref: ${{ inputs.transport_ref || inputs.dependency_ref || (github.event_name == 'schedule' && 'main') || fromJSON(needs.dependencies.outputs.refs).transport }}
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-ros-sdk
           path: .ci/ros
           ref: ${{ inputs.ros_ref || env.CI_DEPENDENCY_REF }}
+      - uses: ./.ci/transport/.github/actions/native-sources
       - name: Build and test this SDK with latest ROS wrapper
         run: bash ".ci/ros/tests/docker/run.sh" "${{ matrix.ros }}" "$PWD/.ci/transport" "$PWD" "$PWD/reports/${{ matrix.ros }}"
       - uses: actions/upload-artifact@v7
