@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import replace
-from time import monotonic
+
+from linkerbot_transport._native_tx import monotonic
 
 from ..capabilities.force import default_force_fields
 from ..capabilities.types import CommandSemantic, TelemetrySemantic

@@ -2,9 +2,10 @@
 
 from dataclasses import replace
 from functools import lru_cache
-from time import monotonic_ns, time_ns
+from time import time_ns
 
 from linkerbot_transport import _native
+from linkerbot_transport._native_tx import python_time
 
 from ..api import _readings as samples
 from ..api import errors
@@ -85,7 +86,7 @@ class NativeCommandHandle(CommandHandle):
         self.ack_support = (
             AckSupport.SUPPORTED if native.ack else AckSupport.UNSUPPORTED
         )
-        self.accepted_at = native.history[0][1]
+        self.accepted_at = python_time(native.history[0][1])
 
     @property
     def stage(self):
@@ -107,7 +108,7 @@ class NativeCommandHandle(CommandHandle):
     @property
     def history(self):
         return tuple(
-            CommandTransition(CommandStage(stage), timestamp, count)
+            CommandTransition(CommandStage(stage), python_time(timestamp), count)
             for stage, timestamp, count in self._native.history
         )
 
@@ -119,7 +120,8 @@ class ClockProjection:
     """Keep Python collection times in wall time, as with the custom runtime."""
 
     def __init__(self, generation_offset=0):
-        self._epoch_ns = time_ns() - monotonic_ns()
+        # C++ samples carry raw steady_clock nanoseconds, not Python monotonic time.
+        self._epoch_ns = time_ns() - round(_native.now() * 1_000_000_000)
         self.generation_offset = generation_offset
 
     def clock_time(self, steady_s):
