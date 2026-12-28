@@ -172,6 +172,7 @@ class CommandIngress:
         values: tuple[RawNumber, ...],
         *,
         ack_support: AckSupport,
+        expected_generation: int | None = None,
     ) -> CommandHandle:
         """Accept one validated command without encoding or transport access."""
 
@@ -183,6 +184,7 @@ class CommandIngress:
             ack_support=ack_support,
             semantic=semantic,
             values=values,
+            expected_generation=expected_generation,
         )
 
     def submit_operation(
@@ -191,6 +193,7 @@ class CommandIngress:
         *,
         ack_support: AckSupport,
         values: tuple[RawNumber, ...] = (),
+        expected_generation: int | None = None,
     ) -> CommandHandle:
         """Accept one discrete operation into the shared bounded FIFO."""
 
@@ -204,6 +207,7 @@ class CommandIngress:
             ack_support=ack_support,
             operation=operation,
             values=values,
+            expected_generation=expected_generation,
         )
 
     def _submit(
@@ -215,6 +219,7 @@ class CommandIngress:
         semantic: CommandSemantic | None = None,
         values: tuple[RawNumber, ...] = (),
         operation: str | None = None,
+        expected_generation: int | None = None,
     ) -> CommandHandle:
         if not isinstance(ack_support, AckSupport):
             raise ValidationError("ack_support must be AckSupport")
@@ -222,6 +227,13 @@ class CommandIngress:
         with self._lock:
             if not self._accepting:
                 raise fresh_error(self._admission_error)
+            if (
+                expected_generation is not None
+                and expected_generation != self._generation
+            ):
+                raise DeviceNotReadyError(
+                    "command belongs to a previous hand connection"
+                )
             if (
                 policy is SchedulingPolicy.FIFO
                 and self._pending.depth >= self._capacity

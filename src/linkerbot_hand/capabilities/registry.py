@@ -44,7 +44,7 @@ try:
         raise AttributeError("missing native Hand protocol families")
 except AttributeError as exc:
     raise ImportError(
-        "Install a matching full linkerbot-transport[all]>=2.0.0,<3 wheel "
+        "Install a matching full linkerbot-transport[all]>=2.1.0,<3 wheel "
         "before importing linkerbot-hand."
     ) from exc
 

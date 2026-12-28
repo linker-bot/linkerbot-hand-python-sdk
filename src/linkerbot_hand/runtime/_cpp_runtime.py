@@ -4,6 +4,7 @@ from dataclasses import replace
 from threading import Lock
 
 from linkerbot_transport import _native
+from linkerbot_transport._native_tx import monotonic, native_time
 from linkerbot_transport.can import CANTransport
 from linkerbot_transport.canfd._native import open_args
 from linkerbot_transport.contracts import TransportState
@@ -14,7 +15,13 @@ from ..api._snapshot import HandSnapshot
 from ..api.can_configuration import CANConfiguration
 from ..api.commands import CommandFamily
 from ..api.enums import AngleFeedbackPolicy, DataOrigin, ProtocolKind, TransportKind
-from ..api.errors import ClosedError, HandError, UnsupportedFirmwareError
+from ..api.errors import (
+    ClosedError,
+    HandError,
+    LifecycleError,
+    TimeoutError,
+    UnsupportedFirmwareError,
+)
 from ..api.sensor_info import sensor_info_from_profile
 from ..capabilities.polling import POLL_CHANNELS, requested_force_rates
 from ..capabilities.registry import project_capabilities
@@ -273,6 +280,17 @@ class CppRuntime:
         if self._device is not None:
             call(self._device.open)
             return
+        if (
+            not getattr(_native, "hand_can_generation", False)
+            or not getattr(_native, "hand_operation_generation", False)
+            or not callable(getattr(_native.HandRuntime, "close_until", None))
+        ):
+            raise LifecycleError(
+                "HandDevice requires a matching linkerbot-transport wheel; "
+                "reinstall compatible Hand and Transport builds before opening",
+                operation="open",
+                model=self._declared.model,
+            )
         self._clock = ClockProjection(self._snapshot.connection_generation)
         self._revision_offset = self._snapshot.snapshot_sequence
         options = self._options()
@@ -306,6 +324,10 @@ class CppRuntime:
                     self._pin,
                 )
             call(self._device.open)
+            if self._pin is None:
+                # Recreate native sessions on reopen, retaining only the
+                # identity verified by C++ on the first successful open.
+                self._pin = call(getattr, self._device, "identity_pin")
             self.get_snapshot()
         except HandError:
             raise
@@ -315,20 +337,31 @@ class CppRuntime:
             ) from exc
 
     def close(self):
-        if self._device is not None:
-            call(self._device.close)
+        self._close_until(monotonic() + self._config.shutdown_timeout_s)
+
+    def _close_until(self, until):
+        device = self._device
+        if device is not None:
+            call(device.close_until, native_time(until))
+        if self._session is not None:
+            self._session._close_until(until)
+            self._session = None
+        if device is None:
+            return
+        # The closed device retains its cache. A delayed reader must not pin
+        # the channel or turn the caller's shutdown deadline into a fresh wait.
+        if not self._snapshot_lock.acquire(timeout=max(0, until - monotonic())):
+            raise TimeoutError("close waiting for snapshot publication; retry close")
         try:
-            if self._device is not None:
-                self._health = self.get_health()
-                self.get_snapshot()
+            self._snapshot = self._project_snapshot(device.snapshot())
+            self._health = self._project_health(
+                device.health(), self._snapshot, self._clock
+            )
         finally:
-            if self._session is not None:
-                self._session.close()
-                self._session = None
-            with self._snapshot_lock:
-                self._device = None
-                self._profile = self._declared
-                self._profile_generation = None
+            self._device = None
+            self._profile = self._declared
+            self._profile_generation = None
+            self._snapshot_lock.release()
 
     def _require(self, operation):
         if self._device is None:
@@ -381,6 +414,11 @@ class CppRuntime:
                 self.get_snapshot()
         return self._profile
 
+    def _snapshot_profile(self):
+        # The snapshot was already projected with this verified profile.
+        # Do not start a second (unbounded) refresh on an auto-reconnect.
+        return self._profile
+
     def start_polling(self, plan):
         # The public facade has validated support. Pass requested rates to the
         # device instead of resolving and then discarding a physical force plan.
@@ -405,13 +443,24 @@ class CppRuntime:
         if self._device is not None:
             call(self._device.stop_polling)
 
-    def submit(self, semantic, values):
-        command = call(self._require("submit").submit, semantic.value, values)
-        return NativeCommandHandle(command)
+    def _target_generation(self):
+        device = self._device
+        return device, device.verified_generation if device is not None else 0
 
-    def operate(self, operation, *, values=()):
-        command = call(self._require(operation).operate, operation, values)
-        return NativeCommandHandle(command)
+    def _submit_target(self, name, values, expected_generation, *, operation=False):
+        device, generation = expected_generation or self._target_generation()
+        if device is not self._require(name):
+            raise ClosedError(f"{name} interrupted by reopen", operation=name)
+        submit = device.operate if operation else device.submit
+        return NativeCommandHandle(call(submit, name, values, generation))
+
+    def submit(self, semantic, values, *, expected_generation=None):
+        return self._submit_target(semantic.value, values, expected_generation)
+
+    def operate(self, operation, *, values=(), expected_generation=None):
+        return self._submit_target(
+            operation, values, expected_generation, operation=True
+        )
 
     def read(self, semantic, timeout):
         device, projection = self._read_context(f"get_{semantic.value}")
@@ -486,12 +535,23 @@ class CppRuntime:
         value = call(self._require("get_can_configuration").can_configuration, timeout)
         return CANConfiguration(*value)
 
-    def write_can_configuration(self, sub_index, payload, timeout):
-        device = self._require("set_can_configuration")
+    def write_can_configuration(
+        self, sub_index, payload, timeout, *, expected_generation=None
+    ):
+        device, generation = expected_generation or self._target_generation()
+        if device is not self._require("set_can_configuration"):
+            raise ClosedError("CAN configuration interrupted by reopen")
         try:
-            call(device.write_can_configuration, sub_index, payload, timeout)
+            call(
+                device.write_can_configuration, sub_index, payload, timeout, generation
+            )
         finally:
-            if not device.is_open:
+            # Recovery temporarily clears is_open too. A rejected write must
+            # never turn another caller's recovery into a shutdown.
+            if not device.is_open and device.health()["lifecycle"] in (
+                "closing",
+                "closed",
+            ):
                 self.close()
 
     def recover(self, timeout):
@@ -501,10 +561,16 @@ class CppRuntime:
     def _sample(self, semantic, value, projection=None):
         clock, profile, fault = projection or self._projection()
         meta = clock.meta(value["meta"])
+        if not meta.valid:
+            # Retained evidence at shutdown is never a live numeric cache hit.
+            return project_sample(semantic, value, profile, fault, clock, meta)
         if not semantic.value.startswith("force"):
             # An active read and a cache read can project the same native sample.
             # Keep the immutable object so public views also share its raw tuple.
-            with self._sample_lock:
+            if not self._sample_lock.acquire(blocking=False):
+                # Sharing an immutable tuple is optional, never hold up a wait.
+                return project_sample(semantic, value, profile, fault, clock, meta)
+            try:
                 previous = self._numeric_samples.get(semantic)
                 if previous is not None and previous.meta == meta:
                     return previous
@@ -516,6 +582,8 @@ class CppRuntime:
                 ):
                     self._numeric_samples[semantic] = sample
                 return sample
+            finally:
+                self._sample_lock.release()
         # Different field plans can expose different parts of the same tactile evidence.
         sample = project_sample(semantic, value, profile, fault, clock, meta)
         if (
@@ -583,35 +651,57 @@ class CppRuntime:
             **values,
         )
 
-    def get_snapshot(self):
+    def get_snapshot(self, *, until=None):
         device = self._device
         if device is None:
             return self._snapshot
         # The native call can release the GIL. Serialize only publication, so a
         # delayed old result cannot overwrite the state of a reopened device.
-        data = device.snapshot()
-        with self._snapshot_lock:
-            if device is self._device:
+        previous = self._snapshot
+        generation = previous.connection_generation - self._clock.generation_offset
+        revision = previous.snapshot_sequence - self._revision_offset
+        data = device.snapshot(
+            (generation, revision) if generation > 0 and revision >= 0 else None
+        )
+        if not self._snapshot_lock.acquire(
+            timeout=-1 if until is None else max(0, until - monotonic())
+        ):
+            return self._snapshot
+        try:
+            if data is not None and device is self._device:
                 self._snapshot = self._project_snapshot(data)
             return self._snapshot
+        finally:
+            self._snapshot_lock.release()
 
     def wait_for_snapshot(self, previous, timeout, *, wake_on_command_feedback=True):
+        until = monotonic() + timeout
         device, (clock, _, _) = self._read_context("wait_for_snapshot")
         native_generation = previous.connection_generation - clock.generation_offset
         native_revision = previous.snapshot_sequence - self._revision_offset
         if native_generation < 0 or native_revision < 0:
-            return self.get_snapshot()
+            return self.get_snapshot(until=until)
+        remaining = until - monotonic()
+        if remaining <= 0:
+            return self._snapshot
         data = call(
             device.wait_snapshot,
             native_generation,
             native_revision,
-            timeout,
+            remaining,
             wake_on_command_feedback,
         )
-        with self._snapshot_lock:
+        if not self._snapshot_lock.acquire(timeout=max(0, until - monotonic())):
+            return self._snapshot
+        try:
             if clock is not self._clock or device is not self._device:
                 return self._snapshot
-            return self._project_snapshot(data, filtered=not wake_on_command_feedback)
+            result = self._project_snapshot(data, filtered=not wake_on_command_feedback)
+            if wake_on_command_feedback:
+                self._snapshot = result
+            return result
+        finally:
+            self._snapshot_lock.release()
 
     def get_health(self):
         # Both native calls release the GIL. Retry only if the session changed
@@ -626,7 +716,10 @@ class CppRuntime:
                 continue
             generation = h["generation"] + clock.generation_offset
             if generation >= snapshot.connection_generation or not h["connected"]:
-                break
+                return self._project_health(h, snapshot, clock)
+
+    @staticmethod
+    def _project_health(h, snapshot, clock):
         families = tuple(
             health.CommandFamilyMetrics(_FAMILIES[name], *data)
             for name, *data in h["families"]

@@ -16,12 +16,17 @@ from linkerbot_hand import (
     TransportKind,
 )
 from linkerbot_hand.api import (
+    ClosedError,
     CommandStage,
+    DeviceNotReadyError,
     HandSide,
+    IdentityMismatchError,
+    LifecycleError,
     ProtocolKind,
     UnsupportedFirmwareError,
     UnsupportedOperationError,
 )
+from linkerbot_hand.api import TimeoutError as HandTimeout
 from linkerbot_hand.protocols.l30 import codec
 from linkerbot_hand.protocols.l30.framing import ACCESS_READ, ACCESS_WRITE, build_can_id
 from linkerbot_hand.runtime._cpp_runtime import CppRuntime
@@ -49,8 +54,8 @@ def test_native_snapshot_cannot_restore_stale_data(monkeypatch, transition):
     project = Event()
     snapshot = _native.HandRuntime.snapshot
 
-    def delay_one_read(device):
-        result = snapshot(device)
+    def delay_one_read(device, previous=None):
+        result = snapshot(device, previous)
         if not captured.is_set():
             captured.set()
             assert project.wait(5)
@@ -458,6 +463,383 @@ def test_native_completed_force_read_cannot_publish_descriptors_after_recovery(
         assert hand._get_profile().tactile_sensors == fresh
 
 
+@pytest.mark.parametrize("method", ("set_angles", "set_percent_angles"))
+def test_iterable_target_is_bound_before_iteration(method):
+    script = HOPSixScript("O6", HandSide.RIGHT, 1)
+    script.device_uid = "LHO6B 01.4-00P6-R-B-3-A"
+    with (
+        _fd_bus([CANRouteKey(1, False)], script.respond) as (transport, wire),
+        closing(
+            HandDevice(
+                model="O6B",
+                side="right",
+                transport=transport,
+                config=DeviceConfig(hop_request_id=1),
+            ).open()
+        ) as hand,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        entered, resume = Event(), Event()
+
+        def values():
+            yield 10
+            entered.set()
+            assert resume.wait(5)
+            yield from [20, 30, 40, 50, 60]
+
+        before = hand.get_health().connection_generation
+        task = pool.submit(getattr(hand, method), values())
+        try:
+            assert entered.wait(2)
+            hand.close()
+            hand.open()
+            assert hand.get_health().connection_generation > before
+            count = len(wire)
+        finally:
+            resume.set()
+        with pytest.raises((ClosedError, DeviceNotReadyError)):
+            task.result(timeout=2)
+        assert len(wire) == count
+        assert not script.command_messages
+
+
+@pytest.mark.parametrize("native", (True, False))
+def test_recovery_during_target_iteration_cannot_cross_generation(monkeypatch, native):
+    channel = "target-generation-" + uuid4().hex
+    script = make_script("L6", HandSide.LEFT)
+    peer = ScriptedClassicCANTransport(script)
+    with (
+        _virtual_peer(channel, monkeypatch, peer) if native else closing(peer),
+        closing(
+            HandDevice(
+                model="L6",
+                side="left",
+                transport=CANTransport(channel, "virtual") if native else peer,
+            ).open()
+        ) as hand,
+    ):
+
+        def target():
+            yield 10
+            hand.recover(timeout=2)
+            script.sent_payloads.clear()
+            yield from (20, 30, 40, 50, 60)
+
+        with pytest.raises(DeviceNotReadyError):
+            hand.set_angles(target())
+        assert not script.sent_payloads
+
+
+@pytest.mark.parametrize("transition", ("reopen", "recover"))
+@pytest.mark.parametrize("native", (True, False))
+@pytest.mark.parametrize("operation", ("set_can_mode", "save_parameters"))
+def test_can_preflight_cannot_write_or_close_another_generation(
+    monkeypatch, native, transition, operation
+):
+    script = HOPSixScript("O6", HandSide.RIGHT, 1)
+    channel = "can-preflight-" + uuid4().hex
+    peer = ClassicO30Transport(script)
+    with (
+        _virtual_peer(channel, monkeypatch, peer) if native else closing(peer),
+        closing(
+            HandDevice(
+                model="O6",
+                protocol="hop",
+                side="right",
+                transport=CANTransport(channel, "virtual") if native else peer,
+                config=DeviceConfig(hop_request_id=1, hop_transport=TransportKind.CAN),
+            ).open()
+        ) as hand,
+        ThreadPoolExecutor(max_workers=1) as tasks,
+    ):
+        checked, release = Event(), Event()
+        preflight = (
+            "get_can_configuration"
+            if operation == "set_can_mode"
+            else "_target_runtime"
+        )
+        read = getattr(hand, preflight)
+
+        def pause_after_read(*args, **kwargs):
+            result = read(*args, **kwargs)
+            checked.set()
+            assert release.wait(5)
+            return result
+
+        monkeypatch.setattr(hand, preflight, pause_after_read)
+        before = hand.get_health().connection_generation
+        writing = (
+            tasks.submit(hand.set_can_mode, "can", 5)
+            if operation == "set_can_mode"
+            else tasks.submit(hand.save_parameters)
+        )
+        try:
+            assert checked.wait(2)
+            if transition == "reopen":
+                hand.close()
+                script.configuration[7] = 1
+                hand.open()
+            else:
+                hand.recover(timeout=2)
+            assert hand.get_health().connection_generation > before
+        finally:
+            release.set()
+        with pytest.raises((ClosedError, DeviceNotReadyError)):
+            writing.result(timeout=2)
+        assert not script.command_messages
+        assert hand.get_angles(timeout=1).raw
+
+
+def test_rejected_configuration_during_native_recovery_does_not_close_peer(monkeypatch):
+    script = HOPSixScript("O6", HandSide.RIGHT, 1)
+    channel = "can-recover-" + uuid4().hex
+    with (
+        _virtual_peer(channel, monkeypatch, ClassicO30Transport(script)),
+        closing(
+            HandDevice(
+                model="O6",
+                protocol="hop",
+                side="right",
+                transport=CANTransport(channel, "virtual"),
+                config=DeviceConfig(
+                    hop_request_id=1,
+                    hop_transport=TransportKind.CAN,
+                    identity_timeout_s=2,
+                    transaction_timeout_s=2,
+                ),
+            ).open()
+        ) as hand,
+        ThreadPoolExecutor(max_workers=2) as tasks,
+    ):
+        entered, release = Event(), Event()
+        respond = script.respond
+
+        def pause_recovery(request):
+            entered.set()
+            assert release.wait(3)
+            return respond(request)
+
+        monkeypatch.setattr(script, "respond", pause_recovery)
+        recovering = tasks.submit(hand.recover, 4)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(DeviceNotReadyError):
+                tasks.submit(hand.set_can_brs, True).result(timeout=1)
+        finally:
+            release.set()
+        recovering.result(timeout=3)
+        assert not script.command_messages
+        assert hand.get_angles(timeout=1).raw
+
+
+def test_close_releases_rebound_channel_while_recovery_error_is_retained(monkeypatch):
+    from can.interfaces.virtual import VirtualBus
+
+    channel = "rebound-" + uuid4().hex
+    script = make_script("L6", HandSide.LEFT)
+    shutdown = VirtualBus.shutdown
+    stopped = []
+
+    def record_shutdown(bus):
+        shutdown(bus)
+        stopped.append(bus)
+
+    with (
+        _virtual_peer(channel, monkeypatch, ScriptedClassicCANTransport(script)),
+        closing(
+            HandDevice(
+                model="L6", side="left", transport=CANTransport(channel, "virtual")
+            ).open()
+        ) as hand,
+    ):
+        monkeypatch.setattr(VirtualBus, "shutdown", record_shutdown)
+        script.product_code = script.product_code.replace("077", "088")
+        with pytest.raises(IdentityMismatchError) as failure:
+            hand.recover(timeout=2)
+        # The exception holds the native method through its traceback. A
+        # successful close must release both drivers without waiting for GC.
+        hand.close()
+        assert failure.value.__traceback__ is not None
+        assert len(stopped) == 2 and stopped[0] is not stopped[1]
+
+
+def test_close_with_busy_snapshot_is_bounded_and_retryable():
+    script = HOPSixScript("O6", HandSide.RIGHT, 1)
+    with (
+        _fd_bus([CANRouteKey(1, False)], script.respond) as (transport, _),
+        closing(
+            HandDevice(
+                model="O6",
+                protocol="hop",
+                side="right",
+                transport=transport,
+                config=DeviceConfig(hop_request_id=1, shutdown_timeout_s=0.06),
+            ).open()
+        ) as hand,
+        ThreadPoolExecutor(max_workers=1) as tasks,
+    ):
+        first = hand.get_snapshot()
+        with hand._runtime._snapshot_lock:
+            with pytest.raises(HandTimeout, match="snapshot"):
+                tasks.submit(hand.close).result(timeout=1)
+            with pytest.raises(LifecycleError, match="retry close"):
+                hand.open()
+        hand.close()
+        assert hand.get_snapshot().snapshot_sequence > first.snapshot_sequence
+        assert not hand.get_health().connected
+        hand.open()
+        assert hand.get_angles(timeout=1).raw
+
+
+@pytest.mark.parametrize("lock", ("runtime", "view"))
+def test_snapshot_wait_includes_publication_contention(lock):
+    script = HOPSixScript("O6", HandSide.RIGHT, 1)
+    with (
+        _fd_bus([CANRouteKey(1, False)], script.respond) as (transport, wire),
+        closing(
+            HandDevice(
+                model="O6",
+                protocol="hop",
+                side="right",
+                transport=transport,
+                config=DeviceConfig(hop_request_id=1),
+            ).open()
+        ) as hand,
+        ThreadPoolExecutor(max_workers=1) as tasks,
+    ):
+        previous = hand.get_snapshot()
+        sent = len(wire)
+        with hand._runtime._snapshot_lock if lock == "runtime" else hand._view_lock:
+            waiting = tasks.submit(hand.wait_for_snapshot, previous, 0.04)
+            assert waiting.result(timeout=0.3) is previous
+        assert len(wire) == sent
+
+
+@pytest.mark.parametrize(
+    "missing", ("hand_can_generation", "hand_operation_generation", "close_until")
+)
+def test_incompatible_native_wheel_is_rejected_before_open(monkeypatch, missing):
+    script = HOPSixScript("O6", HandSide.RIGHT, 1)
+    with _fd_bus([CANRouteKey(1, False)], script.respond) as (transport, wire):
+        hand = HandDevice(
+            model="O6",
+            protocol="hop",
+            side="right",
+            transport=transport,
+            config=DeviceConfig(hop_request_id=1),
+        )
+        with monkeypatch.context() as patch:
+            target = _native.HandRuntime if missing == "close_until" else _native
+            patch.delattr(target, missing)
+            with pytest.raises(LifecycleError, match="matching linkerbot-transport"):
+                hand.open()
+            assert not wire
+        with closing(hand.open()):
+            assert hand.get_angles(timeout=1).raw
+
+
+def test_close_fences_a_late_native_open():
+    script = HOPSixScript("O6", HandSide.RIGHT, 1)
+    script.device_uid = "LHO6B 01.4-00P6-R-B-3-A"
+    entered, release = Event(), Event()
+
+    def respond(req):
+        entered.set()
+        assert release.wait(2)
+        return script.respond(req)
+
+    with (
+        _fd_bus([CANRouteKey(1, False)], respond) as (transport, _),
+        closing(
+            HandDevice(
+                model="O6B",
+                side="right",
+                transport=transport,
+                config=DeviceConfig(hop_request_id=1, shutdown_timeout_s=0.05),
+            )
+        ) as hand,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        opening = pool.submit(hand.open)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(HandTimeout, match="retry close"):
+                hand.close()
+        finally:
+            release.set()
+        with pytest.raises(ClosedError, match="interrupted"):
+            opening.result(timeout=3)
+        hand.close()
+        hand.open()
+        assert hand.get_angles(timeout=1).raw
+
+
+def test_configuration_and_recovery_expire_before_lifecycle_admission():
+    script = HOPSixScript("O6", HandSide.RIGHT, 1)
+    block, entered, release = Event(), Event(), Event()
+
+    def respond(req):
+        if block.is_set():
+            entered.set()
+            assert release.wait(2)
+        return script.respond(req)
+
+    with (
+        _fd_bus([CANRouteKey(1, False)], respond) as (transport, wire),
+        closing(
+            HandDevice(
+                model="O6",
+                protocol="hop",
+                side="right",
+                transport=transport,
+                config=DeviceConfig(hop_request_id=1),
+            ).open()
+        ) as hand,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        before = hand.get_health().connection_generation
+        count = len(wire)
+        block.set()
+        reading = pool.submit(hand.get_device_info, 1)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(HandTimeout, match="lifecycle"):
+                hand.set_can_id(0x123, timeout=0.02)
+            with pytest.raises(HandTimeout, match="before recovery was admitted"):
+                hand.recover(timeout=0.02)
+        finally:
+            release.set()
+        reading.result(timeout=2)
+        assert hand.get_angles(timeout=1).raw
+        assert hand.get_health().connection_generation == before
+        assert all(req.data[0] & 127 != 0x35 for req in wire[count:])
+
+
+def test_builtin_o6b_reopen_retains_first_identity_even_after_a_failed_retry():
+    script = HOPSixScript("O6", HandSide.RIGHT, 1)
+    original = script.device_uid = "LHO6B 01.4-00P6-R-B-3-A"
+    with (
+        _fd_bus([CANRouteKey(1, False)], script.respond) as (transport, _),
+        closing(
+            HandDevice(
+                model="O6B",
+                side="right",
+                transport=transport,
+                config=DeviceConfig(hop_request_id=1),
+            ).open()
+        ) as hand,
+    ):
+        first = hand.get_snapshot().connection_generation
+        hand.close()
+        script.device_uid = original.replace("00P6", "00P7")
+        with pytest.raises(IdentityMismatchError):
+            hand.open()
+        script.device_uid = original
+        hand.open()
+        assert hand.get_snapshot().connection_generation > first
+        assert not script.command_messages
+
+
 def _l30_current_limit_read_routes():
     return tuple(
         CANRouteKey(
@@ -522,6 +904,10 @@ def test_builtin_l30_autodetects_protocol_without_writes(torque):
             assert command.wait(1) is CommandStage.ACKNOWLEDGED, command.error
             assert wire[-1].arbitration_id == 0x02602000
             assert hand.get_configured_torques(timeout=1).raw == target
+            hand.close()
+            script.code = b"Z-ABC124"
+            with pytest.raises(IdentityMismatchError):
+                hand.open()  # Reprobing the protocol must not replace the pin.
 
 
 @pytest.mark.parametrize(
@@ -573,9 +959,11 @@ def test_builtin_rs485_runs_cpp_over_virtual_serial(custom_line):
     port = os.ttyname(slave)
     stop = Event()
     target = [12, 34, 56, 78, 90, 120]
+    identity = [6, 4, 1, 2, 3, 76, 1, 2, 3, 15]
     observed = []
     drop_one = Event()
     hold_identity, identity_started, release = Event(), Event(), Event()
+    hold_poll, poll_started, resume = Event(), Event(), Event()
 
     def serve():
         buffer = bytearray()
@@ -599,7 +987,7 @@ def test_builtin_rs485_runs_cpp_over_virtual_serial(custom_line):
                         identity_started.set()
                         release.wait(1)
                     values = {
-                        154: [6, 4, 1, 2, 3, 76, 1, 2, 3, 15],
+                        154: identity,
                         0: target,
                         24: [0x8001] + [0] * 5,
                     }[address]
@@ -607,6 +995,12 @@ def test_builtin_rs485_runs_cpp_over_virtual_serial(custom_line):
                     reply = bytes((unit, function, 2 * len(values))) + struct.pack(
                         ">" + "H" * len(values), *values
                     )
+                    if address == 0 and hold_poll.is_set():
+                        hold_poll.clear()
+                        poll_started.set()
+                        resume.wait(1)
+                        if custom_line:
+                            reply = bytes((unit, function | 0x80, 4))
                 else:
                     assert (function, address, quantity) == (16, 0, 6)
                     assert request[7:-2] == struct.pack(">6H", *target)
@@ -660,6 +1054,38 @@ def test_builtin_rs485_runs_cpp_over_virtual_serial(custom_line):
                         hand.get_angles(timeout=0.04)
                     assert hand.get_angles(timeout=1).raw == tuple(target)
                     assert hand.set_angles(target).wait(1) is CommandStage.ACKNOWLEDGED
+                    # A busy RTU lane counts against an active read's timeout.
+                    # Replace the plan before its old reply or exception arrives.
+                    hold_poll.set()
+                    hand.start_polling(PollingPlan(angles_hz=2))
+                    try:
+                        assert poll_started.wait(1)
+                        queries = len(observed)
+                        with pytest.raises(HandTimeout):
+                            hand.get_device_info(timeout=0.01)
+                        assert len(observed) == queries
+                        # The first reply has already been encoded. Only the
+                        # new plan can publish the changed angle.
+                        target[0] += 1
+                        hand.start_polling(PollingPlan(angles_hz=1))
+                    finally:
+                        resume.set()
+                    wait_until(
+                        lambda: (
+                            hand.get_snapshot().angles.raw == tuple(target)
+                            and hand.get_health().channels[0].completed_reads >= 1
+                        )
+                    )
+                    channel = hand.get_health().channels[0]
+                    assert channel.completed_reads == channel.feedback_samples == 1
+                    assert channel.timeouts == 0
+                    hand.stop_polling()
+                    hand.close()
+                    identity[2] += 1  # Different serial number at the same station.
+                    with pytest.raises(IdentityMismatchError):
+                        hand.open()
+                    identity[2] -= 1
+                    hand.open()
                     if custom_line:
                         from linkerbot_hand import ClosedError, DeviceNotReadyError
 

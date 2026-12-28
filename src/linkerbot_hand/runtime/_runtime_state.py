@@ -91,10 +91,17 @@ class RuntimeState:
                 raise error
             return action()
 
-    def stop_admission(self) -> None:
+    def stop_admission(self, expected_generation: int | None = None) -> None:
         """Synchronously prevent new work before the actor ends a generation."""
 
         with self._lock:
+            if expected_generation is not None and (
+                not self._connection.admitting
+                or expected_generation != self._connection.generation
+            ):
+                raise DeviceNotReadyError(
+                    "configuration belongs to an inactive connection"
+                )
             self._connection.stop_admission()
 
     def begin_open(self) -> None:

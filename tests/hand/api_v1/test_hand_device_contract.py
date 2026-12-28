@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, cast
 
@@ -575,6 +576,78 @@ def test_failed_close_can_be_retried_before_reopen() -> None:
 
     assert factory.runtime.close_calls == 2
     assert factory.runtime.open_calls == 2
+
+
+def test_delayed_second_close_does_not_retire_a_reopened_session(monkeypatch):
+    factory = RuntimeFactory()
+    hand = make_device(runtime_factory=factory).open()
+    assert factory.runtime is not None
+    epoch = hand._closing
+    entered, resume = threading.Event(), threading.Event()
+    set_intent = epoch.set
+
+    def pause_first_closer():
+        set_intent()
+        if not entered.is_set():
+            entered.set()
+            assert resume.wait(2)
+
+    monkeypatch.setattr(epoch, "set", pause_first_closer)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            delayed = pool.submit(hand.close)
+            try:
+                assert entered.wait(1)
+                hand.close()
+                hand.open()
+            finally:
+                resume.set()
+            delayed.result(timeout=2)
+        hand.set_angles([10] * 6)
+        assert factory.runtime.close_calls == 1
+    finally:
+        hand.close()
+
+
+def test_target_cannot_move_to_a_new_runtime_after_first_open_failed(monkeypatch):
+    factory = RuntimeFactory()
+    hand = make_device(runtime_factory=factory)
+    entered, failed, collecting, resume = (threading.Event() for _ in range(4))
+    open_runtime = FakeRuntime.open
+
+    def open_once(self):
+        if not entered.is_set():
+            entered.set()
+            assert failed.wait(3)
+            raise RuntimeError("first open failed")
+        open_runtime(self)
+
+    def target():
+        yield 10
+        collecting.set()
+        assert resume.wait(3)
+        yield from (20,) * 5
+
+    monkeypatch.setattr(FakeRuntime, "open", open_once)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            opening = pool.submit(hand.open)
+            assert entered.wait(1)
+            command = pool.submit(hand.set_angles, target())
+            assert collecting.wait(1)
+            failed.set()
+            with pytest.raises(RuntimeError, match="first open failed"):
+                opening.result(timeout=2)
+            hand.open()
+            resume.set()
+            with pytest.raises(ClosedError):
+                command.result(timeout=2)
+            assert factory.runtime is not None
+            assert not factory.runtime.submissions
+        finally:
+            failed.set()
+            resume.set()
+            hand.close()
 
 
 def test_cached_views_do_not_wait_for_concurrent_close() -> None:

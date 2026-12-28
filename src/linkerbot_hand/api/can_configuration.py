@@ -11,7 +11,7 @@ try:
     DATA_BITRATES = _native.hand_fd.hop_data_bitrates
 except AttributeError as exc:
     raise ImportError(
-        "linkerbot-hand requires a full linkerbot-transport[all]>=2.0.0,<3 "
+        "linkerbot-hand requires a full linkerbot-transport[all]>=2.1.0,<3 "
         "wheel with HOP support. Install matching Hand and Transport wheels."
     ) from exc
 

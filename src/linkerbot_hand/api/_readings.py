@@ -31,7 +31,7 @@ if not all(
     and getattr(_native, "hand_force_sample_schema", None) == 2
 ):
     raise ImportError(
-        "linkerbot-hand requires a matching full linkerbot-transport[all]>=2.0.0,<3 "
+        "linkerbot-hand requires a matching full linkerbot-transport[all]>=2.1.0,<3 "
         "wheel with force sample schema 2"
     )
 
