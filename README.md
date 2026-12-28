@@ -12,7 +12,7 @@ python -m pip install --upgrade linkerbot-hand
 
 This installs the released SDK, `linkerbot-transport` and the Python dependencies for CAN, CAN FD and RS485. Keep using `import linkerbot_hand`. In 2.x, a matching Transport wheel includes the C++ extension, so you do not need a compiler or a separate C++ SDK.
 
-Hand 2.0.0 requires Transport 2.x. To install from local files, use the [matching wheels](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/quick-start.md#local-wheels).
+Hand 2.1.0 requires a full Transport wheel (>=2.1.0,<3). To install from local files, use the [matching wheels](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/quick-start.md#local-wheels).
 
 For virtual environment setup on Linux or Windows, see [Quick Start](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/quick-start.md). For SDK development, see [Installing from source](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/source-install.md).
 
@@ -21,6 +21,8 @@ A30 protocol preview and RS485 support are available starting with version 1.0.1
 Starting with 1.1.0, A30 supports on-demand target angle reads. O30 devices verified as HOP `0.0.4` also support clearing faults and sending a single angle target after the clear acknowledgment.
 
 Version 1.2.0 supports different versions of L30.
+
+For O6B use `model="O6B"` and the matching HOP CAN or CAN FD interface. `A9 ` is a reply header, not part of the product code. Reopening a verified device rechecks its identity. Construct a new device when replacing the hand.
 
 ## 2. Configure the communication interface
 
@@ -45,8 +47,10 @@ a waiting command or angle query can run before the next sensor stage.
 For built-in connections, the C++ Hand runtime owns sensor discovery, polling,
 and optional automatic recovery. Devices on the same compatible RS485 line
 share one transaction queue. Python supplies new targets and presents results.
-Injected protocol backends, clocks, custom I/O and externally opened serial
-ports retain their existing ownership and scheduling. Reconnection is off by
+ROS 2 can project native acquisition timestamps onto ROS time without
+replacing the C++ scheduler. Pausing simulation time does not pause SDK timeouts.
+Injected protocol backends, custom scheduling clocks, custom I/O and externally
+opened serial ports retain their existing ownership and scheduling. Reconnection is off by
 default; when enabled, it verifies identity before restoring polling and never
 replays old targets.
 

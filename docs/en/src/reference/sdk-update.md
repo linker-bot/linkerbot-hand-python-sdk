@@ -12,7 +12,7 @@ python -m pip show linkerbot-hand linkerbot-transport
 
 This installs the latest compatible SDK release and updates Transport only when needed. It does not fetch changes that exist only in Git. Restart programs using the SDK after updating.
 
-Hand 2.x requires a matching Transport 2.x. Update any Transport 1.x pins before upgrading. If `linkerbot-arm` shares the environment, upgrade it to a compatible version at the same time or use a separate environment. To use local files, follow the [wheel installation instructions](./quick-start.md#local-wheels).
+Hand 2.1 requires Transport >=2.1.0,<3. Update older pins before upgrading. If `linkerbot-arm` shares the environment, upgrade it to a compatible version at the same time or use a separate environment. To use local files, follow the [wheel installation instructions](./quick-start.md#local-wheels).
 
 ## Update a source installation
 

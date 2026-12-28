@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+- Reject targets collected across a reconnect and prevent late opens from accepting commands after a close request.
+- Bind HOP configuration writes to their original connection, including BRS preflight. Include admission in read and CAN write deadlines.
+- Keep save, clear-fault, enable, disable and calibration commands on their original connection for built-in and custom transports.
+- Include snapshot publication and view-lock contention in the wait timeout. A delayed reader cannot replace a newer public snapshot.
+- Bound final snapshot publication during close and distinguish queued recovery timeouts from running recovery. Reuse native snapshot revisions before projecting tactile data.
+- Release the replacement CAN endpoint on close even when the caller retains a recovery exception.
+- Reject incompatible local Transport builds before opening a native channel.
+- Use the verified native identity when reopening O6B and other built-in devices, including L30 protocol selection and RS485 reconnects. Construct another device to replace a hand.
+- Require the full Transport >=2.1.0,<3 wheel, including for the RS485 extra. The public API and installation commands are unchanged.
+
 ## [2.0.0] - 2026-12-26
 
 ### Added

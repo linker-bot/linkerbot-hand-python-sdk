@@ -10,6 +10,8 @@ Choose the single-device or multiple-device example below.
 
 Hand C++ runs HOP discovery. It first queries standard ID `0x7FF`. With no HOP reply, it probes `0x027 → 0x028 → 0x001 → 0x002` in order. The reply identifies the endpoint; the verified identity identifies the model and side. Use `hop_request_ids` for a directed scan of known addresses. An FD-configured SocketCAN link is probed in FD mode first, with BRS off by default. A `BUS-OFF` interface is reported as `interface_bus_off` and is not probed.
 
+HOP discovery and direct connections use the same rules for L6, O6, O6B, O30 and A30. A model token is case insensitive and may be followed by a dash, underscore or space. For example, `A30_Ind.` selects A30 but `A30Pro` does not. Only the short O6 identifier may be refined to O6B by a complete factory code. You cannot override conflicting model or side evidence. If the only problem is `missing_side`, see [specifying the side](../tutorials/a30.md).
+
 Without explicit `backends`, selecting `DiscoveryConfig(channels=("can0",))`
 enumerates only SocketCAN and does not load the MiniCANFD vendor library. During
 an unrestricted scan, unavailable backends remain in `report.failures` without

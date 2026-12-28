@@ -28,25 +28,29 @@ python -m pip install --upgrade pip
 
 ## 2. 安装 Hand 开发环境
 
-仅修改 Python 代码时，使用 `linkerbot-hand-python-sdk` 2.0.0 的源码，并将与 Python 版本、操作系统和 CPU 架构匹配的完整 `linkerbot-transport` wheel 放入 `./wheels`。不能沿用 1.x 的 Transport。在源码目录的上一级用 Bash 或 PowerShell 执行：
+仅修改 Python 代码时，使用 `linkerbot-hand-python-sdk` 2.1.0 的源码，并将与 Python 版本、操作系统和 CPU 架构匹配的完整 `linkerbot-transport` wheel 放入 `./wheels`。不能沿用低于 2.1.0 的 Transport。在源码目录的上一级用 Bash 或 PowerShell 执行：
 
 ```bash
-python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.0.0" -e ./linkerbot-hand-python-sdk
+python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.1.0" -e ./linkerbot-hand-python-sdk
 python -m pip check
 python -m pip show linkerbot-hand linkerbot-transport
 ```
 
-**仅在修改原生代码时**，按配套 Transport 仓库的源码构建说明准备环境。Python 和 C++ 各仓库应使用配套的 2.0.0 源码或配套的已验证提交。需准备 C++17 编译器、Python 开发头文件、Eigen3 和配套的 Transport、Hand、Arm C++ 源码。准备好后，用以下命令**替代**上面的 wheel 安装：
+**仅在修改原生代码时**，按配套 Transport 仓库的源码构建说明准备环境。Python 和 C++ 各仓库应使用相互匹配的已验证提交。需准备 C++17 编译器、Python 开发头文件、Eigen3 和配套的 Transport、Hand、Arm C++ 源码。准备好后，用以下命令**替代**上面的 wheel 安装：
 
 ```bash
 python -m pip install -e "./linkerbot-transport[all]" -e ./linkerbot-hand-python-sdk
 python -m pip check
 ```
 
+本地候选包请使用同一批配套构建，即使版本号相同，原生接口也可能不同。
+内置运行时会在申请通道前检查兼容性。如果 `open()` 提示 Transport wheel 不匹配，
+请在新环境中安装配套的 Hand 与 Transport。
+
 无需连接设备即可检查 Python 导入与手部原生模块：
 
 ```bash
-python -c "from linkerbot_hand import HandDevice, discover_hands; from linkerbot_transport._native import hand_classic, hand_fd, hand_modbus, hand_schedule"
+python -c "from linkerbot_hand import HandDevice, discover_hands; from linkerbot_transport._native import HandRuntime, hand_can_generation, hand_classic, hand_fd, hand_modbus, hand_schedule; assert hand_can_generation and callable(HandRuntime.close_until)"
 ```
 
 适配器驱动与 MiniCANFD 厂商库仍需另行准备。配置见[准备通信接口](./connection/prepare.md)、[手动连接](./connection/manual.md)及 [RS485 连接](./connection/rs485.md)，随后按[读取首组角度值](./quick-start.md#first-read)验证连接。

@@ -2,6 +2,17 @@
 
 Choose the connection example for your adapter, specify the channel, model, and hand side, and call `hand.open()` to connect. L30 does not require a hand side.
 
+With a built-in transport, the first successful `open()` fixes the identity for this
+`HandDevice`. Closing releases the connection but retains that identity. If a device
+at the same address reports different identifying data, reopening raises
+`IdentityMismatchError`, even when L30 protocol detection runs again. To use a
+different hand, create a new `HandDevice`.
+
+For [O6B](../tutorials/o6.md#o6b), select HOP and match the device's CAN or CAN FD mode.
+`command_rate_hz` limits command batch starts, including angle commands inserted
+between tactile reads. At 5 Hz the scheduler leaves at least 200 ms between starts;
+actual bus timing can vary.
+
 For Linux SocketCAN, [prepare the communication interface](./prepare.md) first.
 
 <a id="socketcan"></a>
@@ -161,5 +172,16 @@ Keep `hand.open()` inside `try` so `finally` also calls `hand.close()` after a f
 open. If cleanup fails, keep the same `HandDevice` and retry `hand.close()` after
 resolving the driver or connection error, before reopening it. Cleanup retries do
 not reopen the channel or close a connection still leased by another device.
+
+## Concurrent close, recovery and configuration
+
+- Vector commands such as `set_angles()` and `set_percent_angles()` bind to the connection before iterating the input. Reopening or recovering while a generator is paused rejects the old command.
+- Saving parameters, clearing faults, enabling, disabling and calibrating also bind to the connection at entry. A reconnect during validation rejects the pending operation. Check the new state before issuing a fresh command.
+- `close()` shares one `shutdown_timeout_s` budget across waits for an ongoing `open()`, native cleanup, notification worker exit and final snapshot publication. Retry a timed-out close on the same object. A late open result is cleaned up, and an earlier concurrent close cannot retire a reopened connection. A custom driver controls the time spent in its own synchronous close. A `recover(timeout)` call that expires before admission has not started recovery; an already shared recovery can continue after a caller times out.
+- Stop polling before changing the CAN ID, BRS, frame format or bitrate on a writable HOP model. Each change belongs to its original connection. If the connection changes after `set_can_mode("can")` checks BRS, the old call cannot write to or close the new connection. After dispatch, reconnect using the actual settings and verify them before considering another write.
+- Waiting for configuration access counts toward both active read and configuration write timeouts. Expiry before admission sends no frame for that operation.
+- If CAN recovery fails, call `close()` on the same hand. It releases the replacement endpoint even if the original exception is retained for logging.
+- Repeated `get_snapshot()` calls for an unchanged connection and revision reuse the tactile projection. Read current sample ages and connection state from `get_health()`.
+- `wait_for_snapshot(previous, timeout)` includes contention for the native result and public view in its wait budget. On timeout it can return the last published snapshot unchanged. Compare the generation and sequence before treating it as new.
 
 [Back to overview](../README.md)
