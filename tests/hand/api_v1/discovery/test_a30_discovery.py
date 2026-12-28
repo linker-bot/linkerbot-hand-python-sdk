@@ -46,7 +46,7 @@ def _discover_a30(script, wire=TransportKind.CAN_FD):
     )
 
 
-@pytest.mark.parametrize("product", ["A30", "A30-30-001", "a30"])
+@pytest.mark.parametrize("product", ["A30", "A30-30-001", "a30", "A30_Ind."])
 @pytest.mark.parametrize("side", [HandSide.LEFT, HandSide.RIGHT])
 @pytest.mark.parametrize("wire", [TransportKind.CAN, TransportKind.CAN_FD])
 def test_a30_discovery_recognizes_product_and_preserves_endpoint(product, side, wire):
@@ -57,6 +57,7 @@ def test_a30_discovery_recognizes_product_and_preserves_endpoint(product, side, 
     assert not report.failures
     candidate = report.require_one()
     assert candidate.model == "A30"
+    assert candidate.identity.product_code == product
     assert candidate.side is side
     assert candidate.status is DiscoveryStatus.VERIFIED
     assert candidate.address.scheme == "hop_endpoint"

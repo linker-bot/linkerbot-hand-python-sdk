@@ -25,6 +25,7 @@ from linkerbot_hand.api import (
     ProtocolKind,
     UnsupportedFirmwareError,
     UnsupportedOperationError,
+    ValidationError,
 )
 from linkerbot_hand.api import TimeoutError as HandTimeout
 from linkerbot_hand.protocols.l30 import codec
@@ -144,6 +145,28 @@ def test_delayed_health_cannot_relabel_old_reads(monkeypatch, transition):
         )
         assert age.connection_generation == current
         assert not age.valid
+
+
+def test_failed_initial_projection_preserves_error_and_releases_route(monkeypatch):
+    channel = "open-projection-" + uuid4().hex
+    script = make_script("L6", HandSide.LEFT)
+    with (
+        _virtual_peer(channel, monkeypatch, ScriptedClassicCANTransport(script)),
+        closing(
+            HandDevice(
+                model="L6", side="left", transport=CANTransport(channel, "virtual")
+            )
+        ) as hand,
+    ):
+        with monkeypatch.context() as patch:
+            failed = Mock(side_effect=ValidationError("invalid identity"))
+            patch.setattr(CppRuntime, "_identity", failed)
+            with pytest.raises(ValidationError, match="invalid identity"):
+                hand.open()
+            failed.assert_called_once()
+        assert not hand.get_health().connected
+        hand.open()
+        assert hand.get_angles(timeout=1).raw == script.readings[1]
 
 
 def test_close_releases_native_session_if_final_projection_fails(monkeypatch):

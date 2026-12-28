@@ -91,7 +91,7 @@ def _identity_pin(identity, profile):
         and len(identity.fingerprint) == 11
     ):
         pin["hop_fields"] = {
-            field: value
+            field: value or ""
             for field, value in zip(
                 (
                     "device_uid",
@@ -107,7 +107,7 @@ def _identity_pin(identity, profile):
                 identity.fingerprint[1:10],
                 strict=True,
             )
-            if value is not None
+            if value is not None or field == "device_uid"
         }
     return pin
 
@@ -353,6 +353,10 @@ class CppRuntime:
         if not self._snapshot_lock.acquire(timeout=max(0, until - monotonic())):
             raise TimeoutError("close waiting for snapshot publication; retry close")
         try:
+            # Failed open: do not project the same rejected identity a second
+            # time during cleanup and mask the original error.
+            if self._snapshot.connection_generation == self._clock.generation_offset:
+                return
             self._snapshot = self._project_snapshot(device.snapshot())
             self._health = self._project_health(
                 device.health(), self._snapshot, self._clock
