@@ -1,6 +1,6 @@
 # linkerbot-hand User Manual
 
-`linkerbot-hand` is a Python SDK for connecting to and controlling LinkerHand dexterous hands. It supports L6, O6, L20Lite, L20, L30, and O30, with A30 available as a protocol preview pending hardware validation.
+`linkerbot-hand` is a Python SDK for connecting to and controlling LinkerHand dexterous hands. It supports L6, O6, O6B, L20Lite, L20, L30, and O30, with A30 available as a protocol preview.
 
 > [!TIP]
 > For your first session, follow this workflow:
@@ -30,11 +30,12 @@ Linux SocketCAN users should [prepare the communication interface](./connection/
 | --- | --- |
 | [L6](./tutorials/l6.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Torque Control, Reading Sensor Data |
 | [O6](./tutorials/o6.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Setting Acceleration, Reading Sensor Data |
+| [O6B](./tutorials/o6.md#o6b) | HOP only over Classical CAN or CAN FD, with O6 six-axis control and tactile data |
 | [L20Lite](./tutorials/l20lite.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Setting Acceleration, Reading Sensor Data |
 | [L20](./tutorials/l20.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data |
 | [L30](./tutorials/l30.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Reading Sensor Data, Enabling and Disabling, Device Calibration |
 | [O30](./tutorials/o30.md) | Device Identity, Device Capabilities, Angle Control, Speed Control, Current Limits, Reading Sensor Data |
-| [A30 (Protocol Preview)](./tutorials/a30.md) | HOP Classic CAN / CAN FD, 21-Joint Raw Reads/Writes, Limits and Descriptor-Based Tactile Data; Explicit Request ID, Hardware Unverified |
+| [A30 (Protocol Preview)](./tutorials/a30.md) | HOP Classic CAN / CAN FD, 21-joint raw reads/writes, limits and descriptor-based tactile data; discovery and reads verified on a right hand over CAN FD |
 
 ## Further Information
 
@@ -91,7 +92,7 @@ print(sample.fahrenheit)  # Converted from the same device reply
 
 `formats` accepts `raw` and `fahrenheit`. Conversion runs only when requested
 and is never stored in the canonical cache or subsequent snapshots. Joint
-temperature units for O30 and HOP L6/O6 remain unverified: their existing
+temperature units for O30 and HOP L6/O6/O6B remain unverified: their existing
 count/unknown units are preserved and Fahrenheit requests raise
 `UnsupportedOperationError` before I/O. This does not change tactile sensor
 temperature returned by `get_force("t")`.

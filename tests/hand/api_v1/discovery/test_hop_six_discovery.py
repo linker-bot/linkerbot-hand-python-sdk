@@ -33,10 +33,16 @@ from .test_discovery import (
 
 
 @pytest.mark.parametrize("fd", [False, True])
-def test_o6_discovery_reads_uid_from_hop_payload(fd):
-    product = "LHO6"
-    uid = "LHO6-03.3-632-R-B-1-D"
-    script = HOPSixScript(product, side=HandSide.RIGHT, request_id=0x123)
+@pytest.mark.parametrize(
+    "model,short_name,uid,side",
+    [
+        ("O6", "LHO6", "LHO6-03.3-632-R-B-1-D", HandSide.RIGHT),
+        ("O6B", "O6", "LHO6B 01.4-00P6-R-B-3-A", None),
+    ],
+)
+def test_o6_discovery_reads_uid_from_hop_payload(fd, model, short_name, uid, side):
+    product = uid if model == "O6B" else short_name
+    script = HOPSixScript(short_name, side=side, request_id=0x123)
     script.device_uid = uid
     wire = TransportKind.CAN_FD if fd else TransportKind.CAN
     transport_class = ScriptedO30Transport if fd else ClassicO30Transport
@@ -46,7 +52,7 @@ def test_o6_discovery_reads_uid_from_hop_payload(fd):
     )
     report = discover_hands(replace(_FAST, hop_request_ids=(0x123,)), source=source)
     candidate = report.require_one()
-    assert candidate.model == "O6"
+    assert candidate.model == model
     assert candidate.side is HandSide.RIGHT
     assert candidate.wire_protocol is wire
     assert candidate.identity.product_code == product
@@ -61,11 +67,43 @@ def test_o6_discovery_reads_uid_from_hop_payload(fd):
         "create_transport",
         return_value=transport_class(script),
     ):
-        hand = report.create_hand_devices()["o6r"]
+        hand = report.create_hand_devices()[f"{model.lower()}r"]
     with closing(hand.open()):
         info = hand.get_device_info(timeout=1)
         assert (info.product_code, info.serial_number) == (product, uid)
         assert hand.get_angles(timeout=1).raw == (10, 5, 11, 12, 13, 14)
+
+
+@pytest.mark.parametrize(
+    "short_name,uid,drop,model,code",
+    [
+        ("L6", "LHO6B 01.4-00P6-R-B-3-A", None, "L6", "identity_mismatch"),
+        ("O6", "LHL6-03.3-632-R-B-1-D", None, "O6", "identity_mismatch"),
+        ("O6", "LHO6B-truncated", None, "O6", "protocol_error"),
+        ("O6", "LHO6B 01.4-00P6-LEFT-B-3-A", None, "O6B", "identity_mismatch"),
+        ("O6", "LHO6B 01.4-00P6-R-B-3-A", 0x59, "O6B", "identity_timeout"),
+        ("O6", "LHO6B 01.4-00P6-R-B-3-A", 0xF1, "O6B", "identity_timeout"),
+    ],
+)
+def test_hop_partial_keeps_last_validated_model(short_name, uid, drop, model, code):
+    script = HOPSixScript(short_name)
+    script.device_uid = uid
+    if drop is not None:
+        script.drop_range = (0x41, drop)
+    source = _Source(
+        _fd_channel(),
+        {
+            TransportKind.CAN: _empty_transport,
+            TransportKind.CAN_FD: lambda: ScriptedO30Transport(script),
+        },
+    )
+    report = discover_hands(replace(_FAST, hop_request_ids=(1,)), source=source)
+    candidate = report.require_one(allow_partial=True)
+    assert candidate.status is DiscoveryStatus.PARTIAL
+    assert candidate.model == model
+    assert candidate.problems[0].code == code
+    assert report.create_hand_devices() == {}
+    assert not script.command_messages
 
 
 @pytest.mark.parametrize("model", ["L6", "O6"])
@@ -206,12 +244,23 @@ def test_unknown_hop_product_is_partial_with_unknown_model():
 
 
 @pytest.mark.parametrize("fd", (False, True))
-@pytest.mark.parametrize("broadcast", ("silent", "two_hands", "collision"))
-def test_shared_discovery_broadcast_and_fallback(fd, broadcast):
+@pytest.mark.parametrize(
+    "broadcast,primary_model",
+    [
+        ("silent", "O6"),
+        ("silent", "O6B"),
+        ("two_hands", "O6"),
+        ("two_hands", "O6B"),
+        ("collision", "O6"),
+    ],
+)
+def test_shared_discovery_broadcast_and_fallback(fd, broadcast, primary_model):
     wire = TransportKind.CAN_FD if fd else TransportKind.CAN
     transport_class = ScriptedO30Transport if fd else ClassicO30Transport
     uses_fallback = broadcast == "silent"
     primary = HOPSixScript("O6", HandSide.RIGHT, 0x028 if uses_fallback else 0x173)
+    if primary_model == "O6B":
+        primary.device_uid = "LHO6B 01.4-00P6-R-B-3-A"
     secondary = HOPSixScript("L6", HandSide.LEFT, 0x174)
     requests = []
 
@@ -272,7 +321,7 @@ def test_shared_discovery_broadcast_and_fallback(fd, broadcast):
     if broadcast == "silent":
         assert requests == [0x7FF, 0x027, 0x028, 0x001, 0x002]
         candidate = report.require_one()
-        assert (candidate.model, candidate.side) == ("O6", HandSide.RIGHT)
+        assert (candidate.model, candidate.side) == (primary_model, HandSide.RIGHT)
     elif broadcast == "collision":
         assert requests == [0x7FF]
         candidate = report.require_one(allow_partial=True)
@@ -282,4 +331,4 @@ def test_shared_discovery_broadcast_and_fallback(fd, broadcast):
         assert requests == [0x7FF, 0x173, 0x174]
         assert [
             (c.model, c.address.request_id) for c in report.verified_candidates
-        ] == [("O6", 0x173), ("L6", 0x174)]
+        ] == [(primary_model, 0x173), ("L6", 0x174)]

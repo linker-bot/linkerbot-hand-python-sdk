@@ -1,6 +1,6 @@
 # linkerbot-hand 使用手册
 
-`linkerbot-hand` 是用于连接和控制 LinkerHand 系列灵巧手的 Python SDK。支持型号有：L6、O6、L20Lite、L20、L30 和 O30；另提供 A30 协议预览支持，尚未经过实机验证。
+`linkerbot-hand` 是用于连接和控制 LinkerHand 系列灵巧手的 Python SDK。支持型号有：L6、O6、O6B、L20Lite、L20、L30 和 O30；另提供 A30 协议预览支持。
 
 > [!TIP]
 > 首次使用时，请完整阅读使用手册
@@ -26,11 +26,12 @@ A30 协议预览和 RS485 自 1.0.1 起支持。需要开发 SDK 时，参阅独
 | --- | --- |
 | [L6](./tutorials/l6.md) | 身份识别、角度控制、速度控制、力矩控制、传感器数据读取 |
 | [O6](./tutorials/o6.md) | 身份识别、角度控制、速度控制、加速度设置、传感器数据读取 |
+| [O6B](./tutorials/o6.md#o6b) | 仅 HOP，支持经典 CAN 和 CAN FD，复用 O6 的六轴与触觉协议 |
 | [L20Lite](./tutorials/l20lite.md) | 身份识别、角度控制、速度控制、加速度设置、传感器数据读取 |
 | [L20](./tutorials/l20.md) | 身份识别、角度控制、速度控制、传感器数据读取 |
 | [L30](./tutorials/l30.md) | 身份识别、角度控制、速度控制、传感器数据读取、使能与失能、设备标定 |
 | [O30](./tutorials/o30.md) | 身份识别、角度控制、速度控制、电流限制、传感器数据读取 |
-| [A30（协议预览）](./tutorials/a30.md) | HOP 经典 CAN / CAN FD、21 关节原始读写、限制值与描述符触觉；显式请求 ID，实机未验证 |
+| [A30（协议预览）](./tutorials/a30.md) | HOP 经典 CAN / CAN FD、21 关节原始读写、限制值与描述符触觉；已在 CAN FD 右手上验证识别与读取 |
 
 ## 补充说明
 
@@ -77,7 +78,7 @@ print(sample.raw, sample.unit)  # 原始值及单位保持不变
 print(sample.fahrenheit)  # 同一次设备回复换算的华氏温度
 ```
 
-`formats` 可包含 `raw`、`fahrenheit`；不请求时不换算，也不把换算值写入内部缓存或后续快照。O30 及 HOP L6/O6 当前的关节温度物理单位尚未确认，仍保留原来的 `count` 或未知单位；请求华氏度会在发送报文前抛出 `UnsupportedOperationError`，不会猜测单位。本节针对关节温度，触觉传感器的 `get_force("t")` 行为不变。
+`formats` 可包含 `raw`、`fahrenheit`；不请求时不换算，也不把换算值写入内部缓存或后续快照。O30 及 HOP L6/O6/O6B 当前的关节温度物理单位尚未确认，仍保留原来的 `count` 或未知单位；请求华氏度会在发送报文前抛出 `UnsupportedOperationError`，不会猜测单位。本节针对关节温度，触觉传感器的 `get_force("t")` 行为不变。
 
 ## 单位字段
 

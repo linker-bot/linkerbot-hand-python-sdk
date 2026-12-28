@@ -12,7 +12,7 @@ python -m pip show linkerbot-hand linkerbot-transport
 
 此命令更新到与当前 Python 环境兼容的最新已发布版 SDK，按需更新 Transport，不会获取仅存在于 Git 中的改动。更新后重启使用 SDK 的程序。
 
-2.x 需要配套的 Transport 2.x，不能沿用 1.x 的固定依赖。同一环境如还安装了 `linkerbot-arm`，请一起更新到兼容的版本，或使用独立环境。也可按[本地 wheel 安装说明](./quick-start.md#local-wheels)操作。
+Hand 2.1 需要 Transport >=2.1.0,<3，升级前请更新旧版本约束。同一环境如还安装了 `linkerbot-arm`，请一起更新到兼容的版本，或使用独立环境。也可按[本地 wheel 安装说明](./quick-start.md#local-wheels)操作。
 
 ## 更新源码安装
 

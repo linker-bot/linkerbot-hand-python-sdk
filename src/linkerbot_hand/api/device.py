@@ -129,6 +129,7 @@ class HandDevice(_DeviceCore):
         or the hand reached its target. Values are raw unless percent=True.
         """
         operation = "force_set_angles"
+        context = self._target_context()
         profile = self._get_profile()
         angles = profile.command(CommandSemantic.ANGLES)
         if not profile.operations.force_set_angles or angles is None:
@@ -142,7 +143,9 @@ class HandDevice(_DeviceCore):
             if percent
             else validate_command_values(values, angles, label="angles")
         )
-        return self._require_runtime(operation).operate(operation, values=normalized)
+        return self._submit_values(
+            context, CommandSemantic.ANGLES, normalized, operation
+        )
 
     def get_angles(
         self, timeout: float, *, formats: Iterable[str] = ("raw",)
@@ -361,7 +364,7 @@ class HandDevice(_DeviceCore):
         """Query raw torque values with model-specific measurement semantics.
 
         Legacy L6 reads 0x03 output/mode; its physical torque is unverified.
-        HOP L6/O6 read MI 0x06 actual values without selecting control mode.
+        HOP L6/O6/O6B read MI 0x06 actual values without selecting control mode.
         Consult the telemetry capability's device_measured and unit metadata
         before interpreting the raw values.
         """
@@ -764,16 +767,18 @@ class HandDevice(_DeviceCore):
         Success means dispatched, not verified applied or persisted. Construct a
         new device with DeviceConfig(hop_request_id=...) to reconnect and verify.
         """
+        context = self._target_context()
         validate_can_id(request_id)
         from ..protocols._native import fd
 
-        self._write_can_configuration(0, fd.encode_u16(request_id), timeout)
+        self._write_can_configuration(context, 0, fd.encode_u16(request_id), timeout)
 
     def set_can_brs(self, enabled: bool, timeout: float = 1.0) -> None:
         """Send device-side BRS on/off, then close; stop polling first."""
+        context = self._target_context()
         if type(enabled) is not bool:
             raise ValidationError("enabled must be bool")
-        self._write_can_configuration(7, bytes([int(enabled)]), timeout)
+        self._write_can_configuration(context, 7, bytes([int(enabled)]), timeout)
 
     def set_can_mode(self, mode: str, timeout: float = 1.0) -> None:
         """Dispatch an L6/O6/O30 HOP frame-mode write and close the connection.
@@ -781,6 +786,7 @@ class HandDevice(_DeviceCore):
         Stop polling first. Reconnect, verify identity and configuration, then
         call save_parameters() on the responding route to persist the setting.
         """
+        context = self._target_context()
         if mode not in ("can", "can_fd"):
             raise ValidationError("mode must be can or can_fd")
         capabilities = self._get_profile()
@@ -789,9 +795,13 @@ class HandDevice(_DeviceCore):
             or not capabilities.operations.write_can_configuration
         ):
             self._raise_unsupported("set_can_mode")
-        if mode == "can" and self.get_can_configuration(timeout).brs:
-            raise ValidationError("disable BRS before selecting classic CAN")
-        self._write_can_configuration(6, bytes([1 if mode == "can" else 2]), timeout)
+        self._write_can_configuration(
+            context,
+            6,
+            bytes([1 if mode == "can" else 2]),
+            timeout,
+            check_brs=mode == "can",
+        )
 
     def set_can_bitrates(
         self,
@@ -805,6 +815,7 @@ class HandDevice(_DeviceCore):
         Reconfigure the host adapter separately before reconnecting. If both
         values are provided they are written in one HOP frame.
         """
+        context = self._target_context()
         if nominal_bitrate is None and data_bitrate is None:
             raise ValidationError("provide nominal_bitrate or data_bitrate")
         payload = b""
@@ -813,19 +824,39 @@ class HandDevice(_DeviceCore):
         if data_bitrate is not None:
             payload += bytes([bitrate_code(data_bitrate, data=True)])
         self._write_can_configuration(
-            8 if nominal_bitrate is not None else 9, payload, timeout
+            context, 8 if nominal_bitrate is not None else 9, payload, timeout
         )
 
     def _write_can_configuration(
-        self, sub_index: int, payload: bytes, timeout: float
+        self,
+        context,
+        sub_index: int,
+        payload: bytes,
+        timeout: float,
+        *,
+        check_brs: bool = False,
     ) -> None:
-        timeout = _coerce_timeout(timeout)
+        deadline = monotonic() + _coerce_timeout(timeout)
         if not self._get_profile().operations.write_can_configuration:
             self._raise_unsupported("set_can_configuration")
-        with self._transition_lock:
-            self._require_runtime("set_can_configuration").write_can_configuration(
-                sub_index, payload, timeout
-            )
+        # Do not block close during the read. The write must still target
+        # exactly the runtime and verified generation that supplied the BRS bit.
+        if check_brs:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CAN configuration expired before preflight")
+            if self.get_can_configuration(remaining).brs:
+                raise ValidationError("disable BRS before selecting classic CAN")
+        if not self._transition_lock.acquire(timeout=max(0, deadline - monotonic())):
+            raise TimeoutError("CAN configuration waiting for lifecycle admission")
+        try:
+            runtime, keywords = self._target_runtime(context, "set_can_configuration")
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CAN configuration expired before write")
+            runtime.write_can_configuration(sub_index, payload, remaining, **keywords)
+        finally:
+            self._transition_lock.release()
 
     def clear_faults(self) -> CommandHandle:
         """Submit one bounded discrete clear-fault operation."""

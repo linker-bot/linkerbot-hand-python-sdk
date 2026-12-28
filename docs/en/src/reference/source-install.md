@@ -28,25 +28,30 @@ If activation is blocked, use `.\.venv\Scripts\python.exe` instead of `python` i
 
 ## 2. Install Hand for development
 
-For Python-only changes, use the 2.0.0 sources of `linkerbot-hand-python-sdk` and place the full `linkerbot-transport` wheel for your Python version, operating system and CPU architecture in `./wheels`. A 1.x Transport installation cannot be reused. From the parent directory in Bash or PowerShell:
+For Python-only changes, use the 2.1.0 sources of `linkerbot-hand-python-sdk` and place the full `linkerbot-transport` wheel for your Python version, operating system and CPU architecture in `./wheels`. A Transport installation older than 2.1.0 cannot be reused. From the parent directory in Bash or PowerShell:
 
 ```bash
-python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.0.0" -e ./linkerbot-hand-python-sdk
+python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.1.0" -e ./linkerbot-hand-python-sdk
 python -m pip check
 python -m pip show linkerbot-hand linkerbot-transport
 ```
 
-**Only if you are changing native code:** follow the source build instructions in the matching Transport checkout. Use matching 2.0.0 sources or a verified set of revisions for the Python and C++ repositories. You need a C++17 compiler, Python development headers, Eigen3 and the matching Transport, Hand and Arm C++ sources. Once the build prerequisites are ready, use these commands **instead of** the wheel install above:
+**Only if you are changing native code:** follow the source build instructions in the matching Transport checkout. Use a verified set of compatible revisions for the Python and C++ repositories. You need a C++17 compiler, Python development headers, Eigen3 and the matching Transport, Hand and Arm C++ sources. Once the build prerequisites are ready, use these commands **instead of** the wheel install above:
 
 ```bash
 python -m pip install -e "./linkerbot-transport[all]" -e ./linkerbot-hand-python-sdk
 python -m pip check
 ```
 
+Use a single matched build for local candidate wheels. Even identical version
+strings can refer to different native interfaces. If `open()` reports an
+incompatible Transport wheel, use a fresh environment with the matching pair.
+The built-in runtime checks this before acquiring a channel.
+
 Test the Python imports and native Hand bindings without connecting hardware:
 
 ```bash
-python -c "from linkerbot_hand import HandDevice, discover_hands; from linkerbot_transport._native import hand_classic, hand_fd, hand_modbus, hand_schedule"
+python -c "from linkerbot_hand import HandDevice, discover_hands; from linkerbot_transport._native import HandRuntime, hand_can_generation, hand_classic, hand_fd, hand_modbus, hand_schedule; assert hand_can_generation and callable(HandRuntime.close_until)"
 ```
 
 Install adapter drivers and the MiniCANFD vendor library separately. See [Interface preparation](./connection/prepare.md), [Manual connection](./connection/manual.md) and [RS485 connection](./connection/rs485.md), then [Read the first angles](./quick-start.md#first-read).

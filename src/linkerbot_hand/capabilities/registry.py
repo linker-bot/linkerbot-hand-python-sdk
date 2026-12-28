@@ -44,7 +44,7 @@ try:
         raise AttributeError("missing native Hand protocol families")
 except AttributeError as exc:
     raise ImportError(
-        "Install a matching full linkerbot-transport[all]>=2.0.0,<3 wheel "
+        "Install a matching full linkerbot-transport[all]>=2.1.0,<3 wheel "
         "before importing linkerbot-hand."
     ) from exc
 
@@ -68,7 +68,7 @@ def get_declared_capabilities(
         side: ``left`` or ``right`` for sided models. L30 requires omission.
         protocol: Application protocol. Offline L30 metadata keeps the existing
             legacy profile; HandDevice resolves the connected variant on open.
-        transport_kind: Optional wire mode; HOP L6/O6/O30/A30 support ``can`` and ``can_fd``.
+        transport_kind: Optional wire mode; HOP supports ``can`` and ``can_fd``.
 
     Returns:
         An immutable, unverified declared profile.

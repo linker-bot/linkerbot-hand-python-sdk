@@ -9,6 +9,8 @@ from functools import partial
 from importlib import import_module
 from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
+from linkerbot_transport._native_tx import monotonic
+
 from ..capabilities.polling import resolve_poll_rates
 from ..capabilities.types import (
     CommandSemantic,
@@ -29,6 +31,7 @@ from .enums import ProtocolKind, TransportKind
 from .errors import (
     ClosedError,
     LifecycleError,
+    TimeoutError,
     UnsupportedFirmwareError,
     UnsupportedOperationError,
     ValidationError,
@@ -41,6 +44,20 @@ if TYPE_CHECKING:
     from ..runtime.device_runtime import DeviceRuntime
 
 _SampleT = TypeVar("_SampleT")
+
+
+def _native_clock(clock: object | None) -> bool:
+    """Only a collection-time projection can share the native scheduler."""
+    if clock is None:
+        return True
+    from ..runtime._clock import SystemClock
+
+    return (
+        isinstance(clock, SystemClock)
+        and clock.monotonic is SystemClock.monotonic
+        and clock.wait is SystemClock.wait
+        and callable(getattr(clock, "project_time_ns", None))
+    )
 
 
 def _default_runtime_factory(
@@ -61,8 +78,8 @@ def _default_runtime_factory(
     """Import the concrete runtime only when the user explicitly opens."""
 
     if (
-        clock is None
-        and (protocol_backend is None or native_identity is not None)
+        _native_clock(clock)
+        and protocol_backend is None
         and (expected_fingerprint is None or native_identity is not None)
     ):
         runtime = _cpp_runtime_for(
@@ -74,6 +91,7 @@ def _default_runtime_factory(
             native_identity=native_identity,
             native_candidate=native_candidate,
             node_id=native_node_id,
+            clock=clock,
         )
         if runtime is not None:
             return runtime
@@ -211,6 +229,7 @@ class _DeviceCore:
         self._initial_health = make_initial_health(capabilities)
         self._runtime: DeviceRuntimeContract | None = None
         self._transition_lock = threading.Lock()
+        self._closing = threading.Event()
         self._view_lock = threading.Lock()
         self._snapshot_view: HandSnapshot | None = None
         self._view_revision: tuple[int, int, int] | None = None
@@ -221,7 +240,7 @@ class _DeviceCore:
         factory = self._runtime_factory
         health = self._initial_health
         if self._auto_l30:
-            if self._clock is None:
+            if _native_clock(self._clock):
                 runtime = _cpp_runtime_for(
                     self._transport,
                     capabilities,
@@ -229,6 +248,7 @@ class _DeviceCore:
                     self._initial_snapshot,
                     health,
                     detect_l30=True,
+                    clock=self._clock,
                 )
                 if runtime is not None:
                     return runtime
@@ -265,17 +285,22 @@ class _DeviceCore:
     def open(self) -> _DeviceCore:
         """Open and verify the device. An unbound L30 selects its protocol here."""
 
+        epoch = self._closing
         with self._transition_lock:
             created = self._runtime is None
-            if self._probe is not None:
-                raise LifecycleError("retry close before reopening the L30 probe")
+            if epoch is not self._closing or epoch.is_set() or self._probe is not None:
+                raise LifecycleError("retry close before reopening the hand")
             try:
                 if created:
                     self._runtime = self._create_runtime()
                 assert self._runtime is not None
+                if self._closing.is_set():
+                    raise ClosedError("open interrupted by close")
                 self._runtime.open()
                 # Keep the same physical connection through identity and baseline.
                 self._release_probe()
+                if epoch.is_set():
+                    raise ClosedError("open interrupted by close")
             except BaseException as open_error:
                 try:
                     self._close_locked()
@@ -294,13 +319,32 @@ class _DeviceCore:
     def close(self) -> None:
         """Stop accepting work and close the runtime with a bounded shutdown."""
 
-        with self._transition_lock:
-            self._close_locked()
+        # An earlier closer may already have released this connection.
+        # Never let a delayed waiter close a replacement connection.
+        epoch = self._closing
+        until = monotonic() + self._config.shutdown_timeout_s
+        epoch.set()
+        if not self._transition_lock.acquire(timeout=max(0, until - monotonic())):
+            if self._closing is not epoch:
+                return
+            raise TimeoutError(
+                "close timed out waiting for lifecycle admission; retry close"
+            )
+        try:
+            if self._closing is epoch:
+                self._close_locked(until)
+                self._closing = threading.Event()
+        finally:
+            self._transition_lock.release()
 
-    def _close_locked(self) -> None:
+    def _close_locked(self, until: float | None = None) -> None:
         try:
             if self._runtime is not None:
-                self._runtime.close()
+                close_until = getattr(self._runtime, "_close_until", None)
+                if until is None or close_until is None:
+                    self._runtime.close()
+                else:
+                    close_until(until)
         finally:
             self._release_probe()
 
@@ -339,17 +383,31 @@ class _DeviceCore:
         source = self._initial_snapshot if runtime is None else runtime.get_snapshot()
         return self._project_snapshot(source)
 
-    def _project_snapshot(self, source) -> HandSnapshot:
+    def _project_snapshot(
+        self, source, *, until=None, previous=None, filtered=False
+    ) -> HandSnapshot:
         # A cache read is not a new acquisition. Reuse the public immutable
         # projection until the cache revision or verified layout changes.
-        capabilities = self._get_profile()
+        capabilities = getattr(self._runtime, "_snapshot_profile", self._get_profile)()
         key = (source.connection_generation, source.snapshot_sequence, id(capabilities))
-        with self._view_lock:
+        if not self._view_lock.acquire(
+            timeout=-1 if until is None else max(0, until - monotonic())
+        ):
+            return self._snapshot_view or previous
+        try:
             if self._view_revision == key and self._snapshot_view is not None:
+                return self._snapshot_view
+            if self._view_revision is not None and key[:2] < self._view_revision[:2]:
+                if filtered and key[0] == self._view_revision[0]:
+                    return project_snapshot(
+                        source, capabilities, previous=self._snapshot_view
+                    )
                 return self._snapshot_view
             view = project_snapshot(source, capabilities, previous=self._snapshot_view)
             self._snapshot_view, self._view_revision = view, key
             return view
+        finally:
+            self._view_lock.release()
 
     def _wait_for_snapshot(
         self,
@@ -366,12 +424,18 @@ class _DeviceCore:
         source = getattr(previous, "_source", None)
         if source is None:
             raise ValidationError("previous must be a snapshot obtained from this SDK")
+        until = monotonic() + timeout_s
         result = self._require_runtime("wait_for_snapshot").wait_for_snapshot(
             source,
             timeout_s,
             wake_on_command_feedback=wake_on_command_feedback,
         )
-        return self._project_snapshot(result)
+        return self._project_snapshot(
+            result,
+            until=until,
+            previous=previous,
+            filtered=not wake_on_command_feedback,
+        )
 
     def get_health(self) -> HealthStatus:
         """Return cached lifecycle and scheduler health without device I/O."""
@@ -392,6 +456,29 @@ class _DeviceCore:
         timeout_s = _coerce_timeout(timeout)
         self._require_runtime("recover").recover(timeout_s)
 
+    def _target_context(self):
+        # Iterating user input can block or re-enter close/recover. Never hold
+        # lifecycle locks here, or delay capturing the session until afterwards.
+        epoch = self._closing
+        runtime = self._runtime
+        capture = getattr(runtime, "_target_generation", None)
+        return epoch, runtime, capture() if capture is not None else None
+
+    def _target_runtime(self, context, operation):
+        runtime = self._require_runtime(operation)
+        epoch, previous, generation = context
+        if runtime is not previous or self._closing is not epoch:
+            raise ClosedError(f"{operation} interrupted by reopen", operation=operation)
+        return runtime, {} if generation is None else {
+            "expected_generation": generation
+        }
+
+    def _submit_values(self, context, semantic, normalized, operation):
+        runtime, keywords = self._target_runtime(context, operation)
+        if operation == "force_set_angles":
+            return runtime.operate(operation, values=normalized, **keywords)
+        return runtime.submit(semantic, normalized, **keywords)
+
     def _submit_raw(
         self,
         semantic: CommandSemantic,
@@ -399,12 +486,13 @@ class _DeviceCore:
         *,
         operation: str,
     ) -> CommandHandle:
+        context = self._target_context()
         capabilities = self._get_profile()
         command = capabilities.command(semantic)
         if command is None:
             self._raise_unsupported(operation)
         normalized = validate_command_values(values, command, label=semantic.value)
-        return self._require_runtime(operation).submit(semantic, normalized)
+        return self._submit_values(context, semantic, normalized, operation)
 
     def _submit_percent(
         self,
@@ -413,6 +501,7 @@ class _DeviceCore:
         *,
         operation: str,
     ) -> CommandHandle:
+        context = self._target_context()
         capabilities = self._get_profile()
         command = capabilities.command(semantic)
         if command is None:
@@ -423,7 +512,7 @@ class _DeviceCore:
             operation=operation,
             model=capabilities.model,
         )
-        return self._require_runtime(operation).submit(semantic, normalized)
+        return self._submit_values(context, semantic, normalized, operation)
 
     def _read(
         self,
@@ -482,17 +571,19 @@ class _DeviceCore:
         )
 
     def _operate(self, operation: str) -> CommandHandle:
+        context = self._target_context()
         capabilities = self._get_profile()
         if not getattr(capabilities.operations, operation):
             self._raise_unsupported(operation)
-        return self._require_runtime(operation).operate(operation)
+        runtime, keywords = self._target_runtime(context, operation)
+        return runtime.operate(operation, **keywords)
 
     def _validate_polling_plan(self, plan: PollingPlan) -> None:
         resolve_poll_rates(plan, self._get_profile())
 
     def _require_runtime(self, operation: str) -> DeviceRuntimeContract:
         runtime = self._runtime
-        if runtime is None:
+        if runtime is None or self._closing.is_set():
             raise ClosedError(
                 f"{operation} requires an open device",
                 operation=operation,

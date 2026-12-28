@@ -38,7 +38,7 @@ def test_transport_dependencies_request_backends_on_compatible_versions() -> Non
         assert "2.0.0a4" not in requirement.specifier
         assert "2.0.0a5" not in requirement.specifier
         assert "2.0.0rc1" not in requirement.specifier
-        assert "2.0.0" in requirement.specifier
+        assert "2.0.0" not in requirement.specifier
         assert "2.1.0" in requirement.specifier
         assert "3.0.0" not in requirement.specifier
 

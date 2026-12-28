@@ -12,6 +12,8 @@ SDK 支持自动识别一个或多个设备，并根据识别结果创建连接�
 
 HOP 自动发现由 Hand C++ 执行：先向标准 ID `0x7FF` 查询；没有本轮 HOP 回复时，才按 `0x027 → 0x028 → 0x001 → 0x002` 逐个查询。地址来自回包，型号和左右手以设备身份为准；已知地址仍可用 `hop_request_ids` 定向扫描。SocketCAN 已配置 CAN FD 时优先发 FD 帧，默认不开 BRS。处于 `BUS-OFF` 的接口会报告 `interface_bus_off`，不发送探测。
 
+L6、O6、O6B、O30、A30 的 HOP 发现和直连共用型号规则。型号标记忽略大小写，可接 `-`、`_` 或空格；例如 `A30_Ind.` 选择 A30，`A30Pro` 不会自动归入 A30。只有短型号 O6 允许由完整出厂码细分为 O6B。型号或侧别冲突时不能用手动指定覆盖。若唯一问题是 `missing_side`，按[手动指定侧别示例](../tutorials/a30.md)连接。
+
 未指定 `backends` 而通过 `DiscoveryConfig(channels=("can0",))` 限定通道时，SDK
 只枚举对应的 SocketCAN 后端，不加载 MiniCANFD 厂商库。默认扫描时，一个后端不可用
 会保留在 `report.failures`，不会丢弃其他后端已发现的设备。只有使用 MiniCANFD

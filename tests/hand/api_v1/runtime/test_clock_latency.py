@@ -11,6 +11,62 @@ from linkerbot_hand.runtime.transactions import TransactionCoordinator
 from linkerbot_transport import _native_tx
 
 
+def test_native_projection_retains_integer_wire_time_across_clock_changes(monkeypatch):
+    monkeypatch.setattr(_native_tx, "_OFFSET", 40.0)
+    now = 0
+    seen = []
+
+    class Clock(SystemClock):
+        def project_time_ns(self, stamp):
+            seen.append(stamp)
+            return now
+
+    clock = _cpp_projection.ClockProjection(clock=Clock())
+    first = (1, 10_500_000_007, 1, "device_response", True)
+    assert clock.meta(first).collected_at_ns == 0
+    now = 17_000_000_123
+    assert clock.meta(first).collected_at_ns == 0
+    assert clock.meta((2, first[1] + 1, *first[2:])).collected_at_ns == now
+    assert seen == [50_500_000_007, 50_500_000_008]
+
+
+def test_native_hand_keeps_polling_on_a_paused_collection_clock(native_hand_link):
+    from contextlib import closing
+
+    from linkerbot_hand import DeviceConfig, HandDevice, PollingPlan
+
+    from .hop_six_fake import HOPSixScript
+
+    class Clock(SystemClock):
+        frozen_ns = 0
+
+        def project_time_ns(self, stamp):
+            return self.frozen_ns
+
+    clock = Clock()
+    script = HOPSixScript()
+    hand = HandDevice(
+        model="L6",
+        side="right",
+        protocol="hop",
+        transport=native_hand_link(script),
+        config=DeviceConfig(hop_request_id=script.request_id),
+        clock=clock,
+    )
+    with closing(hand.open()):
+        first = hand.get_angles(timeout=1)
+        assert first.meta.collected_at.sec == first.meta.collected_at.nanosec == 0
+        hand.start_polling(PollingPlan(angles_hz=50.0))
+        before = hand.get_snapshot()
+        assert hand.wait_for_snapshot(before, timeout=1) is not None
+        clock.frozen_ns = 1_234_567_891
+        second = hand.get_angles(timeout=1)
+        assert second.meta.sequence > first.meta.sequence
+        assert second.meta.collected_at.sec == 1
+        assert second.meta.collected_at.nanosec == 234_567_891
+        assert first.meta.collected_at.nanosec == 0
+
+
 def test_native_poll_before_explicit_read_cannot_satisfy_it_on_the_same_clock_tick(
     monkeypatch,
 ):

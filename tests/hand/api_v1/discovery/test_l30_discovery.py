@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from dataclasses import replace
+from time import monotonic
 
 import pytest
 
@@ -32,8 +33,8 @@ from .test_discovery import _FAST, _empty_transport, _fd_channel, _route_key, _S
 class _L30Bus(FakeTransport[CANFDMessage]):
     """Right hand with torque control and an optional current-limit peer."""
 
-    def __init__(self, node=3, *, current_limit=None, duplicate=None):
-        super().__init__(route_key_of=_route_key)
+    def __init__(self, node=3, *, current_limit=None, duplicate=None, clock=monotonic):
+        super().__init__(route_key_of=_route_key, monotonic=clock)
         self.node = node
         self.current_limit = current_limit
         self.duplicate = duplicate
@@ -362,7 +363,9 @@ def test_l30_truncated_last_reply_window_does_not_verify_identity(discovery_cloc
                 )
             return super().send(message)
 
-    report = _discover(SlowBus())
+    # Timestamp the synchronous reply on the scan clock. A host scheduling
+    # pause must not turn a truncated observation window into a late frame.
+    report = _discover(SlowBus(clock=discovery_clock.monotonic))
     assert any(f.code == "scan_timeout" for f in report.failures)
     assert not report.verified_candidates
     assert report.require_one(allow_partial=True).problems[0].code == "identity_timeout"

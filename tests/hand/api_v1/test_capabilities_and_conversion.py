@@ -53,6 +53,7 @@ def test_integer_range_retains_exact_type_and_boundaries(value, expected):
     [
         ("l6", 6),
         ("o6", 6),
+        ("o6b", 6),
         ("l20lite", 10),
         ("l20", 16),
         ("l30", 17),
@@ -91,6 +92,7 @@ def test_supported_model_names_are_canonical_and_stable() -> None:
         "L30",
         "O30",
         "A30",
+        "O6B",
     )
 
 
@@ -98,6 +100,7 @@ def test_supported_model_names_are_canonical_and_stable() -> None:
     ("model", "canonical"),
     (
         ("O30", "O30"),
+        ("o6b", "O6B"),
         ("o30", "O30"),
         ("A30", "A30"),
         ("a30", "A30"),

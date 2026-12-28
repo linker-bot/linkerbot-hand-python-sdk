@@ -12,6 +12,7 @@ from linkerbot_transport import (
     TransportLease,
     TransportState,
 )
+from linkerbot_transport._native_tx import monotonic
 from linkerbot_transport.can import CANTransport
 from linkerbot_transport.canfd import (
     CANFDTransport,
@@ -211,6 +212,9 @@ class TransportBinding:
     def close(self) -> None:
         """Release arbiter first and physical transport last."""
 
+        self._close_until(monotonic() + self._join_timeout_s)
+
+    def _close_until(self, until: float) -> None:
         with self._lock:
             lease = self._lease
             if lease is None:
@@ -225,7 +229,7 @@ class TransportBinding:
                     self._key,
                     transport,
                     self._endpoint_id,
-                    timeout_s=self._join_timeout_s,
+                    timeout_s=max(0, until - monotonic()),
                 )
                 ARBITERS.release(self._key, transport, self._endpoint_id)
                 self._arbiter_acquired = False

@@ -4,7 +4,7 @@ import os
 import select
 import struct
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
 from threading import Event
 from uuid import uuid4
@@ -14,8 +14,10 @@ import pytest
 from linkerbot_hand import (
     DiscoveryChannel,
     DiscoveryConfig,
+    DiscoveryStatus,
     HandSide,
     IdentityMismatchError,
+    IncompleteIdentityError,
     RS485DiscoveryConfig,
     TransportKind,
     discover_hands,
@@ -29,6 +31,7 @@ from linkerbot_transport.can import CANTransport
 from linkerbot_transport.modbus import ModbusRTUTransport
 from linkerbot_transport.rs485 import SerialConfig
 
+from .a30_fake import A30DeviceScript, ScriptedA30Transport
 from .classic_can_fake import ScriptedClassicCANTransport, make_script
 from .hop_six_fake import HOPSixScript
 from .native_can_fake import _fd_bus
@@ -123,8 +126,19 @@ def test_attached_classic_scan_reports_mixed_legacy_and_hop(monkeypatch):
 
 
 @pytest.mark.parametrize("broadcast", [True, False])
-def test_native_hop_discovery_preserves_order_and_endpoint(broadcast):
-    script = HOPSixScript("O6", side=HandSide.RIGHT, request_id=2)
+@pytest.mark.parametrize(
+    "model,side,brs",
+    [
+        ("O6", HandSide.RIGHT, False),
+        ("O6B", HandSide.LEFT, False),
+        ("O6B", HandSide.LEFT, True),
+    ],
+)
+def test_native_hop_discovery_preserves_order_and_endpoint(broadcast, model, side, brs):
+    script = HOPSixScript("O6", side=side, request_id=2)
+    if model == "O6B":
+        script.device_uid = "LHO6B-01.4-0006-L-B-3-A"
+    product = script.device_uid if model == "O6B" else script.product_model
     ids = (0x7FF, 0x027, 0x028, 0x001, 0x002)
 
     def respond(request):
@@ -135,21 +149,90 @@ def test_native_hop_discovery_preserves_order_and_endpoint(broadcast):
     with _fd_bus([CANRouteKey(i, False) for i in ids], respond) as (transport, wire):
         source = _Wire("fd-test", TransportKind.CAN_FD, lambda: transport)
         report = discover_hands(
-            DiscoveryConfig(response_timeout_s=0.04, l30_node_ids=(1,)), source=source
+            DiscoveryConfig(response_timeout_s=0.04, l30_node_ids=(1,), hop_brs=brs),
+            source=source,
         )
         assert not report.failures
         candidate = report.require_one()
         assert isinstance(candidate._native_candidate, _native.HandDiscoveryCandidate)
-        assert candidate.identity.model == "O6" and candidate.address.request_id == 2
-        assert candidate.identity.product_code == script.product_model
+        assert candidate.identity.model == model and candidate.address.request_id == 2
+        assert candidate.identity.side is side
+        assert candidate.identity.product_code == product
         assert candidate.identity.serial_number == script.device_uid
+        assert candidate.hop_brs is brs
         assert tuple(dict.fromkeys(m.arbitration_id for m in wire)) == (
             (0x7FF, 2) if broadcast else ids
         )
         with closing(candidate.create_hand_device().open()) as hand:
             assert isinstance(hand._runtime._device, _native.HandRuntime)
+            assert hand.get_device_info(timeout=1).product_code == product
             assert hand.get_angles(timeout=1).raw == (10, 5, 11, 12, 13, 14)
-        assert all(m.frame_type == 0x04 for m in wire)
+        assert all(m.frame_type == (0x0C if brs else 0x04) for m in wire)
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["native", "custom"])
+def test_a30_ind_missing_side_and_optional_fields_preserve_wire_evidence(native):
+    class IndustrialA30(A30DeviceScript):
+        def _identity_object(self, main_index):
+            data = super()._identity_object(main_index)
+            if main_index != 0x41:
+                return data
+            # FW 1.1.3 reports an ASCII space and NUL padding at SI 0x69.
+            return data[:0x69] + b" " + bytes(15) + data[0x79:]
+
+    script = IndustrialA30(
+        product_model="A30_Ind.",
+        device_uid="NONE",
+        reported_side=None,
+        application_version="1.1.3",
+        protocol_version="0.0.5",
+        request_id=1,
+        response_id=0x401,
+    )
+    bus = (
+        _fd_bus([CANRouteKey(1, False)], script.respond)
+        if native
+        else nullcontext((ScriptedA30Transport(script), None))
+    )
+    with bus as (transport, _):
+        report = discover_hands(
+            DiscoveryConfig(
+                response_timeout_s=0.04, l30_node_ids=(1,), hop_request_ids=(1,)
+            ),
+            source=_Wire("fd-test", TransportKind.CAN_FD, lambda: transport),
+        )
+        assert not report.failures
+        candidate = report.require_one(allow_partial=True)
+        assert candidate.status is DiscoveryStatus.PARTIAL
+        assert candidate.model == "A30" and candidate.side is None
+        assert [p.code for p in candidate.problems] == ["missing_side"]
+        assert candidate.identity.product_code == "A30_Ind."
+        assert candidate.identity.serial_number is None
+        assert candidate.identity.pcb_version is None
+        assert candidate.identity.raw_identity == script._identity_object(0x41)
+        with pytest.raises(IncompleteIdentityError):
+            candidate.create_hand_device()
+        with closing(candidate.create_hand_device(side="right").open()) as hand:
+            for info in (
+                hand.get_snapshot().device_info,
+                hand.get_device_info(timeout=1),
+            ):
+                assert info.side is HandSide.RIGHT and info.reported_side is None
+                assert info.product_code == "A30_Ind."
+                assert info.serial_number is info.pcb_version is None
+                assert info.raw_identity == candidate.identity.raw_identity
+                assert info.firmware_version.text == "1.1.3"
+            assert len(hand.get_angles(timeout=1).raw) == 21
+        # Neither a native candidate nor a copy reconstructed from its
+        # fingerprint may follow a replacement at the same CAN address.
+        script.device_uid = "new-device-uid"
+        for pinned in (candidate, replace(candidate)):
+            with (
+                closing(pinned.create_hand_device(side="right")) as changed,
+                pytest.raises(IdentityMismatchError),
+            ):
+                changed.open()
+        assert not script.command_messages
 
 
 @pytest.mark.parametrize("torque", [True, False])

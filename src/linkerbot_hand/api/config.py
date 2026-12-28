@@ -93,7 +93,7 @@ class DeviceConfig:
 
     ``hop_request_id`` selects a host-side standard HOP endpoint. ``hop_brs``
     defaults off and sets outgoing FD frame BRS; neither field writes device
-    registers. ``hop_transport`` selects L6/O6/O30/A30 HOP over classic CAN or
+    registers. ``hop_transport`` selects L6/O6/O6B/O30/A30 HOP over classic CAN or
     CAN FD (default); it does not switch device or adapter mode. A30 requires
     an explicit ``hop_request_id``; no side-based ID default is assumed.
     ``o30_request_id`` is retained as a compatible O30-only alias.

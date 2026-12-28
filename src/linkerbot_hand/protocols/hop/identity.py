@@ -58,7 +58,12 @@ def _field_transaction(reader, capabilities, addressing, on_identity):
             raise ProtocolError(str(error)) from error
         result = None
         if fields is not None:
-            result = _identity_result(capabilities, *fields)
+            # A short O6 model field can identify an O6B only after reading the UID.
+            result = _identity_result(
+                capabilities,
+                *fields,
+                product_code=getattr(reader, "product_code", None),
+            )
             if on_identity is not None:
                 on_identity(result)
         return ResponseProgress(matched=True, complete=True, result=result)
@@ -94,13 +99,15 @@ def _identity_result(
 ) -> IdentityResult:
     if product_code is None:
         product_code = text["product_model"]
-    device_uid = text["device_uid"]
+    # The native runtime uses "" for absent values; the transaction binding
+    # uses None. C++ validates required fields and preserves the wire bytes.
+    device_uid = text["device_uid"] or None
     protocol_name = text["protocol_name"]
     protocol_version = text["protocol_version"]
-    build_time = text["build_time"]
-    supported_interfaces = text["supported_interfaces"]
-    power_supply_range = text["power_supply_range"]
-    microcontroller_uid = text["microcontroller_uid"]
+    build_time = text["build_time"] or None
+    supported_interfaces = text["supported_interfaces"] or None
+    power_supply_range = text["power_supply_range"] or None
+    microcontroller_uid = text["microcontroller_uid"] or None
     interface, adapter, control, bootloader, mechanical = (
         _version_or_none(raw[name], text[name])
         for name in (
@@ -210,7 +217,7 @@ def _version(raw: bytes, text: str) -> VersionField:
 
 
 def _version_or_none(raw: bytes, text: str | None) -> VersionField | None:
-    return None if text is None else _version(raw, text)
+    return _version(raw, text) if text else None
 
 
 __all__ = ["identity_transaction"]

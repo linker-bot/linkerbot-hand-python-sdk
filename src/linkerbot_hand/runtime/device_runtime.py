@@ -7,6 +7,8 @@ from collections.abc import Hashable
 from dataclasses import replace
 from typing import cast
 
+from linkerbot_transport._native_tx import monotonic
+
 from ..api._device_info import DeviceInfo
 from ..api._readings import RawNumber
 from ..api._snapshot import HandSnapshot
@@ -160,7 +162,12 @@ class DeviceRuntime:
     def close(self) -> None:
         """Stop admission, invalidate cache, and boundedly release all workers."""
 
-        with self._operation_lock:
+        self._close_until(monotonic() + self._config.shutdown_timeout_s)
+
+    def _close_until(self, until: float) -> None:
+        if not self._operation_lock.acquire(timeout=max(0, until - monotonic())):
+            raise TimeoutError("close timed out waiting for the operation lock")
+        try:
             if not self._opened and not self._close_incomplete:
                 return
             self._state.begin_close()
@@ -180,11 +187,13 @@ class DeviceRuntime:
             error: BaseException | None = None
             try:
                 self._actor.halt_native()
-                self._binding.stop_admission_and_drain()
+                self._binding.stop_admission_and_drain(
+                    timeout_s=max(0, until - monotonic())
+                )
             except Exception as drain_error:  # noqa: BLE001 - shutdown boundary
                 error = drain_error
             try:
-                self._actor.stop(timeout_s=self._config.shutdown_timeout_s)
+                self._actor.stop(timeout_s=max(0, until - monotonic()))
             except Exception as actor_error:  # noqa: BLE001 - shutdown boundary
                 if error is None:
                     error = actor_error
@@ -199,7 +208,7 @@ class DeviceRuntime:
                     if error is None:
                         error = snapshot_error
             try:
-                self._binding.close()
+                self._binding._close_until(until)
             except Exception as binding_error:  # noqa: BLE001 - shutdown boundary
                 if error is None:
                     error = binding_error
@@ -217,6 +226,8 @@ class DeviceRuntime:
             self._opened = False
             self._close_incomplete = False
             self._metrics.closed()
+        finally:
+            self._operation_lock.release()
 
     def start_polling(self, plan: PollingPlan) -> None:
         """Install or atomically replace the sole periodic query plan."""
@@ -263,10 +274,15 @@ class DeviceRuntime:
                     generation=self._state.generation(),
                 )
 
+    def _target_generation(self) -> int:
+        return self._state.generation()
+
     def submit(
         self,
         semantic: CommandSemantic,
         values: tuple[int | float, ...],
+        *,
+        expected_generation: int | None = None,
     ) -> CommandHandle:
         """Accept a validated command into a latest slot or bounded FIFO."""
 
@@ -283,6 +299,7 @@ class DeviceRuntime:
             semantic,
             values,
             ack_support=command.ack_support,
+            expected_generation=expected_generation,
         )
 
     def read(self, semantic: TelemetrySemantic, timeout: float) -> object:
@@ -372,11 +389,19 @@ class DeviceRuntime:
         return result
 
     def write_can_configuration(
-        self, sub_index: int, payload: bytes, timeout: float
+        self,
+        sub_index: int,
+        payload: bytes,
+        timeout: float,
+        *,
+        expected_generation: int | None = None,
     ) -> None:
         # Same lock as start_polling/stop_polling/recover/close: the test and
         # exclusive write admission form a single lifecycle transition.
-        with self._operation_lock:
+        deadline = self._clock.monotonic() + timeout
+        if not self._operation_lock.acquire(timeout=timeout):
+            raise TimeoutError("CAN configuration waiting for lifecycle admission")
+        try:
             self._require_ready("set_can_configuration")
             if not self._state.capabilities().operations.write_can_configuration:
                 raise UnsupportedOperationError("CAN configuration is unsupported")
@@ -389,14 +414,14 @@ class DeviceRuntime:
             backend.can_configuration_write(
                 sub_index, payload
             )  # Validate before admission changes.
-            key = CANConfigurationWrite(
-                sub_index, payload, self._clock.monotonic() + timeout
-            )
+            if self._clock.monotonic() >= deadline:
+                raise TimeoutError("CAN configuration expired before write")
+            key = CANConfigurationWrite(sub_index, payload, deadline)
             error = DeviceNotReadyError(
                 "CAN settings are changing; reconnect with the new configuration"
             )
+            self._state.stop_admission(expected_generation)
             try:
-                self._state.stop_admission()
                 self._actor.begin_can_reconfiguration()
                 self._commands.reject_new(error)
                 self._commands.fail_pending(error)
@@ -409,9 +434,15 @@ class DeviceRuntime:
                 waiter.wait()
             finally:
                 self.close()
+        finally:
+            self._operation_lock.release()
 
     def operate(
-        self, operation: str, *, values: tuple[RawNumber, ...] = ()
+        self,
+        operation: str,
+        *,
+        values: tuple[RawNumber, ...] = (),
+        expected_generation: int | None = None,
     ) -> CommandHandle:
         """Accept one capability-checked discrete operation."""
 
@@ -432,6 +463,7 @@ class DeviceRuntime:
             operation,
             ack_support=ack_support,
             values=values,
+            expected_generation=expected_generation,
         )
 
     def recover(self, timeout: float) -> None:

@@ -41,12 +41,12 @@ A30 protocol preview and RS485 support are available starting with version 1.0.1
 
 <a id="local-wheels"></a>
 
-### Install 2.0.0 from local wheels (optional)
+### Install 2.1.0 from local wheels (optional)
 
 In a fresh virtual environment, use these commands **instead of** installing from PyPI. Put the matching Hand wheel and the full Transport wheel in `./wheels`. The Transport wheel must match your Python version, operating system and CPU architecture.
 
 ```bash
-python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-hand==2.0.0" "linkerbot-transport==2.0.0"
+python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-hand==2.1.0" "linkerbot-transport==2.1.0"
 python -m pip check
 python -c "from linkerbot_hand import HandDevice, discover_hands; from linkerbot_transport._native import hand_classic, hand_fd, hand_modbus, hand_schedule"
 ```

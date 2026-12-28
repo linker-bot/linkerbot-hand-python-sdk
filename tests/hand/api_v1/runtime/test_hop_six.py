@@ -1,7 +1,9 @@
 """Public L6/O6 dual-protocol, HOP object and lifecycle regressions."""
 
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Event
 
 import can
 import pytest
@@ -28,6 +30,7 @@ from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.protocols.base import SamplePayload
 from linkerbot_hand.protocols.hop.framing import HOPAddressing
 from linkerbot_hand.protocols.hop.management import configuration_transaction
+from linkerbot_hand.protocols.hop.objects import MI_PRODUCT_INFO
 from linkerbot_hand.protocols.hop.six_axis import POSITIONS, vector_transaction
 from linkerbot_hand.protocols.registry import create_protocol_backend
 from linkerbot_transport import CANRouteKey
@@ -38,6 +41,7 @@ from tests.hand.api_v1.runtime.o30_canfd_fake import (
     SensorFinger,
     _no_sensor_finger,
 )
+from tests.hand.api_v1.runtime.o30_classic_fake import ClassicO30Transport
 from tests.hand.api_v1.sample_contract import native_sample
 
 
@@ -86,7 +90,118 @@ def test_dual_protocol_profiles_and_default_ids(model, side, native_hand_link):
         )
 
 
-@pytest.mark.parametrize("model", ["L6", "O6"])
+@pytest.mark.parametrize("classic", [False, True])
+def test_o6b_native_control_and_tactile_without_flash(classic, native_hand_link):
+    class O6BScript(HOPSixScript):
+        def _sensor_finger(self, selected_sensor):
+            # Captured 10x4 descriptor, synthetic data including the reserved words.
+            return SensorFinger(
+                sensor_type="TSSP_HWK",
+                data_unit="NO UNIT",
+                data_range=255,
+                maximum_rows=10,
+                maximum_columns=4,
+                descriptor_text="FnS_U16_1;Rsv_U16_3;Fn_U8_40",
+                data=struct.pack("<4H", 1000 + selected_sensor, 1, 2, 3)
+                + bytes(range(40)),
+                rectangle_fill=False,
+            )
+
+    script = O6BScript("O6", HandSide.LEFT, 0x028, "TSSP_HWK")
+    script.device_uid = "LHO6B-01.4-0006-L-B-3-A"
+    transport = native_hand_link(
+        script, classic_peer=ClassicO30Transport(script) if classic else None
+    )
+    config = DeviceConfig(
+        hop_request_id=script.request_id,
+        hop_transport=TransportKind.CAN if classic else TransportKind.CAN_FD,
+    )
+    hand = HandDevice(model="O6B", side="left", transport=transport, config=config)
+    with closing(hand.open()):
+        info = hand.get_device_info(timeout=1)
+        assert info.model == "O6B"
+        assert info.product_code == info.serial_number == script.device_uid
+        target = (100, 110, 120, 130, 140, 150)
+        assert hand.set_angles(target).wait(1) is CommandStage.ACKNOWLEDGED
+        assert [tuple(m.data[1:3]) for m in script.command_messages] == (
+            [(5, 1), (10, 5)] if classic else [(5, 10)]
+        )
+        assert hand.get_angles(timeout=1).raw == target
+        sample = hand.get_force("fn", "fns", timeout=2)
+        assert sample.fns.raw == tuple((1000 + i,) for i in range(1, 6))
+        assert sample.fn.raw == (tuple(range(40)),) * 5
+        assert hand.get_sensor_info()["thumb"].layout == ((1,) * 4,) * 10
+        before = len(script.sent_messages)
+        with pytest.raises(UnsupportedOperationError):
+            hand.get_can_configuration()
+        with pytest.raises(UnsupportedOperationError):
+            hand.set_can_id(0x123)
+        with pytest.raises(UnsupportedOperationError):
+            hand.save_parameters()
+        assert len(script.sent_messages) == before
+
+
+@pytest.mark.parametrize("classic", [False, True])
+def test_o6b_angles_run_between_fingers(classic, native_hand_link):
+    selected, resume = Event(), Event()
+
+    class GatedHand(HOPSixScript):
+        gate = False
+
+        def respond(self, request):
+            if self.gate and request.data[:4] == bytes((0x31, 0x6E, 1, 1)):
+                selected.set()
+                assert resume.wait(1)
+            return super().respond(request)
+
+    script = GatedHand("O6", HandSide.RIGHT, 1, "TSSP_HWK")
+    script.device_uid = "LHO6B 01.4-00P6-R-B-3-A"
+    transport = native_hand_link(
+        script, classic_peer=ClassicO30Transport(script) if classic else None
+    )
+    config = DeviceConfig(
+        hop_transport=TransportKind.CAN if classic else TransportKind.CAN_FD,
+        hop_request_id=script.request_id,
+    )
+    hand = HandDevice(model="O6B", side="right", transport=transport, config=config)
+    with closing(hand.open()), ThreadPoolExecutor(max_workers=1) as pool:
+        hand.get_force("fn", timeout=2)  # cache sensor metadata
+        script.sent_messages.clear()
+        script.gate = True
+        force = pool.submit(hand.get_force, "fn", timeout=2)
+        try:
+            assert selected.wait(1)
+            command = hand.set_angles((1, 2, 3, 4, 5, 6))
+        finally:
+            resume.set()
+        assert command.wait(1) is CommandStage.ACKNOWLEDGED
+        assert len(force.result().fn.raw) == 5
+        frames = [bytes(m.data) for m in script.sent_messages]
+        position = next(i for i, frame in enumerate(frames) if frame[0] == 1)
+        assert position > 0 and frames[position - 1] == bytes((0x31, 0x6E, 1))
+        assert position < frames.index(bytes((0x31, 0x6E, 1, 2)))
+
+
+@pytest.mark.parametrize("model,side", [("O6", "right"), ("O6B", "left")])
+def test_o6b_rejects_wrong_model_or_side_before_baseline(model, side, native_hand_link):
+    script = HOPSixScript("O6", HandSide.RIGHT)
+    script.device_uid = "LHO6B 01.4-00P6-R-B-3-A"
+    transport = native_hand_link(script)
+    hand = HandDevice(model=model, side=side, protocol="hop", transport=transport)
+    with closing(hand), pytest.raises(IdentityMismatchError):
+        hand.open()
+    assert script.sent_messages
+    assert all(m.data[0] == MI_PRODUCT_INFO for m in script.sent_messages)
+    assert not script.command_messages
+
+
+@pytest.mark.parametrize("protocol", ["legacy", "modbus_rtu"])
+def test_o6b_only_accepts_hop(protocol):
+    with pytest.raises(ValidationError):
+        get_declared_capabilities("O6B", side="right", protocol=protocol)
+
+
+@pytest.mark.parametrize("model", ["L6", "O6", "O6B"])
 @pytest.mark.parametrize(
     "name,mi,rts",
     [
@@ -120,7 +235,7 @@ def test_reads_actual_and_configured_views(model, name, mi, rts, native_hand_lin
         assert len(script.sent_messages) == count + 1
 
 
-@pytest.mark.parametrize("model", ["L6", "O6"])
+@pytest.mark.parametrize("model", ["L6", "O6", "O6B"])
 @pytest.mark.parametrize(
     "name",
     [
@@ -239,7 +354,7 @@ def test_shared_sensor_descriptor_values(model, variant, fields):
         )
 
 
-@pytest.mark.parametrize("model", ["L6", "O6", "O30"])
+@pytest.mark.parametrize("model", ["L6", "O6", "O6B", "O30"])
 def test_descriptor_fields_are_independent_of_model_and_sensor_type(model):
     class MixedDescriptors(HOPSixScript):
         def _sensor_finger(self, selected_sensor):

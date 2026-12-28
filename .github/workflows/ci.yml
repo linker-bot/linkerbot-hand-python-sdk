@@ -27,7 +27,7 @@ on:
         type: string
         default: ""
       ros_ref:
-        description: linkerbot-hand-ros-sdk branch, tag or commit (empty uses dependency_ref/main)
+        description: linkerbot-hand-ros2-sdk branch, tag or commit (empty uses dependency_ref/main)
         type: string
         default: ""
   schedule:
@@ -298,7 +298,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-ros-sdk
+          repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-ros2-sdk
           path: .ci/ros
           ref: ${{ inputs.ros_ref || env.CI_DEPENDENCY_REF }}
       - uses: ./.ci/transport/.github/actions/native-sources
