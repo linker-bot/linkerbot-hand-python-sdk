@@ -2,15 +2,22 @@
 
 ## [Unreleased]
 
-- Reject targets collected across a reconnect and prevent late opens from accepting commands after a close request.
-- Bind HOP configuration writes to their original connection, including BRS preflight. Include admission in read and CAN write deadlines.
-- Keep save, clear-fault, enable, disable and calibration commands on their original connection for built-in and custom transports.
-- Include snapshot publication and view-lock contention in the wait timeout. A delayed reader cannot replace a newer public snapshot.
-- Bound final snapshot publication during close and distinguish queued recovery timeouts from running recovery. Reuse native snapshot revisions before projecting tactile data.
-- Release the replacement CAN endpoint on close even when the caller retains a recovery exception.
-- Reject incompatible local Transport builds before opening a native channel.
-- Use the verified native identity when reopening O6B and other built-in devices, including L30 protocol selection and RS485 reconnects. Construct another device to replace a hand.
-- Require the full Transport >=2.1.0,<3 wheel, including for the RS485 extra. The public API and installation commands are unchanged.
+## [2.1.0] - 2026-12-28
+
+### Added
+- Support O6B over HOP Classical CAN and CAN FD, including discovery, six-axis control, tactile readings and device-reported fingertip force resultants. CAN FD uses BRS only when requested.
+- Allow ROS 2 to project acquisition timestamps onto ROS time while retaining native polling and monotonic SDK deadlines.
+
+### Changed
+- HOP discovery queries `0x7FF` first. Without a reply, it tries `0x027`, `0x028`, `0x001` and `0x002` in order. Discovery and direct connections share the same identity checks. A complete product number can identify an O6B even if the short name is O6.
+- Recognize A30 model variants such as `A30_Ind.` and preserve the original product code. If discovery reports only `missing_side`, supply the verified side to `candidate.create_hand_device(side=...)`.
+
+### Fixed
+- Recheck device identity when reopening built-in devices, including L30 and RS485 hands. Reject commands prepared for an earlier connection and prevent a late open from admitting commands after close.
+- Include queue waits in read and CAN configuration deadlines. Prevent delayed readers from replacing newer snapshots, bound snapshot waits during close, and release replacement CAN endpoints after recovery failures.
+
+### Migration
+- Install the full `linkerbot-transport[all]>=2.1.0,<3` wheel. The existing `linkerbot-hand` and `linkerbot-hand[rs485]` install commands resolve it automatically. When replacing a hand, construct a new device object.
 
 ## [2.0.0] - 2026-12-26
 

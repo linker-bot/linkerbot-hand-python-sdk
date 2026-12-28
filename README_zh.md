@@ -1,6 +1,6 @@
 # 快速开始
 
-[English](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/README.md) | 简体中文
+[English](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/2.1.0/README.md) | 简体中文
 
 ## 1. 从 PyPI 安装
 
@@ -22,7 +22,7 @@ A30 协议预览和 RS485 自 1.0.1 起支持。
 
 1.2.0 支持不同版本 L30。
 
-O6B 使用 `model="O6B"`，按实际接口选择 HOP 经典 CAN 或 CAN FD。`A9 ` 是应答头，不属于产品编号。重开已验证的设备时会重新核对身份；更换手时请新建对象。
+O6B 使用 `model="O6B"`、`protocol="hop"`，按实际接口选择经典 CAN 或 CAN FD。CAN FD 默认不开启 BRS。`A9 ` 是应答头，不属于产品编号。重开已验证的设备时会重新核对身份；更换手时请新建对象。
 
 ## 2. 配置通信接口
 

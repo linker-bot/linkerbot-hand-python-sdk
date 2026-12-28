@@ -1,6 +1,6 @@
 # Quick Start
 
-English | [简体中文](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/README_zh.md)
+English | [简体中文](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/2.1.0/README_zh.md)
 
 ## 1. Install from PyPI
 
@@ -22,7 +22,7 @@ Starting with 1.1.0, A30 supports on-demand target angle reads. O30 devices veri
 
 Version 1.2.0 supports different versions of L30.
 
-For O6B use `model="O6B"` and the matching HOP CAN or CAN FD interface. `A9 ` is a reply header, not part of the product code. Reopening a verified device rechecks its identity. Construct a new device when replacing the hand.
+For O6B use `model="O6B"`, `protocol="hop"` and the matching Classical CAN or CAN FD interface. CAN FD uses BRS only when requested. `A9 ` is a reply header, not part of the product code. Reopening a verified device rechecks its identity. Construct a new device when replacing the hand.
 
 ## 2. Configure the communication interface
 
