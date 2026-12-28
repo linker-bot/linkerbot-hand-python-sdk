@@ -58,7 +58,12 @@ def _field_transaction(reader, capabilities, addressing, on_identity):
             raise ProtocolError(str(error)) from error
         result = None
         if fields is not None:
-            result = _identity_result(capabilities, *fields)
+            # A short O6 model field can identify an O6B only after reading the UID.
+            result = _identity_result(
+                capabilities,
+                *fields,
+                product_code=getattr(reader, "product_code", None),
+            )
             if on_identity is not None:
                 on_identity(result)
         return ResponseProgress(matched=True, complete=True, result=result)

@@ -123,8 +123,19 @@ def test_attached_classic_scan_reports_mixed_legacy_and_hop(monkeypatch):
 
 
 @pytest.mark.parametrize("broadcast", [True, False])
-def test_native_hop_discovery_preserves_order_and_endpoint(broadcast):
-    script = HOPSixScript("O6", side=HandSide.RIGHT, request_id=2)
+@pytest.mark.parametrize(
+    "model,side,brs",
+    [
+        ("O6", HandSide.RIGHT, False),
+        ("O6B", HandSide.LEFT, False),
+        ("O6B", HandSide.LEFT, True),
+    ],
+)
+def test_native_hop_discovery_preserves_order_and_endpoint(broadcast, model, side, brs):
+    script = HOPSixScript("O6", side=side, request_id=2)
+    if model == "O6B":
+        script.device_uid = "LHO6B-01.4-0006-L-B-3-A"
+    product = script.device_uid if model == "O6B" else script.product_model
     ids = (0x7FF, 0x027, 0x028, 0x001, 0x002)
 
     def respond(request):
@@ -135,21 +146,25 @@ def test_native_hop_discovery_preserves_order_and_endpoint(broadcast):
     with _fd_bus([CANRouteKey(i, False) for i in ids], respond) as (transport, wire):
         source = _Wire("fd-test", TransportKind.CAN_FD, lambda: transport)
         report = discover_hands(
-            DiscoveryConfig(response_timeout_s=0.04, l30_node_ids=(1,)), source=source
+            DiscoveryConfig(response_timeout_s=0.04, l30_node_ids=(1,), hop_brs=brs),
+            source=source,
         )
         assert not report.failures
         candidate = report.require_one()
         assert isinstance(candidate._native_candidate, _native.HandDiscoveryCandidate)
-        assert candidate.identity.model == "O6" and candidate.address.request_id == 2
-        assert candidate.identity.product_code == script.product_model
+        assert candidate.identity.model == model and candidate.address.request_id == 2
+        assert candidate.identity.side is side
+        assert candidate.identity.product_code == product
         assert candidate.identity.serial_number == script.device_uid
+        assert candidate.hop_brs is brs
         assert tuple(dict.fromkeys(m.arbitration_id for m in wire)) == (
             (0x7FF, 2) if broadcast else ids
         )
         with closing(candidate.create_hand_device().open()) as hand:
             assert isinstance(hand._runtime._device, _native.HandRuntime)
+            assert hand.get_device_info(timeout=1).product_code == product
             assert hand.get_angles(timeout=1).raw == (10, 5, 11, 12, 13, 14)
-        assert all(m.frame_type == 0x04 for m in wire)
+        assert all(m.frame_type == (0x0C if brs else 0x04) for m in wire)
 
 
 @pytest.mark.parametrize("torque", [True, False])

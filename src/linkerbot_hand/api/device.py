@@ -361,7 +361,7 @@ class HandDevice(_DeviceCore):
         """Query raw torque values with model-specific measurement semantics.
 
         Legacy L6 reads 0x03 output/mode; its physical torque is unverified.
-        HOP L6/O6 read MI 0x06 actual values without selecting control mode.
+        HOP L6/O6/O6B read MI 0x06 actual values without selecting control mode.
         Consult the telemetry capability's device_measured and unit metadata
         before interpreting the raw values.
         """

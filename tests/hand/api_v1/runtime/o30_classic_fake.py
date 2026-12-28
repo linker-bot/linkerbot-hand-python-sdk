@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import can
 
+from linkerbot_hand.protocols.o30.codec import WIRE_SLOT_COUNT
 from linkerbot_transport import CANRouteKey, SendReceipt
 from linkerbot_transport.canfd import CANFDMessage
 from linkerbot_transport.testing import FakeTransport
@@ -37,7 +38,13 @@ class ClassicO30Transport(FakeTransport[can.Message]):
         if message.arbitration_id != self.script.request_id or len(data) < 3:
             return receipt
         mi, si, count = data[:3]
-        if len(data) > 3 and mi & 0x7F in _WRITABLE_OBJECTS:
+        # Only the O30 fixture requires complete V25 vectors. HOP six-joint
+        # devices accept the two Classic CAN ranges exactly as sent.
+        if (
+            len(data) > 3
+            and mi & 0x7F in _WRITABLE_OBJECTS
+            and len(self.script.targets[mi & 0x7F]) == WIRE_SLOT_COUNT
+        ):
             if si == self.drop_write_si:
                 return receipt
             if si == self.error_write_si:
@@ -48,7 +55,7 @@ class ClassicO30Transport(FakeTransport[can.Message]):
                 replies = self.script.respond(
                     CANFDMessage(
                         arbitration_id=message.arbitration_id,
-                        data=bytes((mi, 0, 25)) + bytes(target),
+                        data=bytes((mi, 0, WIRE_SLOT_COUNT)) + bytes(target),
                         is_extended_id=False,
                         frame_type=4,
                     )
