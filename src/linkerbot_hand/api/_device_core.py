@@ -46,6 +46,20 @@ if TYPE_CHECKING:
 _SampleT = TypeVar("_SampleT")
 
 
+def _native_clock(clock: object | None) -> bool:
+    """Only a collection-time projection can share the native scheduler."""
+    if clock is None:
+        return True
+    from ..runtime._clock import SystemClock
+
+    return (
+        isinstance(clock, SystemClock)
+        and clock.monotonic is SystemClock.monotonic
+        and clock.wait is SystemClock.wait
+        and callable(getattr(clock, "project_time_ns", None))
+    )
+
+
 def _default_runtime_factory(
     *,
     transport: object,
@@ -64,8 +78,8 @@ def _default_runtime_factory(
     """Import the concrete runtime only when the user explicitly opens."""
 
     if (
-        clock is None
-        and (protocol_backend is None or native_identity is not None)
+        _native_clock(clock)
+        and protocol_backend is None
         and (expected_fingerprint is None or native_identity is not None)
     ):
         runtime = _cpp_runtime_for(
@@ -77,6 +91,7 @@ def _default_runtime_factory(
             native_identity=native_identity,
             native_candidate=native_candidate,
             node_id=native_node_id,
+            clock=clock,
         )
         if runtime is not None:
             return runtime
@@ -225,7 +240,7 @@ class _DeviceCore:
         factory = self._runtime_factory
         health = self._initial_health
         if self._auto_l30:
-            if self._clock is None:
+            if _native_clock(self._clock):
                 runtime = _cpp_runtime_for(
                     self._transport,
                     capabilities,
@@ -233,6 +248,7 @@ class _DeviceCore:
                     self._initial_snapshot,
                     health,
                     detect_l30=True,
+                    clock=self._clock,
                 )
                 if runtime is not None:
                     return runtime

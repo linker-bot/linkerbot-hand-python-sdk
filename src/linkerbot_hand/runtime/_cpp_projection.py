@@ -117,21 +117,37 @@ class NativeCommandHandle(CommandHandle):
 
 
 class ClockProjection:
-    """Keep Python collection times in wall time, as with the custom runtime."""
+    """Map native acquisition instants without changing the scheduling clock."""
 
-    def __init__(self, generation_offset=0):
+    def __init__(self, generation_offset=0, *, clock=None):
         # C++ samples carry raw steady_clock nanoseconds, not Python monotonic time.
-        self._epoch_ns = time_ns() - round(_native.now() * 1_000_000_000)
+        # Revisions share unchanged samples, notably identity and slow sensors.
+        # Reuse their original stamp even when simulation time has advanced.
+        self._project = (
+            lru_cache(maxsize=128)(clock.project_time_ns) if clock is not None else None
+        )
+        self._epoch_ns = (
+            time_ns() - round(_native.now() * 1_000_000_000)
+            if clock is None
+            else round(python_time(0.0) * 1_000_000_000)
+        )
         self.generation_offset = generation_offset
 
     def clock_time(self, steady_s):
+        if self._project is not None and steady_s is not None:
+            stamp = self._project(round(steady_s * 1e9) + self._epoch_ns)
+            return None if stamp is None else stamp / 1e9
         return None if steady_s is None else steady_s + self._epoch_ns / 1e9
 
     def meta(self, value):
         sequence, stamp, generation, origin, valid_range = value
+        if stamp is not None:
+            stamp += self._epoch_ns
+            if self._project is not None:
+                stamp = self._project(stamp)
         return samples.SampleMeta(
             sequence,
-            None if stamp is None else stamp + self._epoch_ns,
+            stamp,
             generation + self.generation_offset,
             DataOrigin(origin),
             valid_range,

@@ -142,6 +142,7 @@ def try_cpp_runtime(
     native_identity=None,
     native_candidate=None,
     node_id=None,
+    clock=None,
 ):
     """Choose native ownership without taking over externally injected I/O."""
     if profile.protocol is ProtocolKind.MODBUS_RTU:
@@ -158,6 +159,7 @@ def try_cpp_runtime(
             False,
             native_candidate,
             None,
+            clock,
         )
     if isinstance(transport, ClassicMiniCAN):
         transport = transport._transport
@@ -184,6 +186,7 @@ def try_cpp_runtime(
         detect_l30,
         native_candidate or _identity_pin(native_identity, profile),
         node_id,
+        clock,
     )
 
 
@@ -200,6 +203,7 @@ class CppRuntime:
         detect_l30,
         pin,
         node_id,
+        clock=None,
     ):
         self._descriptor = descriptor
         self._serial = profile.protocol is ProtocolKind.MODBUS_RTU
@@ -212,7 +216,8 @@ class CppRuntime:
         self._profile_generation = None
         self._snapshot = initial
         self._health = initial_health
-        self._clock = ClockProjection()
+        self._collection_clock = clock
+        self._clock = ClockProjection(clock=clock)
         self._snapshot_lock = Lock()
         self._sample_lock = Lock()
         self._numeric_samples = {}
@@ -291,7 +296,9 @@ class CppRuntime:
                 operation="open",
                 model=self._declared.model,
             )
-        self._clock = ClockProjection(self._snapshot.connection_generation)
+        self._clock = ClockProjection(
+            self._snapshot.connection_generation, clock=self._collection_clock
+        )
         self._revision_offset = self._snapshot.snapshot_sequence
         options = self._options()
         address = options.request_id
@@ -648,7 +655,7 @@ class CppRuntime:
             if key not in {"device_info", "captured", "revision", "generation"}
         }
         return HandSnapshot(
-            self._clock.clock_time(data["captured"]),
+            self._clock.clock_time(data["captured"]) or 0.0,
             revision,
             generation,
             device_info=self._identity(identity) if identity is not None else None,
