@@ -84,4 +84,4 @@ print(hand.get_snapshot().fault_statuses)
 
 `get_faults()` 名称保留；返回值和快照使用 `fault_statuses`，不再公开故障 raw 与包含原值的 `.statuses`，旧型号专用原始故障类型不再从公共包导出。某关节的空元组表示已解码且无故障；`unknown_fault` 表示保留位被置位；`unknown_status` 表示该型号没有可靠位定义，不能将未知状态当作正常。可使用 `describe_fault(code)` 查询中文含义。
 
-L30 按舵机位定义解码：bit0 电压、bit1 磁编码、bit2 温度、bit3 电流、bit5 负载，bit4/6/7 保留。L20 按每个有效返回通道解码，bit7 至 bit0 分别为电机通信异常、软件判断过流、过温、电机自检异常、电机电压异常、失速、过流、堵转；协议英文名 `soft_rotor_lock` 对应“软件判断过流”。L6、O6、L20Lite、O30 保留各自协议定义。
+L30 按舵机位定义解码：bit0 电压、bit1 磁编码、bit2 温度、bit3 电流、bit5 负载，bit4/6/7 保留。L20 按每个有效返回通道解码，bit7 至 bit0 分别为电机通信异常、软件判断过流、过温、电机自检异常、电机电压异常、失速、过流、电机受力停止；`motor_rotor_lock` 对应“电机受力停止”，`soft_rotor_lock` 对应“软件判断过流”。L6、O6、L20Lite、O30 保留各自协议定义。

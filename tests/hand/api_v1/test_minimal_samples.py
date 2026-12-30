@@ -210,7 +210,9 @@ def test_l30_and_l20_every_bit_combination_decodes_without_raw_output(
 def test_fault_chinese_explanations_match_protocol_terms():
     assert describe_fault("soft_rotor_lock") == "软件判断过流"
     assert describe_fault("motor_stall") == "电机异常（失速）"
-    assert describe_fault("motor_rotor_lock") == "电机堵转"
+    assert describe_fault("motor_rotor_lock") == "电机受力停止"
+    assert describe_fault("hand_layer_stall") == "手层受力停止"
+    assert describe_fault("actuator_layer_stall") == "执行器层受力停止"
     unknown = project_faults(native.FaultSample(raw=(0,), meta=meta()))
     assert unknown.fault_statuses == (("unknown_status",),)
     assert FaultSample(((),), SampleMeta(1, SampleTimestamp(0, 0))).fault_statuses == (
