@@ -81,6 +81,29 @@ class HandDevice(_DeviceCore):
         super().open()
         return self
 
+    def get_cached_angles(self) -> AngleSample | None:
+        """Return fresh measured angles without I/O, or None if unavailable.
+
+        This only projects the angle channel. As with get_snapshot(), reading
+        twice may return the same sequence and never starts polling.
+        """
+        epoch = self._closing
+        runtime = self._runtime
+        if runtime is None or epoch.is_set():
+            return None
+        profile = self._get_profile()
+        sample = runtime.get_cached_angles()
+        if (
+            sample is None
+            or not sample.meta.valid
+            or epoch.is_set()
+            or self._closing is not epoch
+            or runtime is not self._runtime
+            or profile is not self._get_profile()
+        ):
+            return None
+        return project_validated_angles(sample, profile)
+
     def wait_for_snapshot(
         self,
         previous: HandSnapshot,

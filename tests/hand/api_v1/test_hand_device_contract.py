@@ -109,6 +109,7 @@ _PUBLIC_METHODS = (
     "calibrate",
     "save_parameters",
     "get_snapshot",
+    "get_cached_angles",
     "wait_for_snapshot",
     "get_health",
     "recover",

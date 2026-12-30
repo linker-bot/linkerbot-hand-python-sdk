@@ -140,6 +140,33 @@ def test_native_snapshot_compares_more_than_sample_meta(
             )
 
 
+def test_cached_angles_are_fresh_local_and_bound_to_one_connection(monkeypatch):
+    channel = "cached-angles-" + uuid4().hex
+    script = make_script("L6", HandSide.LEFT)
+    hand = HandDevice(
+        model="L6", side="left", transport=CANTransport(channel, "virtual")
+    )
+    assert hand.get_cached_angles() is None
+    with (
+        _virtual_peer(channel, monkeypatch, ScriptedClassicCANTransport(script)),
+        closing(hand.open()),
+    ):
+        assert hand.get_cached_angles() == hand.get_snapshot().angles
+        measured = hand.get_angles(timeout=1)
+        before = tuple(script.sent_payloads)
+        sample = hand.get_cached_angles()
+        assert sample == measured
+        assert sample == hand.get_cached_angles()
+        with monkeypatch.context() as advance:
+            now = _native.now()
+            advance.setattr(_native, "now", lambda: now + 60)
+            assert hand.get_cached_angles() is None
+        assert tuple(script.sent_payloads) == before
+        hand.recover(timeout=2)
+        assert hand.get_cached_angles() == hand.get_snapshot().angles
+    assert hand.get_cached_angles() is None
+
+
 @pytest.mark.parametrize("transition", ("read", "recover", "reopen", "close"))
 def test_native_snapshot_cannot_restore_stale_data(monkeypatch, transition):
     channel = "snapshot-generation-" + uuid4().hex

@@ -10,7 +10,7 @@ from ..capabilities.types import (
     TelemetrySemantic,
 )
 from ._device_info import DeviceInfo
-from ._readings import RawNumber
+from ._readings import RawNumber, _RawVectorSample
 from ._snapshot import HandSnapshot
 from .can_configuration import CANConfiguration
 from .commands import CommandHandle
@@ -55,6 +55,8 @@ class DeviceRuntimeContract(Protocol):
     def recover(self, timeout: float) -> None: ...
 
     def _get_profile(self) -> DeviceCapabilities: ...
+
+    def get_cached_angles(self) -> _RawVectorSample | None: ...
 
     def get_snapshot(self) -> HandSnapshot: ...
 

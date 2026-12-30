@@ -493,6 +493,16 @@ class DeviceRuntime:
 
         return self._state.capabilities()
 
+    def get_cached_angles(self):
+        sample = self._snapshot_store.fresh_angles(self._clock.monotonic())
+        if (
+            sample is None
+            or not self._state.admitting()
+            or sample.meta.connection_generation != self._state.generation()
+        ):
+            return None
+        return sample
+
     def get_snapshot(self) -> HandSnapshot:
         """Return immutable cached state without transport or protocol access."""
 

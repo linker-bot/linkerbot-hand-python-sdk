@@ -463,6 +463,31 @@ class CppRuntime:
         if self._device is not None:
             call(self._device.stop_polling)
 
+    def get_cached_angles(self):
+        """Check age against the native monotonic stamp, before ROS time projection."""
+        device = self._device
+        projection = self._projection()
+        clock, profile, _ = projection
+        if device is None:
+            return None
+        data = device.snapshot(None)
+        value = data.get("angles")
+        channel = profile.telemetry_channel(TelemetrySemantic.ANGLES)
+        if value is None or channel is None:
+            return None
+        _, stamp, generation, _, _ = value["meta"]
+        if stamp is None or generation != data["generation"]:
+            return None
+        sample = self._sample(TelemetrySemantic.ANGLES, value, projection)
+        if (
+            device is not self._device
+            or clock is not self._clock
+            or not self._profile_is_current(sample.meta.connection_generation)
+            or not 0 <= _native.now() - stamp / 1e9 <= channel.stale_after_s
+        ):
+            return None
+        return sample
+
     def _target_generation(self):
         device = self._device
         return device, device.verified_generation if device is not None else 0
