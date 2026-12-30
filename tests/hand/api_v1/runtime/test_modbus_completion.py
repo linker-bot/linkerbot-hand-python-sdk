@@ -79,7 +79,7 @@ def test_l20_writes_only_active_axes_and_ack_does_not_create_feedback(method, ad
         assert len(slave.writes) == count
 
 
-def test_l6_stall_output_torque_is_distinct_from_input_current_at_the_same_address():
+def test_l6_stall_hold_current_is_distinct_from_measured_current_at_the_same_address():
     hand, slave, _ = l6_hand()
     with closing(hand.open()):
         assert (

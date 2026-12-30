@@ -212,7 +212,7 @@ class HandDevice(_DeviceCore):
         )
 
     def set_stall_hold_torques(self, values: Iterable[RawNumber]) -> CommandHandle:
-        """Set L6 RS485 raw output torque after a detected stall (not current)."""
+        """Set L6 RS485 stall hold current in raw counts via its legacy API name."""
         return self._submit_raw(
             CommandSemantic.STALL_HOLD_TORQUES,
             values,
@@ -220,7 +220,7 @@ class HandDevice(_DeviceCore):
         )
 
     def get_stall_hold_torques(self, timeout: float) -> StallHoldTorqueSample:
-        """Read configured raw output torques after a detected stall."""
+        """Read L6 RS485 stall hold current settings, not measured current."""
         return self._read(
             TelemetrySemantic.STALL_HOLD_TORQUES,
             timeout,

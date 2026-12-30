@@ -43,7 +43,7 @@ def main() -> None:
         print("measured speeds (raw):", hand.get_speeds(timeout=2).raw)
         print("configured speeds (raw):", hand.get_configured_speeds(timeout=2).raw)
         print("currents (raw counts):", hand.get_currents(timeout=2).raw)
-        print("stall output torques (raw):", hand.get_stall_hold_torques(timeout=2).raw)
+        print("stall hold current (raw):", hand.get_stall_hold_torques(timeout=2).raw)
         print("temperatures (raw counts):", hand.get_temperatures(timeout=2).raw)
         print("fault statuses:", hand.get_faults(timeout=2).fault_statuses)
         if args.force:

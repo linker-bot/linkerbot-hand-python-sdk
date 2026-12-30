@@ -33,6 +33,18 @@ A30 协议预览和 RS485 自 1.0.1 起支持。需要开发 SDK 时，参阅独
 | [O30](./tutorials/o30.md) | 身份识别、角度控制、速度控制、电流限制、传感器数据读取 |
 | [A30（协议预览）](./tutorials/a30.md) | HOP 经典 CAN / CAN FD、21 关节原始读写、限制值与描述符触觉；已在 CAN FD 右手上验证识别与读取 |
 
+## 关节受力停止参数
+
+各型号使用相同的参数名称和 Python 接口。可用参数、通道数和取值范围以具体型号和通信协议为准。
+
+| 参数 | 查询 | 设置 |
+| --- | --- | --- |
+| 关节受力停止阈值 | `get_stall_thresholds(timeout)` | `set_stall_thresholds(values)` |
+| 关节受力停止时间 | `get_stall_detection_times(timeout)` | `set_stall_detection_times(values)` |
+| 关节受力停止电流 | `get_stall_hold_currents(timeout)` | `set_stall_hold_currents(values)` |
+
+L20Lite 的查询返回最近一次完整的设置应答。L6 的 CAN 和 RS485 版本均支持读写关节受力停止电流。[L6 RS485](./tutorials/l6-rs485.md) 沿用历史方法名 `get_stall_hold_torques(timeout)` 和 `set_stall_hold_torques(values)`，读写的是同一项参数。
+
 ## 补充说明
 
 - [故障排查](./troubleshooting/README.md)：排查安装、连接、读取和控制问题。

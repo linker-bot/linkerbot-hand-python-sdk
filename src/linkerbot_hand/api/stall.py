@@ -22,7 +22,7 @@ class StallHoldCurrentSample(_RawVectorSample):
 
 @dataclass(frozen=True, slots=True)
 class StallHoldTorqueSample(_RawVectorSample):
-    """Raw output torque maintained after a detected stall, distinct from current."""
+    """L6 RS485 stall hold current counts, retaining the legacy sample name."""
 
 
 @dataclass(frozen=True, slots=True)
