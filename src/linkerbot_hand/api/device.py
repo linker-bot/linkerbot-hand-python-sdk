@@ -469,11 +469,14 @@ class HandDevice(_DeviceCore):
         ``timeout`` covers queueing and all reads. On L20Lite the default read
         retains the matrix if the optional FnS query times out or is unsupported.
         Explicit field requests still require every requested field. A complete
-        round is not a hardware latch.
+        round is not a hardware latch. HOP CAN FD requests each populated
+        data page once after the finger selection is acknowledged. Do not
+        change the selected finger from another controller during a read.
         """
         deadline = monotonic() + _coerce_timeout(timeout)
         for name in fields:
             validate_force_field(name)
+        self._require_hop_tactile_pages("get_force")
         reader = getattr(self._runtime, "_read_native_force", None)
         if reader is None:
             requested, result = self._read_force_channels(fields, deadline)

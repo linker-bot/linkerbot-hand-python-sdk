@@ -759,6 +759,19 @@ def test_incompatible_native_wheel_is_rejected_before_open(monkeypatch, missing)
             assert hand.get_angles(timeout=1).raw
 
 
+def test_older_transport_only_blocks_hop_tactile_reads(monkeypatch, native_o30_hand):
+    script = YuanChuScript()
+    monkeypatch.delattr(_native, "hand_hop_tactile_pages")
+    with closing(native_o30_hand(script).open()) as hand:
+        assert hand.get_angles(timeout=1).raw
+        before = len(script.sent_messages)
+        with pytest.raises(LifecycleError, match="matching linkerbot-transport"):
+            hand.get_force()
+        with pytest.raises(LifecycleError, match="matching linkerbot-transport"):
+            hand.start_polling(PollingPlan(force_xyz_hz=10))
+        assert len(script.sent_messages) == before
+
+
 def test_close_fences_a_late_native_open():
     script = HOPSixScript("O6", HandSide.RIGHT, 1)
     script.device_uid = "LHO6B 01.4-00P6-R-B-3-A"

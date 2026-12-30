@@ -579,7 +579,22 @@ class _DeviceCore:
         return runtime.operate(operation, **keywords)
 
     def _validate_polling_plan(self, plan: PollingPlan) -> None:
-        resolve_poll_rates(plan, self._get_profile())
+        queries = resolve_poll_rates(plan, self._get_profile())
+        if TelemetrySemantic.FORCE in queries:
+            self._require_hop_tactile_pages("start_polling")
+
+    def _require_hop_tactile_pages(self, operation: str) -> None:
+        if self._declared_capabilities.protocol is not ProtocolKind.HOP:
+            return
+        from linkerbot_transport import _native
+
+        if not getattr(_native, "hand_hop_tactile_pages", False):
+            raise LifecycleError(
+                "HOP tactile reads require a matching linkerbot-transport wheel; "
+                "upgrade Hand and Transport together",
+                operation=operation,
+                model=self._declared_capabilities.model,
+            )
 
     def _require_runtime(self, operation: str) -> DeviceRuntimeContract:
         runtime = self._runtime
