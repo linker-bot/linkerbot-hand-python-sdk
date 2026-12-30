@@ -157,6 +157,15 @@ def test_cached_angles_are_fresh_local_and_bound_to_one_connection(monkeypatch):
         sample = hand.get_cached_angles()
         assert sample == measured
         assert sample == hand.get_cached_angles()
+        generation = hand.get_snapshot().connection_generation
+        with monkeypatch.context() as no_read:
+            no_read.setattr(
+                _native.HandRuntime,
+                "snapshot",
+                lambda *_: pytest.fail("extra snapshot"),
+            )
+            assert hand._profile_for_generation(generation) is hand._get_profile()
+        assert hand._profile_for_generation(generation + 1) is None
         with monkeypatch.context() as advance:
             now = _native.now()
             advance.setattr(_native, "now", lambda: now + 60)
@@ -164,6 +173,8 @@ def test_cached_angles_are_fresh_local_and_bound_to_one_connection(monkeypatch):
         assert tuple(script.sent_payloads) == before
         hand.recover(timeout=2)
         assert hand.get_cached_angles() == hand.get_snapshot().angles
+        with pytest.raises(ClosedError):
+            hand._echo_angles(sample)
     assert hand.get_cached_angles() is None
 
 

@@ -133,6 +133,15 @@ class HandDevice(_DeviceCore):
 
         return self._submit_raw(CommandSemantic.ANGLES, values, operation="set_angles")
 
+    def _echo_angles(self, sample: AngleSample) -> CommandHandle:
+        """Revalidate the target and reject a reconnect since acquisition."""
+        return self._submit_raw(
+            CommandSemantic.ANGLES,
+            sample.raw,
+            operation="set_angles",
+            expected_generation=sample._source.meta.connection_generation,
+        )
+
     def set_percent_angles(self, values: Iterable[RawNumber]) -> CommandHandle:
         """Submit strict ``0..100`` angles using fixed capability mappings."""
 
