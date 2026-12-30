@@ -47,6 +47,99 @@ from .test_native_can import _virtual_peer
 from .test_o30_yuanchu_force import YuanChuScript
 
 
+def test_native_snapshot_reuses_unchanged_evidence_only_until_reopen(native_o30_hand):
+    with closing(native_o30_hand(YuanChuScript()).open()) as hand:
+        runtime = hand._runtime
+        hand.get_force("xyz", "t", timeout=2)
+        first = runtime.get_snapshot()
+        hand.get_angles(timeout=1)
+        updated = runtime.get_snapshot()
+        assert updated.snapshot_sequence > first.snapshot_sequence
+        assert updated.angles.meta.valid
+        assert updated.device_info is first.device_info
+        assert updated.force is first.force
+
+        hand.get_device_info(timeout=1)
+        hand.get_force("xyz", "t", timeout=2)
+        refreshed = runtime.get_snapshot()
+        assert refreshed.device_info.meta.sequence > first.device_info.meta.sequence
+        assert refreshed.force.meta.sequence > first.force.meta.sequence
+        assert refreshed.force.field("xyz").raw == first.force.field("xyz").raw
+
+        hand.close()
+        closed = runtime.get_snapshot()
+        assert not closed.device_info.meta.valid
+        assert not closed.force.meta.valid
+        hand.open()
+        reopened = runtime.get_snapshot()
+        assert reopened.connection_generation > first.connection_generation
+        assert (
+            reopened.device_info.meta.connection_generation
+            == reopened.connection_generation
+        )
+        assert not reopened.force.meta.valid
+        hand.get_force("xyz", timeout=2)
+        force = runtime.get_snapshot().force
+        assert force.meta.connection_generation == reopened.connection_generation
+        assert force.meta.sequence == first.force.meta.sequence
+
+
+def test_native_snapshot_checks_each_field_even_at_the_same_sequence(native_o30_hand):
+    with closing(native_o30_hand(YuanChuScript()).open()) as hand:
+        runtime = hand._runtime
+        hand.get_force("xyz", "t", timeout=2)
+        first = runtime.get_snapshot()
+        hand.get_angles(timeout=1)
+        # A filtered wait can carry another plan with the same enclosing meta.
+        data = runtime._device.snapshot()
+        xyz = next(field for field in data["force"]["fields"] if field[0] == "xyz")
+        data["force"]["fields"] = [xyz]
+        filtered = runtime._project_snapshot(data, filtered=True)
+        assert filtered.force.meta == first.force.meta
+        assert filtered.force.field("t") is None
+        # A filtered result never replaces the last published inputs.
+        assert runtime.get_snapshot().force is first.force
+
+
+@pytest.mark.parametrize("change", ["stamp", "query", "identity"])
+def test_native_snapshot_compares_more_than_sample_meta(
+    native_o30_hand, monkeypatch, change
+):
+    with closing(native_o30_hand(YuanChuScript()).open()) as hand:
+        runtime = hand._runtime
+        hand.get_force("xyz", timeout=2)
+        first = runtime.get_snapshot()
+        hand.get_angles(timeout=1)
+        data = runtime._device.snapshot()
+        fields = data["force"]["fields"]
+        xyz = fields[0]
+        assert xyz[0] == "xyz"
+        if change == "identity":
+            data["device_info"]["hop_fields"]["application_version"] = (
+                b"1.2.1\x00\x00\x00",
+                "1.2.1",
+            )
+        elif change == "query":
+            fields[0] = (*xyz[:-1], "force_xyz")
+        else:
+            seq, stamp, *rest = xyz[6]
+            fields[0] = (*xyz[:6], (seq, stamp - 1, *rest), *xyz[7:])
+        with monkeypatch.context() as patch:
+            patch.setattr(_native.HandRuntime, "snapshot", lambda *_: data)
+            updated = runtime.get_snapshot()
+        assert updated.device_info.meta == first.device_info.meta
+        assert updated.force.meta == first.force.meta
+        if change == "identity":
+            assert updated.device_info.firmware_version.text == "1.2.1"
+        elif change == "query":
+            assert updated.force.field("xyz").query_channel == "force_xyz"
+        else:
+            assert (
+                updated.force.field("xyz").meta.collected_at_ns
+                == first.force.field("xyz").meta.collected_at_ns - 1
+            )
+
+
 @pytest.mark.parametrize("transition", ("read", "recover", "reopen", "close"))
 def test_native_snapshot_cannot_restore_stale_data(monkeypatch, transition):
     channel = "snapshot-generation-" + uuid4().hex

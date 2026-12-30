@@ -190,6 +190,14 @@ def try_cpp_runtime(
     )
 
 
+def _valid_for_generation(sample, generation):
+    return (
+        sample is not None
+        and sample.meta.valid
+        and sample.meta.connection_generation == generation
+    )
+
+
 class CppRuntime:
     """Connection ownership and API projections; no protocol or polling worker."""
 
@@ -215,6 +223,7 @@ class CppRuntime:
         self._fault_profile = None
         self._profile_generation = None
         self._snapshot = initial
+        self._snapshot_inputs = None
         self._health = initial_health
         self._collection_clock = clock
         self._clock = ClockProjection(clock=clock)
@@ -371,6 +380,7 @@ class CppRuntime:
             self._device = None
             self._profile = self._declared
             self._profile_generation = None
+            self._snapshot_inputs = None
             self._snapshot_lock.release()
 
     def _require(self, operation):
@@ -648,18 +658,51 @@ class CppRuntime:
             and self._device.is_open
         ):
             self._refresh_profile(generation)
-        values = {
-            key: self._sample(TelemetrySemantic(key), value)
-            for key, value in data.items()
-            if key not in {"device_info", "captured", "revision", "generation"}
-        }
-        return HandSnapshot(
+        # The binding returns private copies. Retain only the last published
+        # inputs, under _snapshot_lock, and compare the entire native evidence:
+        # a force sequence alone does not identify the field plan or its stamps.
+        old_identity = old_force = None
+        if self._snapshot_inputs is not None:
+            clock, profile, old_identity, old_force = self._snapshot_inputs
+            if (
+                clock is not self._clock
+                or profile is not self._profile
+                or generation != previous.connection_generation
+            ):
+                old_identity = old_force = None
+        values = {}
+        for key, value in data.items():
+            if key in {"device_info", "captured", "revision", "generation"}:
+                continue
+            if key == "force" and old_force is not None and value == old_force:
+                values[key] = previous.force
+            else:
+                values[key] = self._sample(TelemetrySemantic(key), value)
+        if identity is not None:
+            values["device_info"] = (
+                previous.device_info
+                if identity == old_identity
+                else self._identity(identity)
+            )
+        result = HandSnapshot(
             self._clock.clock_time(data["captured"]) or 0.0,
             revision,
             generation,
-            device_info=self._identity(identity) if identity is not None else None,
             **values,
         )
+        if not filtered:
+            tactile = result.force
+            valid_info = _valid_for_generation(result.device_info, generation)
+            valid_force = _valid_for_generation(tactile, generation) and all(
+                _valid_for_generation(field, generation) for field in tactile.fields
+            )
+            self._snapshot_inputs = (
+                self._clock,
+                self._profile,
+                identity if valid_info else None,
+                data.get("force") if valid_force else None,
+            )
+        return result
 
     def get_snapshot(self, *, until=None):
         device = self._device
