@@ -12,7 +12,16 @@ python -m pip show linkerbot-hand linkerbot-transport
 
 此命令更新到与当前 Python 环境兼容的最新已发布版 SDK，按需更新 Transport，不会获取仅存在于 Git 中的改动。更新后重启使用 SDK 的程序。
 
-Hand 2.1 需要 Transport >=2.1.0,<3，升级前请更新旧版本约束。同一环境如还安装了 `linkerbot-arm`，请一起更新到兼容的版本，或使用独立环境。也可按[本地 wheel 安装说明](./quick-start.md#local-wheels)操作。
+Hand 2.1.1 需要 Transport >=2.1.1,<3，升级前请更新旧版本约束。同一环境如还安装了 `linkerbot-arm`，请一起更新到兼容的版本，或使用独立环境。也可按[本地 wheel 安装说明](./quick-start.md#local-wheels)操作。
+
+Hand 与 Transport 的 2.1.0 和 2.1.1 不可混用。用 pip 正常安装 `linkerbot-hand==2.1.1` 会一并升级 Transport 2.1.0；显式锁定旧版 Transport 会导致依赖冲突。旧 Hand 2.1.0 的发布信息无法排除新版原生扩展，请勿单独升级 Transport。原配置中如有 `o30_tactile_batch_reads` 请移除；HOP 现在按设备上报的布局读取触觉页。
+
+如需回退，请同时安装两个旧版本：
+
+```bash
+python -m pip install "linkerbot-hand==2.1.0" "linkerbot-transport==2.1.0"
+python -m pip check
+```
 
 ## 更新源码安装
 
@@ -84,4 +93,4 @@ print(hand.get_snapshot().fault_statuses)
 
 `get_faults()` 名称保留；返回值和快照使用 `fault_statuses`，不再公开故障 raw 与包含原值的 `.statuses`，旧型号专用原始故障类型不再从公共包导出。某关节的空元组表示已解码且无故障；`unknown_fault` 表示保留位被置位；`unknown_status` 表示该型号没有可靠位定义，不能将未知状态当作正常。可使用 `describe_fault(code)` 查询中文含义。
 
-L30 按舵机位定义解码：bit0 电压、bit1 磁编码、bit2 温度、bit3 电流、bit5 负载，bit4/6/7 保留。L20 按每个有效返回通道解码，bit7 至 bit0 分别为电机通信异常、软件判断过流、过温、电机自检异常、电机电压异常、失速、过流、堵转；协议英文名 `soft_rotor_lock` 对应“软件判断过流”。L6、O6、L20Lite、O30 保留各自协议定义。
+L30 按舵机位定义解码：bit0 电压、bit1 磁编码、bit2 温度、bit3 电流、bit5 负载，bit4/6/7 保留。L20 按每个有效返回通道解码，bit7 至 bit0 分别为电机通信异常、软件判断过流、过温、电机自检异常、电机电压异常、失速、过流、电机受力停止；`motor_rotor_lock` 对应“电机受力停止”，`soft_rotor_lock` 对应“软件判断过流”。L6、O6、L20Lite、O30 保留各自协议定义。

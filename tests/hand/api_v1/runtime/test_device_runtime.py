@@ -29,6 +29,7 @@ def test_constructor_is_zero_io_and_open_verifies_identity_and_baseline() -> Non
     assert not hand._get_profile().identity.verified
     initial_angles = hand.get_snapshot().angles
     assert initial_angles is None
+    assert hand.get_cached_angles() is None
 
     hand.open()
     try:
@@ -38,9 +39,11 @@ def test_constructor_is_zero_io_and_open_verifies_identity_and_baseline() -> Non
         assert snapshot.device_info is not None
         assert snapshot.device_info.serial_number == "FAKE-L6-0001"
         assert snapshot.angles is not None
+        assert hand.get_cached_angles() == snapshot.angles
         assert state.query_log == [TelemetrySemantic.ANGLES]
     finally:
         hand.close()
+    assert hand.get_cached_angles() is None
 
 
 def test_one_runtime_consumes_multiple_exact_routes_from_one_subscription() -> None:

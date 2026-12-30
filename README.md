@@ -1,6 +1,6 @@
 # Quick Start
 
-English | [简体中文](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/2.1.0/README_zh.md)
+English | [简体中文](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/2.1.1/README_zh.md)
 
 ## 1. Install from PyPI
 
@@ -12,7 +12,7 @@ python -m pip install --upgrade linkerbot-hand
 
 This installs the released SDK, `linkerbot-transport` and the Python dependencies for CAN, CAN FD and RS485. Keep using `import linkerbot_hand`. In 2.x, a matching Transport wheel includes the C++ extension, so you do not need a compiler or a separate C++ SDK.
 
-Hand 2.1.0 requires a full Transport wheel (>=2.1.0,<3). To install from local files, use the [matching wheels](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/quick-start.md#local-wheels).
+Hand 2.1.1 requires a full Transport wheel (>=2.1.1,<3). Upgrading Hand with pip also upgrades Transport 2.1.0. Do not mix 2.1.0 and 2.1.1 packages. To install from local files, use the [matching wheels](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/quick-start.md#local-wheels).
 
 For virtual environment setup on Linux or Windows, see [Quick Start](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/quick-start.md). For SDK development, see [Installing from source](https://github.com/linker-bot/linkerbot-hand-python-sdk/blob/main/docs/en/src/reference/source-install.md).
 

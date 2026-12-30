@@ -1157,6 +1157,7 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
         assert snapshot.stall_thresholds is None
         assert snapshot.stall_hold_currents is not None
         assert snapshot.stall_hold_currents.raw == (13,) * 20
+        assert hand.get_stall_thresholds(timeout=0.2).raw == (12,) * 20
 
         command_count = len(transport.script.command_messages)
         raw_angles = hand.set_angles((25,) * 20)
@@ -1178,7 +1179,6 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
             hand.get_torques,
             hand.get_torques_limits,
             hand.get_motion_times,
-            hand.get_stall_thresholds,
         ):
             with pytest.raises(UnsupportedOperationError):
                 getter(timeout=0.2)
@@ -1186,7 +1186,6 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
             hand.set_accelerations,
             hand.set_torques_limits,
             hand.set_motion_times,
-            hand.set_stall_thresholds,
         ):
             with pytest.raises(UnsupportedOperationError):
                 setter((1,) * 20)
@@ -1194,6 +1193,7 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
         commands = (
             (hand.set_speeds, (60,) * 20),
             (hand.set_stall_detection_times, (64,) * 20),
+            (hand.set_stall_thresholds, (65,) * 20),
             (hand.set_stall_hold_currents, (66,) * 20),
         )
         for setter, values in commands:
@@ -1207,6 +1207,7 @@ def test_o30_profile_exposes_acknowledged_raw_control_and_telemetry() -> None:
             native_sample(configured).meta.origin is DataOrigin.DEVICE_CONFIG_RESPONSE
         )
         assert hand.get_stall_detection_times(timeout=0.2).raw == (64,) * 20
+        assert hand.get_stall_thresholds(timeout=0.2).raw == (65,) * 20
         assert hand.get_stall_hold_currents(timeout=0.2).raw == (66,) * 20
         assert hand.get_currents(timeout=0.2).raw == tuple(range(80, 100))
         assert hand.get_temperatures(timeout=0.2).raw == tuple(range(25, 45))

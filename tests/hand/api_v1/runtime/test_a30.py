@@ -810,7 +810,14 @@ def test_fns_compatibility_uses_descriptor_resultant(native_hand_link, classic):
             for i in range(1, 6)
         )
         assert all(sensor.fields == ("fns", "fn") for sensor in info.values())
+        script.sent_messages.clear()
         sample = hand.get_force("fn", "fns", timeout=3)
+        if not classic:
+            assert [msg.data for msg in script.sent_messages] == [
+                request
+                for finger in range(1, 6)
+                for request in (bytes((0x31, 0x6E, 1, finger)), b"\x32\x00\x48")
+            ]
         assert sample.fns.raw == tuple((1000 + i,) for i in range(1, 6))
         assert sample.fn.raw == tuple(
             tuple((finger * 10 + index) & 0xFF for index in range(70))
@@ -824,14 +831,11 @@ class MissingSensorTail(A30DeviceScript):
     drop = False
 
     def _read(self, main_index, sub_index, length, *, rts):
-        if (
-            self.drop
-            and main_index == 0x32
-            and self.selected_sensor == 3
-            and sub_index >= 61
-        ):
-            return ()
-        return super()._read(main_index, sub_index, length, rts=rts)
+        replies = super()._read(main_index, sub_index, length, rts=rts)
+        if self.drop and main_index == 0x32 and self.selected_sensor == 3:
+            # Drop the same tail on a multi-frame FD read and a classic range.
+            return tuple(reply for reply in replies if reply.data[1] < 61)
+        return replies
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["fd", "classic"])

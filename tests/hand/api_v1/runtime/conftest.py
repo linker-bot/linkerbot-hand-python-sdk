@@ -74,7 +74,7 @@ def native_o30_hand(native_hand_link):
 
     from .o30_classic_fake import ClassicO30Transport
 
-    def make(script, classic=False, side=HandSide.RIGHT, *, batch=True):
+    def make(script, classic=False, side=HandSide.RIGHT):
         transport = native_hand_link(
             script, classic_peer=ClassicO30Transport(script) if classic else None
         )
@@ -83,7 +83,6 @@ def native_o30_hand(native_hand_link):
             side=side,
             transport=transport,
             config=DeviceConfig(
-                o30_tactile_batch_reads=batch,
                 hop_transport=TransportKind.CAN if classic else TransportKind.CAN_FD,
             ),
         )

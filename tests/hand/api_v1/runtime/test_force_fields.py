@@ -141,11 +141,11 @@ def test_o30_queries_both_normal_fields_and_learns_descriptors():
         second = hand.get_force("fn", "fns", timeout=1)
         requests = script.sent_messages[count:]
         assert second.fn is not None and second.fns is not None
-        # Metadata is cached; each selection is checked again after its data.
-        assert [m.data for m in requests if m.data[0] == 0x31] == [
+        # Fn and FnS share one 72-byte read per finger, split only on reply.
+        assert [m.data for m in requests] == [
             msg
             for finger in range(1, 6)
-            for msg in (bytes((0x31, 0x6E, 1, finger)), b"\x31\x6e\x01")
+            for msg in (bytes((0x31, 0x6E, 1, finger)), b"\x32\x00\x48")
         ]
         count = len(script.sent_messages)
         for _ in range(10):

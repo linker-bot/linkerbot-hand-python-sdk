@@ -400,7 +400,10 @@ def test_o30_stall_contract_maps_only_installed_channels() -> None:
     assert capabilities.operations.read_stall_protection
     assert capabilities.operations.write_stall_protection
     assert stall.detection_time.raw_encoding == "u8_v25_object"
-    assert stall.threshold is None
+    assert stall.threshold is not None
+    assert stall.threshold.raw_encoding == "u8_v25_object"
+    assert stall.threshold.raw_range.minimum == 0
+    assert stall.threshold.raw_range.maximum == 255
     assert stall.hold_current.raw_encoding == "u8_v25_object"
 
 

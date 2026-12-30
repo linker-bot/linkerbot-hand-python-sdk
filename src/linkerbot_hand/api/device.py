@@ -81,6 +81,29 @@ class HandDevice(_DeviceCore):
         super().open()
         return self
 
+    def get_cached_angles(self) -> AngleSample | None:
+        """Return fresh measured angles without I/O, or None if unavailable.
+
+        This only projects the angle channel. As with get_snapshot(), reading
+        twice may return the same sequence and never starts polling.
+        """
+        epoch = self._closing
+        runtime = self._runtime
+        if runtime is None or epoch.is_set():
+            return None
+        profile = self._get_profile()
+        sample = runtime.get_cached_angles()
+        if (
+            sample is None
+            or not sample.meta.valid
+            or epoch.is_set()
+            or self._closing is not epoch
+            or runtime is not self._runtime
+            or profile is not self._get_profile()
+        ):
+            return None
+        return project_validated_angles(sample, profile)
+
     def wait_for_snapshot(
         self,
         previous: HandSnapshot,
@@ -109,6 +132,15 @@ class HandDevice(_DeviceCore):
         """Submit exact protocol angle values without direction conversion."""
 
         return self._submit_raw(CommandSemantic.ANGLES, values, operation="set_angles")
+
+    def _echo_angles(self, sample: AngleSample) -> CommandHandle:
+        """Revalidate the target and reject a reconnect since acquisition."""
+        return self._submit_raw(
+            CommandSemantic.ANGLES,
+            sample.raw,
+            operation="set_angles",
+            expected_generation=sample._source.meta.connection_generation,
+        )
 
     def set_percent_angles(self, values: Iterable[RawNumber]) -> CommandHandle:
         """Submit strict ``0..100`` angles using fixed capability mappings."""
@@ -212,7 +244,7 @@ class HandDevice(_DeviceCore):
         )
 
     def set_stall_hold_torques(self, values: Iterable[RawNumber]) -> CommandHandle:
-        """Set L6 RS485 raw output torque after a detected stall (not current)."""
+        """Set L6 RS485 stall hold current in raw counts via its legacy API name."""
         return self._submit_raw(
             CommandSemantic.STALL_HOLD_TORQUES,
             values,
@@ -220,7 +252,7 @@ class HandDevice(_DeviceCore):
         )
 
     def get_stall_hold_torques(self, timeout: float) -> StallHoldTorqueSample:
-        """Read configured raw output torques after a detected stall."""
+        """Read L6 RS485 stall hold current settings, not measured current."""
         return self._read(
             TelemetrySemantic.STALL_HOLD_TORQUES,
             timeout,
@@ -469,11 +501,14 @@ class HandDevice(_DeviceCore):
         ``timeout`` covers queueing and all reads. On L20Lite the default read
         retains the matrix if the optional FnS query times out or is unsupported.
         Explicit field requests still require every requested field. A complete
-        round is not a hardware latch.
+        round is not a hardware latch. HOP CAN FD requests each populated
+        data page once after the finger selection is acknowledged. Do not
+        change the selected finger from another controller during a read.
         """
         deadline = monotonic() + _coerce_timeout(timeout)
         for name in fields:
             validate_force_field(name)
+        self._require_hop_tactile_pages("get_force")
         reader = getattr(self._runtime, "_read_native_force", None)
         if reader is None:
             requested, result = self._read_force_channels(fields, deadline)
@@ -691,7 +726,7 @@ class HandDevice(_DeviceCore):
         self,
         values: Iterable[RawNumber],
     ) -> CommandHandle:
-        """Submit raw stall-threshold configuration values."""
+        """Submit raw stall thresholds; O30 requires twenty integers in 0..255."""
 
         return self._submit_raw(
             CommandSemantic.STALL_THRESHOLDS,
@@ -700,7 +735,10 @@ class HandDevice(_DeviceCore):
         )
 
     def get_stall_thresholds(self, timeout: float) -> StallThresholdSample:
-        """Read raw stall threshold; L20Lite returns the last complete response."""
+        """Read configured thresholds; O30 queries twenty raw values.
+
+        L20Lite returns the last complete command response instead.
+        """
 
         return self._read(
             TelemetrySemantic.STALL_THRESHOLDS,

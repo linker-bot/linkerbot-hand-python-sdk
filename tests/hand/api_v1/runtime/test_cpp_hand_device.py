@@ -47,6 +47,137 @@ from .test_native_can import _virtual_peer
 from .test_o30_yuanchu_force import YuanChuScript
 
 
+def test_native_snapshot_reuses_unchanged_evidence_only_until_reopen(native_o30_hand):
+    with closing(native_o30_hand(YuanChuScript()).open()) as hand:
+        runtime = hand._runtime
+        hand.get_force("xyz", "t", timeout=2)
+        first = runtime.get_snapshot()
+        hand.get_angles(timeout=1)
+        updated = runtime.get_snapshot()
+        assert updated.snapshot_sequence > first.snapshot_sequence
+        assert updated.angles.meta.valid
+        assert updated.device_info is first.device_info
+        assert updated.force is first.force
+
+        hand.get_device_info(timeout=1)
+        hand.get_force("xyz", "t", timeout=2)
+        refreshed = runtime.get_snapshot()
+        assert refreshed.device_info.meta.sequence > first.device_info.meta.sequence
+        assert refreshed.force.meta.sequence > first.force.meta.sequence
+        assert refreshed.force.field("xyz").raw == first.force.field("xyz").raw
+
+        hand.close()
+        closed = runtime.get_snapshot()
+        assert not closed.device_info.meta.valid
+        assert not closed.force.meta.valid
+        hand.open()
+        reopened = runtime.get_snapshot()
+        assert reopened.connection_generation > first.connection_generation
+        assert (
+            reopened.device_info.meta.connection_generation
+            == reopened.connection_generation
+        )
+        assert not reopened.force.meta.valid
+        hand.get_force("xyz", timeout=2)
+        force = runtime.get_snapshot().force
+        assert force.meta.connection_generation == reopened.connection_generation
+        assert force.meta.sequence == first.force.meta.sequence
+
+
+def test_native_snapshot_checks_each_field_even_at_the_same_sequence(native_o30_hand):
+    with closing(native_o30_hand(YuanChuScript()).open()) as hand:
+        runtime = hand._runtime
+        hand.get_force("xyz", "t", timeout=2)
+        first = runtime.get_snapshot()
+        hand.get_angles(timeout=1)
+        # A filtered wait can carry another plan with the same enclosing meta.
+        data = runtime._device.snapshot()
+        xyz = next(field for field in data["force"]["fields"] if field[0] == "xyz")
+        data["force"]["fields"] = [xyz]
+        filtered = runtime._project_snapshot(data, filtered=True)
+        assert filtered.force.meta == first.force.meta
+        assert filtered.force.field("t") is None
+        # A filtered result never replaces the last published inputs.
+        assert runtime.get_snapshot().force is first.force
+
+
+@pytest.mark.parametrize("change", ["stamp", "query", "identity"])
+def test_native_snapshot_compares_more_than_sample_meta(
+    native_o30_hand, monkeypatch, change
+):
+    with closing(native_o30_hand(YuanChuScript()).open()) as hand:
+        runtime = hand._runtime
+        hand.get_force("xyz", timeout=2)
+        first = runtime.get_snapshot()
+        hand.get_angles(timeout=1)
+        data = runtime._device.snapshot()
+        fields = data["force"]["fields"]
+        xyz = fields[0]
+        assert xyz[0] == "xyz"
+        if change == "identity":
+            data["device_info"]["hop_fields"]["application_version"] = (
+                b"1.2.1\x00\x00\x00",
+                "1.2.1",
+            )
+        elif change == "query":
+            fields[0] = (*xyz[:-1], "force_xyz")
+        else:
+            seq, stamp, *rest = xyz[6]
+            fields[0] = (*xyz[:6], (seq, stamp - 1, *rest), *xyz[7:])
+        with monkeypatch.context() as patch:
+            patch.setattr(_native.HandRuntime, "snapshot", lambda *_: data)
+            updated = runtime.get_snapshot()
+        assert updated.device_info.meta == first.device_info.meta
+        assert updated.force.meta == first.force.meta
+        if change == "identity":
+            assert updated.device_info.firmware_version.text == "1.2.1"
+        elif change == "query":
+            assert updated.force.field("xyz").query_channel == "force_xyz"
+        else:
+            assert (
+                updated.force.field("xyz").meta.collected_at_ns
+                == first.force.field("xyz").meta.collected_at_ns - 1
+            )
+
+
+def test_cached_angles_are_fresh_local_and_bound_to_one_connection(monkeypatch):
+    channel = "cached-angles-" + uuid4().hex
+    script = make_script("L6", HandSide.LEFT)
+    hand = HandDevice(
+        model="L6", side="left", transport=CANTransport(channel, "virtual")
+    )
+    assert hand.get_cached_angles() is None
+    with (
+        _virtual_peer(channel, monkeypatch, ScriptedClassicCANTransport(script)),
+        closing(hand.open()),
+    ):
+        assert hand.get_cached_angles() == hand.get_snapshot().angles
+        measured = hand.get_angles(timeout=1)
+        before = tuple(script.sent_payloads)
+        sample = hand.get_cached_angles()
+        assert sample == measured
+        assert sample == hand.get_cached_angles()
+        generation = hand.get_snapshot().connection_generation
+        with monkeypatch.context() as no_read:
+            no_read.setattr(
+                _native.HandRuntime,
+                "snapshot",
+                lambda *_: pytest.fail("extra snapshot"),
+            )
+            assert hand._profile_for_generation(generation) is hand._get_profile()
+        assert hand._profile_for_generation(generation + 1) is None
+        with monkeypatch.context() as advance:
+            now = _native.now()
+            advance.setattr(_native, "now", lambda: now + 60)
+            assert hand.get_cached_angles() is None
+        assert tuple(script.sent_payloads) == before
+        hand.recover(timeout=2)
+        assert hand.get_cached_angles() == hand.get_snapshot().angles
+        with pytest.raises(ClosedError):
+            hand._echo_angles(sample)
+    assert hand.get_cached_angles() is None
+
+
 @pytest.mark.parametrize("transition", ("read", "recover", "reopen", "close"))
 def test_native_snapshot_cannot_restore_stale_data(monkeypatch, transition):
     channel = "snapshot-generation-" + uuid4().hex
@@ -405,10 +536,8 @@ def test_builtin_hop_absent_sensors_disable_force_without_retry(model):
         assert hand.get_health().connected
 
 
-@pytest.mark.parametrize(
-    ("batch", "brs", "reads"), [(True, True, 5), (False, False, 20)]
-)
-def test_builtin_o30_fd_batches_and_projects_xyz(batch, brs, reads):
+@pytest.mark.parametrize("brs", [True, False])
+def test_builtin_o30_fd_batches_and_projects_xyz(brs):
     script = YuanChuScript()
     with (
         _fd_bus([CANRouteKey(script.request_id, False)], script.respond) as (
@@ -420,7 +549,7 @@ def test_builtin_o30_fd_batches_and_projects_xyz(batch, brs, reads):
                 model="O30",
                 side="right",
                 transport=transport,
-                config=DeviceConfig(o30_tactile_batch_reads=batch, hop_brs=brs),
+                config=DeviceConfig(hop_brs=brs),
             ).open()
         ) as hand,
     ):
@@ -434,7 +563,7 @@ def test_builtin_o30_fd_batches_and_projects_xyz(batch, brs, reads):
         assert sense.xyz.raw[0][0] == (-28, -27, -26)
         assert sense.t.raw[4] == (-5,)
         data = [m for m in wire if m.data[0] == 0x32]
-        assert len(data) == reads
+        assert [tuple(m.data) for m in data] == [(0x32, 0, 241)] * 5
         assert all(bool(m.frame_type & 0x08) == brs for m in data)
 
 
@@ -759,6 +888,19 @@ def test_incompatible_native_wheel_is_rejected_before_open(monkeypatch, missing)
             assert not wire
         with closing(hand.open()):
             assert hand.get_angles(timeout=1).raw
+
+
+def test_older_transport_only_blocks_hop_tactile_reads(monkeypatch, native_o30_hand):
+    script = YuanChuScript()
+    monkeypatch.delattr(_native, "hand_hop_tactile_pages")
+    with closing(native_o30_hand(script).open()) as hand:
+        assert hand.get_angles(timeout=1).raw
+        before = len(script.sent_messages)
+        with pytest.raises(LifecycleError, match="matching linkerbot-transport"):
+            hand.get_force()
+        with pytest.raises(LifecycleError, match="matching linkerbot-transport"):
+            hand.start_polling(PollingPlan(force_xyz_hz=10))
+        assert len(script.sent_messages) == before
 
 
 def test_close_fences_a_late_native_open():

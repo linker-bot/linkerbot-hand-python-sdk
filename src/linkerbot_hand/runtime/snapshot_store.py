@@ -373,6 +373,24 @@ class SnapshotStore:
         with self._lock:
             return getattr(self._current.snapshot, SAMPLE_ATTRIBUTES[semantic])
 
+    def fresh_angles(self, monotonic_now: float) -> _RawVectorSample | None:
+        """Read the angle and its collection time from the same cache revision."""
+        semantic = TelemetrySemantic.ANGLES
+        with self._lock:
+            state = self._current
+            sample = state.snapshot.angles
+            stamp = state.collected_monotonic.get(semantic)
+            channel = state.capabilities.telemetry_channel(semantic)
+            if (
+                sample is None
+                or sample.meta.connection_generation != state.generation
+                or stamp is None
+                or channel is None
+                or monotonic_now - stamp > channel.stale_after_s
+            ):
+                return None
+            return sample
+
     def sequence(self, semantic: TelemetrySemantic) -> int:
         """Return the current generation's channel sequence."""
 

@@ -1,4 +1,4 @@
-"""Descriptor-driven HOP HOP 0.0.4 tactile sensor transactions."""
+"""Descriptor-driven HOP 0.0.4 tactile sensor transactions."""
 
 from __future__ import annotations
 
@@ -148,8 +148,8 @@ def sensor_data_chunks(
 ) -> tuple[tuple[int, int, int], ...]:
     """Split read requests at 255-byte object pages, not response boundaries.
 
-    Keep the legacy 61-byte requests by default. A verified FD sensor can use
-    a larger request; its response still arrives in at most 61-byte fragments.
+    This helper defaults to 61-byte chunks. HOP CAN FD acquisition requests
+    one page at a time; each response fragment carries at most 61 data bytes.
     """
 
     if type(total_data_length) is not int or not (
@@ -182,7 +182,6 @@ def tactile_transaction(
     addressing: HOPAddressing,
     *,
     metadata_cache: dict[int, TactileSensorMetadata],
-    batch_reads: bool = False,
     metadata_only: bool = False,
     replay_discovery: bool = False,
 ) -> ProtocolTransaction:
@@ -192,14 +191,12 @@ def tactile_transaction(
     if telemetry is None or not telemetry.device_queried:
         raise UnsupportedOperationError("HOP has no active tactile query")
     if len(metadata_cache) == len(SENSOR_NAMES) and not replay_discovery:
-        first = _data_transaction(metadata_cache, addressing, batch_reads)
+        first = _data_transaction(metadata_cache, addressing)
     else:
         reader = fd.HOPSensorDiscovery(
             addressing.can_fd, capabilities.identity.firmware == "1.0.0"
         )
-        first = _discover(
-            reader, metadata_cache, addressing, batch_reads, metadata_only
-        )
+        first = _discover(reader, metadata_cache, addressing, metadata_only)
     return replace(first, firmware_optional=True)
 
 
@@ -217,7 +214,7 @@ def _metadata(index, sensor_type, unit, *fields):
     )
 
 
-def _discover(reader, cache, addressing, batch_reads, metadata_only):
+def _discover(reader, cache, addressing, metadata_only):
     request, last, repeated_type = reader.stage()
 
     def offer(data):
@@ -233,8 +230,8 @@ def _discover(reader, cache, addressing, batch_reads, metadata_only):
 
     def following():
         if last:
-            return _data_transaction(cache, addressing, batch_reads)
-        return _discover(reader, cache, addressing, batch_reads, metadata_only)
+            return _data_transaction(cache, addressing)
+        return _discover(reader, cache, addressing, metadata_only)
 
     return _sensor_stage(
         request,
@@ -245,14 +242,14 @@ def _discover(reader, cache, addressing, batch_reads, metadata_only):
     )
 
 
-def _round(sensors, batch_fd):
+def _round(sensors, can_fd):
     if any(s.valid_data_position_mode for s in sensors):
         raise ProtocolError("HOP sensor is in validity-mask mode, not measurement mode")
     return fd.HOPSensorRound(
         tuple(
             (s.sensor_type, s.total_data_length if s.available else 0) for s in sensors
         ),
-        batch_fd,
+        can_fd,
     )
 
 
@@ -271,22 +268,22 @@ def _sample(sensors, payloads):
 
 
 @lru_cache(maxsize=16)
-def _poll_round(sensors, batch_fd):
+def _poll_round(sensors, can_fd):
     # Only collect() uses this immutable plan. Explicit transactions need
     # their own offer() state and are never shared across readers.
-    return _round(sensors, batch_fd)
+    return _round(sensors, can_fd)
 
 
-def sensor_poll_sample(sensors, batch_fd, ranges):
+def sensor_poll_sample(sensors, can_fd, ranges):
     try:
-        return _sample(sensors, _poll_round(sensors, batch_fd).collect(ranges))
+        return _sample(sensors, _poll_round(sensors, can_fd).collect(ranges))
     except (ValueError, RuntimeError) as error:
         raise ProtocolError(str(error)) from error
 
 
-def _data_transaction(metadata, addressing, batch_reads):
+def _data_transaction(metadata, addressing):
     sensors = tuple(metadata[i] for i in range(1, 6))
-    reader = _round(sensors, batch_reads and addressing.can_fd)
+    reader = _round(sensors, addressing.can_fd)
     requests = reader.requests()
     if not requests:
         raise UnsupportedFirmwareError("HOP reports no available fingertip sensors")

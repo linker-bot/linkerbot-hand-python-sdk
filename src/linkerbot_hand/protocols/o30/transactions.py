@@ -25,7 +25,6 @@ class O30ProtocolBackend(HOPBackend):
         request_id: int | None = None,
         brs: bool = False,
         can_fd: bool = True,
-        tactile_batch_reads: bool = True,
     ) -> None:
         super().__init__(
             side,
@@ -34,7 +33,6 @@ class O30ProtocolBackend(HOPBackend):
             else request_id,
             brs=brs,
             can_fd=can_fd,
-            tactile_batch_reads=tactile_batch_reads,
         )
 
     def command_transaction(

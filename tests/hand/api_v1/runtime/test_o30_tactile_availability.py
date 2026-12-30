@@ -82,8 +82,7 @@ def test_partial_sensor_absence_preserves_identities_and_reuses_metadata():
         assert hand.get_force(timeout=1).meta.sequence > sample.meta.sequence
         warm_requests = script.sent_messages[count:]
         assert not any(
-            msg.data[0] == 0x31 and len(msg.data) == 3 and msg.data[1:] != b"\x6e\x01"
-            for msg in warm_requests
+            msg.data[0] == 0x31 and len(msg.data) == 3 for msg in warm_requests
         )
         selected = [
             msg.data[3]
@@ -126,6 +125,13 @@ def test_three_pages_reassemble_into_exact_original_bytes():
     try:
         sample = hand.get_force(timeout=2)
         assert sample.fn.raw[0] == tuple(index % 251 for index in range(765))
+        reads = [
+            tuple(m.data)
+            for m in script.sent_messages
+            if m.data[0] in (0x32, 0x33, 0x34)
+        ]
+        # The unknown type has three active fingers with three pages each.
+        assert reads == [(0x32, 0, 255), (0x33, 0, 255), (0x34, 0, 255)] * 3
     finally:
         hand.close()
 

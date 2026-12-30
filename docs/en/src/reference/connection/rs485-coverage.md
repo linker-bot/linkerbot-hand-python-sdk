@@ -10,7 +10,7 @@ Device RS485 baudrate changes are unsupported on all three profiles. `set_modbus
 
 - FC04 inputs 0..35: angle, torque, measured speed, temperature, full uint16 errors, and current in six-word groups already have public getters. **Current was already implemented and was rechecked on hardware.**
 - FC03/FC16 holding 0..17: angle/torque/speed settings. Added configured angle/torque getters; configured speed reading existed. Holding 18..29 stall threshold/time reading and writing existed; time 0 disables protection and physical time units are undocumented.
-- Added holding 30..35 via `set_stall_hold_torques/get_stall_hold_torques`, six raw 0..255 values. Stall output torque remains distinct from unsupported hold current.
+- Holding registers 30..35: stall hold current, six raw counts in 0..255. Read and write via the legacy `get_stall_hold_torques` / `set_stall_hold_torques` names. Input registers at the same addresses return measured current.
 - Holding 36 selects tactile sensors; inputs 56/57 report selection/geometry and cells start at 58. The sheet's end address 122 contradicts 12×6; firmware 2.4.5 supports all 72 cells through 129, covered by SDK/emulator/hardware reads.
 - Inputs 154..163 decode DOF, structural revision, serial components, side at 159, firmware and PCB revision. Added named fields and provisional layout recognition; no globally unique product code is inferred.
 - Clearing, saving, calibration, address changes and baud changes remain unsupported because they are undefined or explicitly unavailable in this protocol.

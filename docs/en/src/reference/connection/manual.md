@@ -182,6 +182,7 @@ not reopen the channel or close a connection still leased by another device.
 - Waiting for configuration access counts toward both active read and configuration write timeouts. Expiry before admission sends no frame for that operation.
 - If CAN recovery fails, call `close()` on the same hand. It releases the replacement endpoint even if the original exception is retained for logging.
 - Repeated `get_snapshot()` calls for an unchanged connection and revision reuse the tactile projection. Read current sample ages and connection state from `get_health()`.
+- `get_cached_angles()`: Return fresh measured angles from the current connection without sending a request. Returns None when unavailable or stale. Repeated reads may have the same sequence.
 - `wait_for_snapshot(previous, timeout)` includes contention for the native result and public view in its wait budget. On timeout it can return the last published snapshot unchanged. Compare the generation and sequence before treating it as new.
 
 [Back to overview](../README.md)

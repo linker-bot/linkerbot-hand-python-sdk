@@ -98,11 +98,6 @@ class DeviceConfig:
     an explicit ``hop_request_id``; no side-based ID default is assumed.
     ``o30_request_id`` is retained as a compatible O30-only alias.
 
-    ``o30_tactile_batch_reads`` enables one read per YuanChu (241-byte) or HWK
-    (78-byte) finger on O30 CAN FD. Set false before opening to use legacy
-    61-byte read requests. Responses still arrive in at most 61-byte fragments.
-    Other sensor layouts, models and classic CAN keep their original framing.
-
     ``identity_timeout_s`` bounds each identity response stage after its request
     batch has been sent, including every stage of L30/O30 identity chains.
     ``transaction_timeout_s=None`` keeps ordinary protocol response windows;
@@ -140,7 +135,6 @@ class DeviceConfig:
     hop_request_id: int | None = None
     hop_brs: bool = False
     hop_transport: TransportKind = TransportKind.CAN_FD
-    o30_tactile_batch_reads: bool = True
     modbus_slave_id: int = 1
     modbus_matrix_size: tuple[int, int] | None = None
 
@@ -160,8 +154,6 @@ class DeviceConfig:
             raise ValidationError(
                 "modbus_matrix_size must be (rows, columns) within 1..15, at most 96 cells"
             )
-        if type(self.o30_tactile_batch_reads) is not bool:
-            raise ValidationError("o30_tactile_batch_reads must be bool")
         if self.hop_transport not in (
             TransportKind.CAN,
             TransportKind.CAN_FD,

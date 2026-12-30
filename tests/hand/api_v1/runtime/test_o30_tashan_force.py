@@ -104,7 +104,6 @@ def test_tashan_selectors_return_all_captured_fields_in_one_five_finger_read(fie
             for request in (
                 bytes((0x31, 0x6E, 1, sensor_id)),
                 b"\x32\x00\x0e",
-                b"\x31\x6e\x01",
             )
         ]
         assert {field.name for field in second.fields} == set(fields or expected)
@@ -149,8 +148,8 @@ def test_tashan_separate_sequential_getters_each_read_a_new_native_stream():
         samples = [hand.get_force(name, timeout=1) for name in ("fn", "ft", "fd", "px")]
         assert len({sample.meta.sequence for sample in samples}) == 4
         requests = script.sent_messages[sent:]
-        assert len(requests) == 60
-        assert sum(message.data == b"\x31\x6e\x01" for message in requests) == 20
+        assert len(requests) == 40
+        assert sum(message.data[0] == 0x31 for message in requests) == 20
         assert sum(message.data == b"\x32\x00\x0e" for message in requests) == 20
 
 

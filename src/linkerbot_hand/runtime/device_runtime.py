@@ -493,6 +493,16 @@ class DeviceRuntime:
 
         return self._state.capabilities()
 
+    def get_cached_angles(self):
+        sample = self._snapshot_store.fresh_angles(self._clock.monotonic())
+        if (
+            sample is None
+            or not self._state.admitting()
+            or sample.meta.connection_generation != self._state.generation()
+        ):
+            return None
+        return sample
+
     def get_snapshot(self) -> HandSnapshot:
         """Return immutable cached state without transport or protocol access."""
 
@@ -600,7 +610,6 @@ def _resolve_backend(
             o30_request_id=config.o30_request_id,
             hop_request_id=config.hop_request_id,
             hop_brs=config.hop_brs,
-            o30_tactile_batch_reads=config.o30_tactile_batch_reads,
             modbus_slave_id=config.modbus_slave_id,
             modbus_matrix_size=config.modbus_matrix_size,
             modbus_timeout_s=config.transaction_timeout_s or 0.2,

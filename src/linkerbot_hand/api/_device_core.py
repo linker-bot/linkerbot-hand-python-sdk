@@ -376,6 +376,17 @@ class _DeviceCore:
             return self._declared_capabilities
         return runtime._get_profile()
 
+    def _profile_for_generation(self, generation: int) -> DeviceCapabilities | None:
+        """Check the live profile without projecting another full native snapshot."""
+        runtime = self._runtime
+        profile = self._get_profile()
+        current = getattr(runtime, "_profile_is_current", None)
+        if current is not None:
+            return profile if current(generation) and runtime is self._runtime else None
+        return (
+            profile if self.get_snapshot().connection_generation == generation else None
+        )
+
     def get_snapshot(self) -> HandSnapshot:
         """Return the current immutable cache reference without device I/O."""
 
@@ -485,9 +496,17 @@ class _DeviceCore:
         values: Iterable[RawNumber],
         *,
         operation: str,
+        expected_generation: int | None = None,
     ) -> CommandHandle:
         context = self._target_context()
-        capabilities = self._get_profile()
+        if expected_generation is not None:
+            # Bind the acquisition to the same admission token that submit will
+            # check, including a native connection's reopen offset.
+            capabilities = self._profile_for_generation(expected_generation)
+            if capabilities is None:
+                raise ClosedError("Connection generation changed", operation=operation)
+        else:
+            capabilities = self._get_profile()
         command = capabilities.command(semantic)
         if command is None:
             self._raise_unsupported(operation)
@@ -579,7 +598,22 @@ class _DeviceCore:
         return runtime.operate(operation, **keywords)
 
     def _validate_polling_plan(self, plan: PollingPlan) -> None:
-        resolve_poll_rates(plan, self._get_profile())
+        queries = resolve_poll_rates(plan, self._get_profile())
+        if TelemetrySemantic.FORCE in queries:
+            self._require_hop_tactile_pages("start_polling")
+
+    def _require_hop_tactile_pages(self, operation: str) -> None:
+        if self._declared_capabilities.protocol is not ProtocolKind.HOP:
+            return
+        from linkerbot_transport import _native
+
+        if not getattr(_native, "hand_hop_tactile_pages", False):
+            raise LifecycleError(
+                "HOP tactile reads require a matching linkerbot-transport wheel; "
+                "upgrade Hand and Transport together",
+                operation=operation,
+                model=self._declared_capabilities.model,
+            )
 
     def _require_runtime(self, operation: str) -> DeviceRuntimeContract:
         runtime = self._runtime

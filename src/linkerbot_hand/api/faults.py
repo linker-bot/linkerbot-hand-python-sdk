@@ -3,8 +3,8 @@
 from .errors import ValidationError
 
 _DESCRIPTIONS = {
-    "hand_layer_stall": "手层堵转",
-    "actuator_layer_stall": "执行器层堵转",
+    "hand_layer_stall": "手层受力停止",
+    "actuator_layer_stall": "执行器层受力停止",
     "over_current": "过流",
     "over_temperature": "过温",
     "actuator_abnormal": "执行器异常",
@@ -24,7 +24,7 @@ _DESCRIPTIONS = {
     "soft_rotor_lock": "软件判断过流",
     "motor_self_test_abnormal": "电机自检异常",
     "motor_stall": "电机异常（失速）",
-    "motor_rotor_lock": "电机堵转",
+    "motor_rotor_lock": "电机受力停止",
     "unknown_fault": "设备报告了协议未定义的故障位",
     "unknown_status": "该型号的故障状态尚无可靠协议解释",
 }

@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-30
+
+### Added
+- Read and set O30 joint stop thresholds with `get_stall_thresholds()` and `set_stall_thresholds()` on Classical CAN and CAN FD.
+- Read recent measured positions with `get_cached_angles()` without sending another request.
+
+### Changed
+- Use the reported tactile page layout across HOP models. Assemble all response fragments and check the selection acknowledgment without a trailing selector query. Keep a single owner for tactile selection.
+- Reuse unchanged native tactile data and device information in snapshots. Align Chinese joint stop settings and fault explanations, retaining the existing L6 method names.
+
+### Fixed
+- Reject an echoed pose if the device connection changes between reading and sending it.
+
+### Migration
+- Install Hand and the full Transport wheel together. Hand 2.1.1 requires `linkerbot-transport[all]>=2.1.1,<3`. Do not mix 2.1.0 and 2.1.1 in either direction. Remove the obsolete `o30_tactile_batch_reads` option. See the [upgrade and rollback guide](docs/en/src/reference/sdk-update.md).
+
 ## [2.1.0] - 2026-12-28
 
 ### Added
