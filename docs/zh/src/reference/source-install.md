@@ -28,10 +28,10 @@ python -m pip install --upgrade pip
 
 ## 2. 安装 Hand 开发环境
 
-仅修改 Python 代码时，使用 `linkerbot-hand-python-sdk` 2.1.0 的源码，并将与 Python 版本、操作系统和 CPU 架构匹配的完整 `linkerbot-transport` wheel 放入 `./wheels`。不能沿用低于 2.1.0 的 Transport。在源码目录的上一级用 Bash 或 PowerShell 执行：
+仅修改 Python 代码时，使用 `linkerbot-hand-python-sdk` 2.1.1 的源码，并将与 Python 版本、操作系统和 CPU 架构匹配的完整 `linkerbot-transport` wheel 放入 `./wheels`。不能沿用低于 2.1.1 的 Transport。在源码目录的上一级用 Bash 或 PowerShell 执行：
 
 ```bash
-python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.1.0" -e ./linkerbot-hand-python-sdk
+python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.1.1" -e ./linkerbot-hand-python-sdk
 python -m pip check
 python -m pip show linkerbot-hand linkerbot-transport
 ```

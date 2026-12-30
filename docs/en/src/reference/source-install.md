@@ -28,10 +28,10 @@ If activation is blocked, use `.\.venv\Scripts\python.exe` instead of `python` i
 
 ## 2. Install Hand for development
 
-For Python-only changes, use the 2.1.0 sources of `linkerbot-hand-python-sdk` and place the full `linkerbot-transport` wheel for your Python version, operating system and CPU architecture in `./wheels`. A Transport installation older than 2.1.0 cannot be reused. From the parent directory in Bash or PowerShell:
+For Python-only changes, use the 2.1.1 sources of `linkerbot-hand-python-sdk` and place the full `linkerbot-transport` wheel for your Python version, operating system and CPU architecture in `./wheels`. A Transport installation older than 2.1.1 cannot be reused. From the parent directory in Bash or PowerShell:
 
 ```bash
-python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.1.0" -e ./linkerbot-hand-python-sdk
+python -m pip install --find-links ./wheels --only-binary=linkerbot-transport "linkerbot-transport==2.1.1" -e ./linkerbot-hand-python-sdk
 python -m pip check
 python -m pip show linkerbot-hand linkerbot-transport
 ```

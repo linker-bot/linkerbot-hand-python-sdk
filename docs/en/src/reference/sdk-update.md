@@ -12,7 +12,16 @@ python -m pip show linkerbot-hand linkerbot-transport
 
 This installs the latest compatible SDK release and updates Transport only when needed. It does not fetch changes that exist only in Git. Restart programs using the SDK after updating.
 
-Hand 2.1 requires Transport >=2.1.0,<3. Update older pins before upgrading. If `linkerbot-arm` shares the environment, upgrade it to a compatible version at the same time or use a separate environment. To use local files, follow the [wheel installation instructions](./quick-start.md#local-wheels).
+Hand 2.1.1 requires Transport >=2.1.1,<3. Update older pins before upgrading. If `linkerbot-arm` shares the environment, upgrade it to a compatible version at the same time or use a separate environment. To use local files, follow the [wheel installation instructions](./quick-start.md#local-wheels).
+
+Do not mix Hand and Transport 2.1.0 and 2.1.1. Installing `linkerbot-hand==2.1.1` with normal dependency resolution also upgrades Transport 2.1.0. An explicit pin to the old Transport conflicts with this upgrade. Do not upgrade only Transport: Hand 2.1.0 cannot reject the newer native extension through its published metadata. Remove `o30_tactile_batch_reads` from existing configurations; HOP now reads tactile pages using the device layout.
+
+To roll back, install both previous versions together:
+
+```bash
+python -m pip install "linkerbot-hand==2.1.0" "linkerbot-transport==2.1.0"
+python -m pip check
+```
 
 ## Update a source installation
 
