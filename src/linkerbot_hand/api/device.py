@@ -691,7 +691,7 @@ class HandDevice(_DeviceCore):
         self,
         values: Iterable[RawNumber],
     ) -> CommandHandle:
-        """Submit raw stall-threshold configuration values."""
+        """Submit raw stall thresholds; O30 requires twenty integers in 0..255."""
 
         return self._submit_raw(
             CommandSemantic.STALL_THRESHOLDS,
@@ -700,7 +700,10 @@ class HandDevice(_DeviceCore):
         )
 
     def get_stall_thresholds(self, timeout: float) -> StallThresholdSample:
-        """Read raw stall threshold; L20Lite returns the last complete response."""
+        """Read configured thresholds; O30 queries twenty raw values.
+
+        L20Lite returns the last complete command response instead.
+        """
 
         return self._read(
             TelemetrySemantic.STALL_THRESHOLDS,
