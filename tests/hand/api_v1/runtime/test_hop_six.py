@@ -178,7 +178,13 @@ def test_o6b_angles_run_between_fingers(classic, native_hand_link):
         assert len(force.result().fn.raw) == 5
         frames = [bytes(m.data) for m in script.sent_messages]
         position = next(i for i, frame in enumerate(frames) if frame[0] == 1)
-        assert position > 0 and frames[position - 1] == bytes((0x31, 0x6E, 1))
+        # The full 78-byte first finger must finish before angle work runs.
+        first = frames[1:position]
+        assert frames[0] == bytes((0x31, 0x6E, 1, 1))
+        assert first and all(frame[0] == 0x32 for frame in first)
+        assert sum(frame[2] for frame in first) == 78
+        if not classic:
+            assert first == [bytes((0x32, 0, 78))]
         assert position < frames.index(bytes((0x31, 0x6E, 1, 2)))
 
 
@@ -340,10 +346,22 @@ def test_fd_write_rejection_is_not_acknowledged(native_hand_link):
     [("TASHAN_GATHER", ("Fn", "Ft", "Fd", "Px")), ("TSSP_JZG", ("FnS", "Fn"))],
 )
 @pytest.mark.parametrize("model", ["L6", "O6"])
-def test_shared_sensor_descriptor_values(model, variant, fields):
-    _, _, hand = make_hand(model, sensor_variant=variant)
+@pytest.mark.parametrize("native", [True, False])
+def test_shared_sensor_descriptor_values(model, variant, fields, native, request):
+    link = request.getfixturevalue("native_hand_link") if native else None
+    script, _, hand = make_hand(model, sensor_variant=variant, link=link)
     with closing(hand.open()):
+        hand.get_sensor_info(timeout=2)
+        script.sent_messages.clear()
         sample = hand.get_force(*(f.lower() for f in fields), timeout=2)
+        assert [tuple(msg.data) for msg in script.sent_messages] == [
+            request
+            for finger in range(1, 6)
+            for request in (
+                (0x31, 0x6E, 1, finger),
+                (0x32, 0, len(script._sensor_finger(finger).data)),
+            )
+        ]
         assert len(native_sample(sample).sensor_metadata) == 5
         assert (
             tuple(

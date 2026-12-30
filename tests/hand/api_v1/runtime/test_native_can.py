@@ -1075,7 +1075,7 @@ def test_native_hop_force_upgrades_after_sensor_discovery(
             group[0].data[3]
             for group in event.replies
             if group[0].data[:3] == b"\x31\x6e\x01"
-        ] == [1, 2, 3, 4, 5, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+        ] == [1, 2, 3, 4, 5] * 2
 
         force = hand.get_snapshot().force
         assert len(force.fn.raw[0]) == 70
@@ -1148,6 +1148,10 @@ def test_native_hop_fd_cold_round_never_reads_an_unverified_layout(
                         hand.stop_polling()
                         assert native_force_events[0].status == "ok"
                         assert not native_force_events[1].expanded
+                        # Cold discovery and the cached plan both request a
+                        # complete page for each of the five JZG sensors.
+                        reads = [frame for frame in wire_frames if frame[0] == 0x32]
+                        assert reads[:10] == [bytes((0x32, 0, 72))] * 10
                         assert hand.get_snapshot().force.fn.meta.sequence >= 2
             finally:
                 stop.set()

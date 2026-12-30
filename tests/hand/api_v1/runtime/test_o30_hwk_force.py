@@ -7,7 +7,6 @@ from time import monotonic, sleep
 import pytest
 
 from linkerbot_hand import (
-    DeviceConfig,
     HandDevice,
     PollingPlan,
     TelemetrySemantic,
@@ -27,12 +26,11 @@ from .test_o30_yuanchu_batch_reads import make_hand as make_wire_hand
 FIELDS = ("fn", "fns", "fts", "fds")
 
 
-def make_hand(script, *, batch=True):
+def make_hand(script):
     return HandDevice(
         model="O30",
         side="right",
         transport=ScriptedO30Transport(script),
-        config=DeviceConfig(o30_tactile_batch_reads=batch),
     )
 
 
@@ -50,10 +48,9 @@ class PaddedHWKScript(O30DeviceScript):
 
 
 @pytest.mark.parametrize("selectors", [(), ("fn",), ("fts",), FIELDS])
-@pytest.mark.parametrize("batch", [True, False])
-def test_hwk_decodes_five_fingers_and_shares_one_native_read(selectors, batch):
+def test_hwk_decodes_five_fingers_and_shares_one_native_read(selectors):
     script = PaddedHWKScript(sensor_variant="TSSP_HWK")
-    with closing(make_hand(script, batch=batch).open()) as hand:
+    with closing(make_hand(script).open()) as hand:
         selected = hand.get_force(*selectors, timeout=2)
         assert {f.name for f in selected.fields} == set(selectors or FIELDS)
         first = hand.get_force(*FIELDS, timeout=2)
@@ -102,9 +99,7 @@ def test_hwk_decodes_five_fingers_and_shares_one_native_read(selectors, batch):
         assert [bytes(m.data) for m in script.sent_messages] == [
             request
             for finger in range(1, 6)
-            for request in (bytes((0x31, 0x6E, 1, finger)),)
-            + ((b"\x32\x00\x4e",) if batch else (b"\x32\x00\x3d", b"\x32\x3d\x11"))
-            + (b"\x31\x6e\x01",)
+            for request in (bytes((0x31, 0x6E, 1, finger)), b"\x32\x00\x4e")
         ]
         sent = len(script.sent_messages)
         with pytest.raises(UnsupportedOperationError):
@@ -135,13 +130,8 @@ def test_hwk_point_count_is_read_from_descriptor(rows, columns):
             info.total_data_length == 6 + count
             for info in native_sample(sample).sensor_metadata
         )
-        # Unverified HWK layouts retain the old <=61-byte request sequence.
         reads = [tuple(m.data) for m in script.sent_messages if m.data[0] == 0x32]
-        expected = [
-            (0x32, offset, min(61, 6 + count - offset))
-            for offset in range(0, 6 + count, 61)
-        ]
-        assert reads == expected * 5
+        assert reads == [(0x32, 0, 6 + count)] * 5
 
 
 def test_hwk_polling_combines_fields_and_updates_snapshot():
@@ -167,8 +157,7 @@ def test_hwk_polling_combines_fields_and_updates_snapshot():
             hand.stop_polling()
 
 
-@pytest.mark.parametrize("batch", [True, False])
-def test_hwk_missing_tail_does_not_publish_partial_sample_and_recovers(batch):
+def test_hwk_missing_tail_does_not_publish_partial_sample_and_recovers():
     class MissingTail(PaddedHWKScript):
         drop = False
 
@@ -177,13 +166,13 @@ def test_hwk_missing_tail_does_not_publish_partial_sample_and_recovers(batch):
             if (
                 self.drop
                 and self.selected_sensor == 3
-                and bytes(request.data) in (b"\x32\x3d\x11", b"\x32\x00\x4e")
+                and bytes(request.data) == b"\x32\x00\x4e"
             ):
                 return replies[:-1]
             return replies
 
     script = MissingTail(sensor_variant="TSSP_HWK")
-    with closing(make_hand(script, batch=batch).open()) as hand:
+    with closing(make_hand(script).open()) as hand:
         first = hand.get_force(*FIELDS, timeout=2)
         script.drop = True
         with pytest.raises(TimeoutError):
@@ -197,10 +186,9 @@ def test_hwk_missing_tail_does_not_publish_partial_sample_and_recovers(batch):
         assert recovered.fn.raw == first.fn.raw
 
 
-@pytest.mark.parametrize("batch", [True, False])
-def test_hwk_classic_can_keeps_segmented_requests(batch):
+def test_hwk_classic_can_keeps_segmented_requests():
     script = O30DeviceScript(sensor_variant="TSSP_HWK")
-    with closing(make_wire_hand(script, batch=batch, classic=True).open()) as hand:
+    with closing(make_wire_hand(script, classic=True).open()) as hand:
         hand.get_force(*FIELDS, timeout=2)
         script.sent_messages.clear()
         sample = hand.get_force(*FIELDS, timeout=2)
@@ -208,11 +196,7 @@ def test_hwk_classic_can_keeps_segmented_requests(batch):
             sample, (script._sensor_finger(i).data for i in range(1, 6))
         )
         reads = [tuple(m.data) for m in script.sent_messages if m.data[0] == 0x32]
-        expected = [
-            (0x32, start + offset, min(5, size - offset))
-            for start, size in ((0, 61), (61, 17))
-            for offset in range(0, size, 5)
-        ]
+        expected = [(0x32, offset, min(5, 78 - offset)) for offset in range(0, 78, 5)]
         assert reads == expected * 5
 
 

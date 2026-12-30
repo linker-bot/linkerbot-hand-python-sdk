@@ -259,7 +259,6 @@ class CppRuntime:
                 None if mode is None else mode.rts_level_for_tx,
             )
         opts.hop_brs = config.hop_brs
-        opts.o30_tactile_batch_reads = config.o30_tactile_batch_reads
         opts.command_rate_hz = config.command_rate_hz
         opts.discrete_queue_capacity = config.discrete_queue_capacity
         opts.read_waiter_capacity = config.mailbox_capacity

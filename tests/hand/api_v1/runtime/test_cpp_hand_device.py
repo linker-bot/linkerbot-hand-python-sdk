@@ -405,10 +405,8 @@ def test_builtin_hop_absent_sensors_disable_force_without_retry(model):
         assert hand.get_health().connected
 
 
-@pytest.mark.parametrize(
-    ("batch", "brs", "reads"), [(True, True, 5), (False, False, 20)]
-)
-def test_builtin_o30_fd_batches_and_projects_xyz(batch, brs, reads):
+@pytest.mark.parametrize("brs", [True, False])
+def test_builtin_o30_fd_batches_and_projects_xyz(brs):
     script = YuanChuScript()
     with (
         _fd_bus([CANRouteKey(script.request_id, False)], script.respond) as (
@@ -420,7 +418,7 @@ def test_builtin_o30_fd_batches_and_projects_xyz(batch, brs, reads):
                 model="O30",
                 side="right",
                 transport=transport,
-                config=DeviceConfig(o30_tactile_batch_reads=batch, hop_brs=brs),
+                config=DeviceConfig(hop_brs=brs),
             ).open()
         ) as hand,
     ):
@@ -434,7 +432,7 @@ def test_builtin_o30_fd_batches_and_projects_xyz(batch, brs, reads):
         assert sense.xyz.raw[0][0] == (-28, -27, -26)
         assert sense.t.raw[4] == (-5,)
         data = [m for m in wire if m.data[0] == 0x32]
-        assert len(data) == reads
+        assert [tuple(m.data) for m in data] == [(0x32, 0, 241)] * 5
         assert all(bool(m.frame_type & 0x08) == brs for m in data)
 
 

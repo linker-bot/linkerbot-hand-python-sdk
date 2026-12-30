@@ -28,14 +28,10 @@ class HOPBackend:
         request_id: int,
         brs: bool = False,
         can_fd: bool = True,
-        tactile_batch_reads: bool = False,
     ) -> None:
         if side not in {HandSide.LEFT, HandSide.RIGHT}:
             raise ProtocolError("HOP protocol requires a left or right side")
         self._side = side
-        if type(tactile_batch_reads) is not bool:
-            raise ValidationError("tactile_batch_reads must be bool")
-        self._tactile_batch_reads = tactile_batch_reads
         if type(request_id) is not int:
             raise ValidationError("HOP request_id must be int")
         self._addressing = HOPAddressing(request_id, request_id | 0x400, brs, can_fd)
@@ -123,7 +119,7 @@ class HOPBackend:
             raise ProtocolError("HOP sensor profile needs discovery")
         return sensor_poll_sample(
             tuple(self._sensor_metadata.values()),
-            self._tactile_batch_reads and self._addressing.can_fd,
+            self._addressing.can_fd,
             ranges,
         )
 
@@ -134,7 +130,6 @@ class HOPBackend:
             address.can_fd,
             address.brs,
             capabilities.identity.firmware == "1.0.0",
-            self._tactile_batch_reads,
         )
 
     def sensor_transaction(
@@ -145,7 +140,6 @@ class HOPBackend:
             capabilities,
             self._addressing,
             metadata_cache=self._sensor_metadata,
-            batch_reads=self._tactile_batch_reads,
             replay_discovery=replay_discovery,
         )
 

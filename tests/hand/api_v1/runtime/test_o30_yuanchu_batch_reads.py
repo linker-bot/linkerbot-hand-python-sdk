@@ -1,11 +1,11 @@
-"""Exercise real multiframe assembly and the legacy opt-out through the SDK."""
+"""Exercise HOP page requests, selector ACKs and multiframe assembly."""
 
 from contextlib import closing
 
 import pytest
 
 from linkerbot_hand import DeviceConfig, HandDevice, TimeoutError, TransportKind
-from linkerbot_hand.api.errors import ProtocolError, ValidationError
+from linkerbot_hand.api.errors import ProtocolError
 from linkerbot_hand.protocols.hop.sensors import sensor_data_chunks
 from tests.hand.api_v1.sample_contract import (
     assert_force_matches_payloads,
@@ -17,7 +17,7 @@ from .o30_classic_fake import ClassicO30Transport
 from .test_o30_yuanchu_force import YuanChuScript
 
 
-def make_hand(script, *, batch=True, classic=False):
+def make_hand(script, *, classic=False):
     return HandDevice(
         model="O30",
         side="right",
@@ -25,19 +25,17 @@ def make_hand(script, *, batch=True, classic=False):
         if classic
         else ScriptedO30Transport(script),
         config=DeviceConfig(
-            o30_tactile_batch_reads=batch,
             hop_transport=TransportKind.CAN if classic else TransportKind.CAN_FD,
         ),
     )
 
 
-@pytest.mark.parametrize("batch", [True, False])
 @pytest.mark.parametrize("classic", [True, False])
 def test_first_and_cached_reads_preserve_data_with_expected_wire_requests(
-    native_o30_hand, batch, classic
+    native_o30_hand, classic
 ):
     script = YuanChuScript()
-    with closing(native_o30_hand(script, batch=batch, classic=classic).open()) as hand:
+    with closing(native_o30_hand(script, classic=classic).open()) as hand:
         previous_sequence = 0
         for _ in range(2):
             script.sent_messages.clear()
@@ -49,52 +47,20 @@ def test_first_and_cached_reads_preserve_data_with_expected_wire_requests(
             )
             reads = [tuple(m.data) for m in script.sent_messages if m.data[0] == 0x32]
             if classic:
-                # Preserve the old 61-byte outer blocks, serialized into <=5
-                # data bytes per classic CAN request (51 reads per finger).
+                # Classic CAN requests five bytes at a time, independent of
+                # CAN FD response boundaries, with one final byte here.
                 expected = [
-                    (0x32, start + offset, min(5, size - offset))
-                    for start, size in [(0, 61), (61, 61), (122, 61), (183, 58)]
-                    for offset in range(0, size, 5)
+                    (0x32, offset, min(5, 241 - offset)) for offset in range(0, 241, 5)
                 ]
-            elif batch:
-                expected = [(0x32, 0, 241)]
             else:
-                expected = [
-                    (0x32, 0, 61),
-                    (0x32, 61, 61),
-                    (0x32, 122, 61),
-                    (0x32, 183, 58),
-                ]
+                expected = [(0x32, 0, 241)]
             assert reads == expected * 5
             if _ == 1:
-                selects = [
-                    m for m in script.sent_messages if m.data[:3] == b"\x31\x6e\x01"
+                assert [tuple(m.data) for m in script.sent_messages] == [
+                    request
+                    for finger in range(1, 6)
+                    for request in [(0x31, 0x6E, 1, finger), *expected]
                 ]
-                assert [len(m.data) for m in selects] == [4, 3] * 5
-                assert len(script.sent_messages) == 10 + len(expected) * 5
-
-
-def test_selector_change_after_data_forces_new_discovery(native_o30_hand):
-    class ChangedSelector(YuanChuScript):
-        drift = False
-
-        def respond(self, request):
-            replies = super().respond(request)
-            if self.drift and bytes(request.data) == b"\x31\x6e\x01":
-                return (self._response(0x31, 0x6E, b"\x02"),)
-            return replies
-
-    script = ChangedSelector()
-    with closing(native_o30_hand(script).open()) as hand:
-        good = hand.get_force(timeout=2)
-        script.drift = True
-        with pytest.raises(ProtocolError, match="identity changed"):
-            hand.get_force(timeout=2)
-        assert hand.get_snapshot().force.meta.sequence == good.meta.sequence
-        script.drift = False
-        script.sent_messages.clear()
-        assert hand.get_force(timeout=2).meta.sequence == good.meta.sequence + 1
-        assert any(m.data == b"\x31\x00\x2c" for m in script.sent_messages)
 
 
 class FragmentScript(YuanChuScript):
@@ -149,7 +115,9 @@ def test_selector_failure_never_sends_data_or_publishes_partial_sample(
         assert len(reads) == 4
         script.enabled = False
         assert hand.get_angles(timeout=2) is not None
+        script.sent_messages.clear()
         assert hand.get_force(timeout=2).meta.sequence == good.meta.sequence + 1
+        assert any(m.data == b"\x31\x00\x2c" for m in script.sent_messages)
 
 
 def test_reordered_and_identical_duplicate_fragments_assemble_exact_sensor_data(
@@ -202,12 +170,6 @@ def test_large_requests_still_respect_object_page_boundaries():
         (0x33, 0, 255),
         (0x34, 0, 255),
     )
-
-
-@pytest.mark.parametrize("invalid", [0, 1, "false", None])
-def test_batch_config_requires_an_actual_boolean(invalid):
-    with pytest.raises(ValidationError, match="o30_tactile_batch_reads"):
-        DeviceConfig(o30_tactile_batch_reads=invalid)
 
 
 def test_angle_reservations_are_bounded_per_complete_tactile_read(monkeypatch):

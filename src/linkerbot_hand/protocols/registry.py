@@ -19,7 +19,6 @@ def create_protocol_backend(
     o30_request_id: int | None = None,
     hop_request_id: int | None = None,
     hop_brs: bool = False,
-    o30_tactile_batch_reads: bool = True,
     modbus_slave_id: int = 1,
     modbus_matrix_size: tuple[int, int] | None = None,
     modbus_timeout_s: float = 0.2,
@@ -137,7 +136,6 @@ def create_protocol_backend(
             request_id=hop_request_id if hop_request_id is not None else o30_request_id,
             brs=hop_brs,
             can_fd=not classic_o30,
-            tactile_batch_reads=o30_tactile_batch_reads,
         )
     if o30_request_id is not None:
         raise ValidationError("o30_request_id is only valid for O30")
