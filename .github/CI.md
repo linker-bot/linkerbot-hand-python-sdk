@@ -1,14 +1,22 @@
 # Coordinated dependency checks
 
-`.github/ci-dependencies.json` records immutable companion SDK commits for the
-supported compatibility set. Update these snapshots when adopting companion
-contract or diagnostic changes; branch names and unpublished package versions
-are not used as compatibility identifiers.
+Daily CI resolves the default branch of each companion SDK at the start of
+the run. The resolved commits feed the test, package and integration
+jobs, including the native sources used to build Transport. Linux and Windows
+therefore use the same revisions even when a dependency moves during the run.
+Scheduled and manual jobs also resolve the ROS wrapper before its matrix starts.
 
-Pull requests, main pushes and dispatches without ref overrides test this set.
-Scheduled runs continue to test the latest companion `main` branches. The
-`dependency_ref` and per-repository workflow dispatch inputs override snapshots.
-The SDK consumer jobs named "Latest ROS compatibility" continue to exercise
-latest ROS wrappers with their existing dispatch and schedule behavior.
+For a same-repository pull request in the official organization from a
+`release/*` branch, CI first looks for the exact same branch in each official
+dependency. Missing branches use the default branch. Failed remote lookups
+stop the run. Fork pull requests always use the default branches.
 
-The checkout revisions are recorded by the existing test and integration jobs.
+For a manual run, set a repository input such as `transport_ref` or
+`hand_cpp_ref` to a branch, tag or full commit SHA. These inputs take priority
+over the shared `dependency_ref`. Leave both blank to use the repository's
+default branch. A shared ref must exist in every selected dependency that
+has no override. Use the individual inputs when testing unrelated commits.
+
+Only daily CI resolves moving sources. Package constraints and release
+validation are separate. The Transport release workflow uses the reviewed
+C++ revisions in its native build action.
